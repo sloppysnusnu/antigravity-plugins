@@ -54,12 +54,8 @@ Read-only divergent ideation mode pairing a grounded `[VERIFIED]` reality check 
 - **`powershell-5-automation`** *(Windows)* — Windows PowerShell 5.1 guardrails, UTF-8 encoding, StrictMode, and AST static checker (`check_ps51_script.ps1`).
 - **`antigravity-windows-plugin-dev`** *(Windows)* — Building, validating (`--strict`), and reloading Antigravity Desktop plugins and MCP Apps on Windows.
 
-### Writing
-- **`unslop-text`** — Rewrites padded or stiff English prose and verifies with `scripts/unslop.mjs` (Node 20+, zero dependencies) that numbers, code, links, and placeholders stay intact.
-
 ---
 
 ## Requirements
 - **Python 3.10+** (3.12+ recommended) for Python validator/calculator scripts (stdlib-only, no `pip install` needed).
-- **Node.js 20+** for `unslop-text` (`scripts/unslop.mjs`, zero npm dependencies).
 - **Windows PowerShell 5.1** for Windows-specific `.ps1` scripts.
