@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 SKIP_DIRS = {"node_modules", ".git", "__pycache__"}
+SKILL_COMPANION_DIRS = {"references", "scripts", "examples", "resources", "assets"}
 
 VALID_SKILL_TYPES = {"DISCIPLINE", "TECHNIQUE", "PATTERN", "REFERENCE"}
 VALID_EXEC_MODES = {"pure_text", "sandboxed"}
@@ -38,6 +39,7 @@ VALID_VERDICTS = {"PASS_STRONG", "PASS_REDUNDANT", "PARTIAL_NOISY", "FAIL_INEFFE
 VALID_DISPOSITIONS = {"KEEP", "TIGHTEN", "SPLIT", "MERGE", "DEMOTE_TO_RULE", "RETIRE"}
 VALID_DEPTHS = {"standard", "lite"}
 VALID_SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "BLOAT-SIMPLIFY"}
+BLOCKING_FINDING_SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
 VALID_FINDING_STATUSES = {"VERIFIED", "UNVERIFIED"}
 WIN_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
@@ -55,8 +57,25 @@ INLINE_CODE_RE = re.compile(r"`[^`]*`")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.S)
 UNPINNED_RUNNER_RE = re.compile(r"""\b(?:npx\s+(?:-y|--yes)\s+["']?(?!@?[\w./-]+@\d)|uvx\s+["']?(?![\w.-]+==))""")
 INLINE_SECRET_RE = re.compile(
-    r"(?:sk-(?:proj-|ant-api\d*-)?[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z\-_]{35}|AKIA[0-9A-Z]{16})"
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"sk-(?:proj-|ant-api\d*-)?[A-Za-z0-9_-]{20,}"
+    r"|ghp_[A-Za-z0-9]{30,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AIza[0-9A-Za-z\-_]{35}"
+    r"|AKIA[0-9A-Z]{16}"
+    r")"
 )
+
+
+def _has_inline_secret(text: str) -> bool:
+    for m in INLINE_SECRET_RE.finditer(text):
+        tok = m.group(0)
+        if tok.startswith("sk-") and not tok.startswith(("sk-proj-", "sk-ant-api")):
+            body = tok[3:]
+            if not any(ch.isupper() or ch.isdigit() for ch in body):
+                continue
+        return True
+    return False
 
 
 def get_candidate_roots(home: Path) -> dict[str, Path]:
@@ -66,9 +85,16 @@ def get_candidate_roots(home: Path) -> dict[str, Path]:
         "config_plugins": home / ".gemini" / "config" / "plugins",
         "builtin_skills": home / ".gemini" / "antigravity" / "builtin" / "skills",
         "config_rules": home / ".gemini" / "config" / "rules",
+        "agents_rules": home / ".agents" / "rules",
+        "agents_plugins": home / ".agents" / "plugins",
         "gemini_md": home / ".gemini" / "GEMINI.md",
         "agents_md": home / ".gemini" / "AGENTS.md",
         "config_json": home / ".gemini" / "config" / "config.json",
+        "config_hooks_json": home / ".gemini" / "config" / "hooks.json",
+        "agents_hooks_json": home / ".agents" / "hooks.json",
+        "config_skills_json": home / ".gemini" / "config" / "skills.json",
+        "config_plugins_json": home / ".gemini" / "config" / "plugins.json",
+        "config_rules_json": home / ".gemini" / "config" / "rules.json",
         "mcp_config": home / ".gemini" / "config" / "mcp_config.json",
         "agy_mcp_config": home / ".gemini" / "antigravity" / "mcp_config.json",
         "agy_mcp_dir": home / ".gemini" / "antigravity" / "mcp",
@@ -113,16 +139,62 @@ def parse_target_spec(target: str) -> tuple[str, str]:
     return kind, ident
 
 
+_YAML_DOUBLE_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "b": "\b",
+    "f": "\f",
+    "a": "\a",
+    "v": "\v",
+    "0": "\0",
+    " ": " ",
+}
+_YAML_BLOCK_HEADER_RE = re.compile(r"(?:[>|][+-]?[1-9]?|[>|][1-9]?[+-]?)(?:\s+#.*)?")
+
+
 def _strip_yaml_scalar(val: str) -> str:
     v = val.strip()
     if not v:
         return ""
-    if v[0] in ("'", '"'):
-        q = v[0]
-        end = v.find(q, 1)
-        if end != -1:
-            return v[1:end]
-        return v.strip("'\"")
+    if v[0] == '"':
+        out: list[str] = []
+        i = 1
+        n = len(v)
+        while i < n:
+            ch = v[i]
+            if ch == "\\":
+                if i + 1 < n:
+                    nxt = v[i + 1]
+                    out.append(_YAML_DOUBLE_ESCAPES.get(nxt, nxt))
+                    i += 2
+                    continue
+                out.append("\\")
+                i += 1
+                continue
+            if ch == '"':
+                return "".join(out)
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    if v[0] == "'":
+        out = []
+        i = 1
+        n = len(v)
+        while i < n:
+            ch = v[i]
+            if ch == "'":
+                if i + 1 < n and v[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                return "".join(out)
+            out.append(ch)
+            i += 1
+        return "".join(out)
     return re.sub(r"\s+#.*$", "", v).strip()
 
 
@@ -140,7 +212,7 @@ def parse_frontmatter(text: str) -> tuple[str, str, int]:
         dm = re.match(r"^description:[ \t]*(.*)$", line)
         if dm:
             val = dm.group(1).strip()
-            if val in ("", ">", ">-", "|", "|-", ">+", "|+"):
+            if val == "" or _YAML_BLOCK_HEADER_RE.fullmatch(val):
                 parts: list[str] = []
                 for nxt in lines[i + 1 :]:
                     if re.match(r"^[ \t]+\S", nxt):
@@ -191,6 +263,7 @@ def scan_inventory(home: Path, owners: list[str]) -> tuple[dict[str, Any], list[
     stray_items: list[str] = []
     budget_entries: list[dict[str, Any]] = []
     seen_slugs: set[str] = set()
+    seen_skill_dirs: set[str] = set()
 
     def make_slug(base: str, prefix: str | None) -> str:
         cand = f"{prefix}--{base}" if prefix else base
@@ -207,17 +280,77 @@ def scan_inventory(home: Path, owners: list[str]) -> tuple[dict[str, Any], list[
         if is_link_or_junction(root) or not root.is_dir():
             return 0
         count = 0
+        top_skill_md = root / "SKILL.md"
+        has_top_level = (
+            plugin_name is not None
+            and not is_link_or_junction(top_skill_md)
+            and top_skill_md.is_file()
+        )
+        if has_top_level:
+            raw = top_skill_md.read_text(encoding="utf-8-sig", errors="replace")
+            fm_name, fm_desc, fm_len = parse_frontmatter(raw)
+            body_text = raw[fm_len:]
+            slug = make_slug(fm_name or plugin_name, plugin_name)
+            skills.append(
+                {
+                    "slug": slug,
+                    "name": fm_name or plugin_name,
+                    "folder": "skills",
+                    "path": str(top_skill_md),
+                    "ownership": ownership,
+                    "enabled": enabled,
+                    "plugin": plugin_name,
+                    "top_level": True,
+                }
+            )
+            fm_text = f"{fm_name or plugin_name}: {fm_desc}"
+            budget_entries.append(
+                {
+                    "slug": slug,
+                    "kind": "skill",
+                    "ownership": ownership,
+                    "enabled": enabled,
+                    "frontmatter": text_metrics(fm_text),
+                    "body": text_metrics(body_text),
+                }
+            )
+            count += 1
+
         for item in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-            if is_link_or_junction(item) or item.is_file():
+            if has_top_level and item == top_skill_md:
+                continue
+            if item.is_file():
                 stray_items.append(str(item))
                 continue
-            if not item.is_dir():
+            if is_link_or_junction(item):
+                try:
+                    resolved_item = item.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    stray_items.append(str(item))
+                    continue
+                if not resolved_item.is_dir():
+                    stray_items.append(str(item))
+                    continue
+            else:
+                if not item.is_dir():
+                    continue
+                try:
+                    resolved_item = item.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    stray_items.append(str(item))
+                    continue
+            dir_key = os.path.normcase(str(resolved_item))
+            if dir_key in seen_skill_dirs:
                 continue
+            resolved_skill_md = resolved_item / "SKILL.md"
+            if is_link_or_junction(resolved_skill_md) or not resolved_skill_md.is_file():
+                if has_top_level and not is_link_or_junction(item) and item.name.lower() in SKILL_COMPANION_DIRS:
+                    continue
+                stray_items.append(str(item))
+                continue
+            seen_skill_dirs.add(dir_key)
             skill_md = item / "SKILL.md"
-            if is_link_or_junction(skill_md) or not skill_md.is_file():
-                stray_items.append(str(item))
-                continue
-            raw = skill_md.read_text(encoding="utf-8-sig", errors="replace")
+            raw = resolved_skill_md.read_text(encoding="utf-8-sig", errors="replace")
             fm_name, fm_desc, fm_len = parse_frontmatter(raw)
             body_text = raw[fm_len:]
             slug = make_slug(item.name, plugin_name)
@@ -259,29 +392,59 @@ def scan_inventory(home: Path, owners: list[str]) -> tuple[dict[str, Any], list[
             pname = pdir.name
             plugin_dirs_on_disk.add(pname)
             p_cfg = cfg_plugins.get(pname, {}) if isinstance(cfg_plugins.get(pname), dict) else {}
-            enabled = p_cfg.get("enabled", True) is not False
 
+            pmeta: dict[str, Any] = {}
             parse_err: str | None = None
+            pj = pdir / "plugin.json"
+            if pj.is_file():
+                try:
+                    pmeta = read_json_object(pj)
+                except Exception as exc:
+                    parse_err = str(exc)
+                    print(f"ERROR: malformed plugin.json in {pj}: {exc}", file=sys.stderr)
+                    plugin_errors.append({"plugin": pname, "path": str(pj), "error": parse_err})
+
+            if isinstance(p_cfg.get("enabled"), bool):
+                enabled = p_cfg["enabled"]
+            else:
+                enabled = not bool(pmeta.get("disabled", False))
+
             if "installedFrom" in p_cfg:
                 ownership = "MARKETPLACE"
+            elif parse_err is not None:
+                ownership = "UNKNOWN"
             else:
                 ownership = "OWNED"
-                pj = pdir / "plugin.json"
-                if pj.is_file():
-                    try:
-                        pmeta = read_json_object(pj)
-                        atext = _author_text(pmeta.get("author"))
-                        if atext:
-                            alower = atext.lower()
-                            if not any(re.search(rf"\b{re.escape(o)}\b", alower) for o in owners):
-                                ownership = "THIRD_PARTY_LOCAL"
-                    except Exception as exc:
-                        ownership = "UNKNOWN"
-                        parse_err = str(exc)
-                        print(f"ERROR: malformed plugin.json in {pj}: {exc}", file=sys.stderr)
-                        plugin_errors.append({"plugin": pname, "path": str(pj), "error": parse_err})
+                atext = _author_text(pmeta.get("author"))
+                if atext:
+                    alower = atext.lower()
+                    if not any(re.search(rf"\b{re.escape(o)}\b", alower) for o in owners):
+                        ownership = "THIRD_PARTY_LOCAL"
 
             scount = scan_skills_root(pdir / "skills", ownership, enabled, pname)
+            rules_dir = pdir / "rules"
+            if rules_dir.is_dir() and not is_link_or_junction(rules_dir):
+                for rf in sorted(rules_dir.glob("*.md"), key=lambda p: p.name.lower()):
+                    if is_link_or_junction(rf) or not rf.is_file():
+                        continue
+                    raw = rf.read_text(encoding="utf-8-sig", errors="replace")
+                    m = text_metrics(raw)
+                    fm_m = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", raw, flags=re.S)
+                    is_always_on = (
+                        rf.name.upper() in ("AGENTS.MD", "GEMINI.MD")
+                        or bool(fm_m and re.search(r"(?m)^trigger:[ \t]*always_on[ \t]*$", fm_m.group(1)))
+                    )
+                    rkind = "always_on_rule" if is_always_on else "conditional_rule"
+                    budget_entries.append(
+                        {
+                            "slug": f"rule--{pname}--{rf.stem}",
+                            "kind": rkind,
+                            "ownership": ownership,
+                            "enabled": enabled,
+                            "frontmatter": m,
+                            "body": m,
+                        }
+                    )
             p_entry: dict[str, Any] = {
                 "name": pname,
                 "path": str(pdir),
@@ -315,10 +478,18 @@ def scan_inventory(home: Path, owners: list[str]) -> tuple[dict[str, Any], list[
                 {"slug": f"rule--{rf.stem}", "kind": rkind, "ownership": "OWNED", "enabled": True, "frontmatter": m, "body": m}
             )
 
-    if roots["agy_mcp_dir"].is_dir():
+    plugins_by_len = sorted(plugins, key=lambda p: len(p["name"]), reverse=True)
+    if roots["agy_mcp_dir"].is_dir() and not is_link_or_junction(roots["agy_mcp_dir"]):
         for sdir in sorted(roots["agy_mcp_dir"].iterdir(), key=lambda p: p.name.lower()):
-            if not sdir.is_dir():
+            if is_link_or_junction(sdir) or not sdir.is_dir():
                 continue
+            mcp_ownership = "OWNED"
+            mcp_enabled = True
+            for p in plugins_by_len:
+                if sdir.name.startswith(f"{p['name']}_"):
+                    mcp_ownership = p["ownership"]
+                    mcp_enabled = p["enabled"]
+                    break
             parts: list[str] = []
             tool_count = 0
             for tf in sorted(sdir.glob("*.json"), key=lambda p: p.name.lower()):
@@ -333,8 +504,8 @@ def scan_inventory(home: Path, owners: list[str]) -> tuple[dict[str, Any], list[
                 {
                     "slug": f"mcp--{sdir.name}",
                     "kind": "mcp_schema",
-                    "ownership": "OWNED",
-                    "enabled": True,
+                    "ownership": mcp_ownership,
+                    "enabled": mcp_enabled,
                     "tool_count": tool_count,
                     "frontmatter": metrics,
                     "body": metrics,
@@ -407,25 +578,27 @@ def _read_link_target(path: Path) -> str:
         return f"<unreadable-symlink: {exc}>"
 
 
-def collect_hashes(roots: list[Path], target_label: str = "machine") -> dict[str, Any]:
+def collect_hashes(
+    roots: list[Path],
+    target_label: str = "machine",
+    follow_root_links: bool = False,
+) -> dict[str, Any]:
     files: dict[str, str] = {}
     symlinks: dict[str, str] = {}
     skipped_dirs: list[str] = []
+    visited_dirs: set[str] = set()
 
-    for root in roots:
-        if is_link_or_junction(root):
-            symlinks[str(root)] = _read_link_target(root)
-            continue
-        if not root.exists():
-            continue
-        if root.is_file():
-            try:
-                files[str(root)] = sha256_file(root)
-            except OSError as exc:
-                files[str(root)] = f"<read-error: {exc}>"
-            continue
+    def _walk_dir(start_dir: Path, follow_skill_dir_links: bool) -> None:
+        try:
+            resolved_start = start_dir.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return
+        start_key = os.path.normcase(str(resolved_start))
+        if start_key in visited_dirs:
+            return
+        visited_dirs.add(start_key)
 
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(resolved_start, followlinks=False):
             dp = Path(dirpath)
             kept: list[str] = []
             for d in sorted(dirnames):
@@ -434,8 +607,21 @@ def collect_hashes(roots: list[Path], target_label: str = "machine") -> dict[str
                     skipped_dirs.append(str(full_d))
                 elif is_link_or_junction(full_d):
                     symlinks[str(full_d)] = _read_link_target(full_d)
+                    if follow_skill_dir_links and dp.name == "skills":
+                        try:
+                            target_d = full_d.resolve(strict=True)
+                        except (OSError, RuntimeError):
+                            continue
+                        if target_d.is_dir():
+                            _walk_dir(target_d, follow_skill_dir_links=False)
                 else:
-                    kept.append(d)
+                    try:
+                        d_key = os.path.normcase(str(full_d.resolve(strict=True)))
+                    except (OSError, RuntimeError):
+                        continue
+                    if d_key not in visited_dirs:
+                        visited_dirs.add(d_key)
+                        kept.append(d)
             dirnames[:] = kept
 
             for fn in sorted(filenames):
@@ -448,6 +634,31 @@ def collect_hashes(roots: list[Path], target_label: str = "machine") -> dict[str
                     except OSError as exc:
                         files[str(fp)] = f"<read-error: {exc}>"
 
+    for root in roots:
+        if is_link_or_junction(root):
+            symlinks[str(root)] = _read_link_target(root)
+            if follow_root_links:
+                try:
+                    resolved_root = root.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
+                if resolved_root.is_dir():
+                    _walk_dir(resolved_root, follow_skill_dir_links=False)
+            continue
+        if not root.exists():
+            continue
+        if root.is_file():
+            try:
+                files[str(root)] = sha256_file(root)
+            except OSError as exc:
+                files[str(root)] = f"<read-error: {exc}>"
+            continue
+
+        _walk_dir(
+            root,
+            follow_skill_dir_links=(target_label == "machine" or target_label.startswith("plugin:")),
+        )
+
     return {
         "os": platform.system(),
         "target": target_label,
@@ -458,9 +669,80 @@ def collect_hashes(roots: list[Path], target_label: str = "machine") -> dict[str
     }
 
 
+def _diff_snapshots(pre: dict[str, Any], post: dict[str, Any]) -> dict[str, Any]:
+    pre_target = pre.get("target", "machine")
+    post_target = post.get("target", "machine")
+    if pre_target != post_target:
+        raise ValueError(f"snapshot target mismatch: pre={pre_target!r} vs post={post_target!r}")
+
+    for label, snap in (("pre", pre), ("post", post)):
+        if (
+            not isinstance(snap.get("files", {}), dict)
+            or not isinstance(snap.get("symlinks", {}), dict)
+            or not isinstance(snap.get("skipped_dirs", []), list)
+        ):
+            raise ValueError(
+                f"malformed {label} snapshot structure (expected dict files/symlinks and list skipped_dirs)"
+            )
+
+    pre_files_raw = pre.get("files", {})
+    post_files_raw = post.get("files", {})
+    pre_links_raw = pre.get("symlinks", {})
+    post_links_raw = post.get("symlinks", {})
+    pre_skipped_raw = pre.get("skipped_dirs", [])
+    post_skipped_raw = post.get("skipped_dirs", [])
+
+    norm = os.path.normcase if (pre.get("os") == "Windows" or post.get("os") == "Windows") else (lambda s: s)
+
+    def _norm_map(d: dict[str, Any]) -> dict[str, tuple[str, str]]:
+        return {norm(str(k)): (str(k), str(v)) for k, v in d.items()}
+
+    pre_files_m = _norm_map(pre_files_raw)
+    post_files_m = _norm_map(post_files_raw)
+    added = sorted(post_files_m[k][0] for k in set(post_files_m) - set(pre_files_m))
+    deleted = sorted(pre_files_m[k][0] for k in set(pre_files_m) - set(post_files_m))
+    modified = sorted(
+        post_files_m[k][0]
+        for k in set(pre_files_m) & set(post_files_m)
+        if pre_files_m[k][1] != post_files_m[k][1]
+    )
+
+    pre_links_m = _norm_map(pre_links_raw)
+    post_links_m = _norm_map(post_links_raw)
+    links_added = sorted(post_links_m[k][0] for k in set(post_links_m) - set(pre_links_m))
+    links_deleted = sorted(pre_links_m[k][0] for k in set(pre_links_m) - set(post_links_m))
+    links_changed = sorted(
+        post_links_m[k][0]
+        for k in set(pre_links_m) & set(post_links_m)
+        if pre_links_m[k][1] != post_links_m[k][1]
+    )
+
+    pre_skipped_m = {norm(str(s)): str(s) for s in pre_skipped_raw}
+    post_skipped_m = {norm(str(s)): str(s) for s in post_skipped_raw}
+    skipped_added = sorted(post_skipped_m[k] for k in set(post_skipped_m) - set(pre_skipped_m))
+    skipped_deleted = sorted(pre_skipped_m[k] for k in set(pre_skipped_m) - set(post_skipped_m))
+
+    has_diff = any(
+        (added, deleted, modified, links_added, links_deleted, links_changed, skipped_added, skipped_deleted)
+    )
+    return {
+        "status": "PASS" if not has_diff else "INTEGRITY_FAILED",
+        "target": post_target,
+        "added": added,
+        "deleted": deleted,
+        "modified": modified,
+        "symlinks_added": links_added,
+        "symlinks_deleted": links_deleted,
+        "symlinks_changed": links_changed,
+        "skipped_dirs_added": skipped_added,
+        "skipped_dirs_deleted": skipped_deleted,
+    }
+
+
 def cmd_snapshot(args: argparse.Namespace) -> int:
     home = Path(args.home).expanduser() if args.home else Path.home()
     target_label = "machine"
+    follow_root_links = False
     if args.target:
         inv, _ = scan_inventory(home, [])
         try:
@@ -470,14 +752,21 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
             return 2
         root_path: Path = resolved["root_path"]
         if is_link_or_junction(root_path):
-            print(f"ERROR: target root {root_path} is a symlink/junction; refusing to hash 0 files", file=sys.stderr)
-            return 2
+            try:
+                resolved_root = root_path.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                print(f"ERROR: target root {root_path} is a broken symlink/junction: {exc}", file=sys.stderr)
+                return 2
+            if not resolved_root.is_dir():
+                print(f"ERROR: target root {root_path} resolves to non-directory {resolved_root}", file=sys.stderr)
+                return 2
+            follow_root_links = True
         roots = [root_path]
         target_label = resolved["spec"]
     else:
         roots = list(get_candidate_roots(home).values())
 
-    snap = collect_hashes(roots, target_label=target_label)
+    snap = collect_hashes(roots, target_label=target_label, follow_root_links=follow_root_links)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -493,59 +782,11 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         except Exception as exc:
             print(f"ERROR: failed to parse --diff JSON {pre_path}: {exc}", file=sys.stderr)
             return 2
-        pre_target = pre.get("target", "machine")
-        if pre_target != snap["target"]:
-            print(f"ERROR: snapshot target mismatch: pre={pre_target!r} vs post={snap['target']!r}", file=sys.stderr)
+        try:
+            report = _diff_snapshots(pre, snap)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
             return 2
-
-        pre_files_raw = pre.get("files", {})
-        pre_links_raw = pre.get("symlinks", {})
-        pre_skipped_raw = pre.get("skipped_dirs", [])
-        if (
-            not isinstance(pre_files_raw, dict)
-            or not isinstance(pre_links_raw, dict)
-            or not isinstance(pre_skipped_raw, list)
-        ):
-            print(f"ERROR: malformed snapshot structure in {pre_path} (expected dict files/symlinks and list skipped_dirs)", file=sys.stderr)
-            return 2
-
-        norm = os.path.normcase if (pre.get("os") == "Windows" or snap.get("os") == "Windows") else (lambda s: s)
-
-        def _norm_map(d: dict[str, str]) -> dict[str, tuple[str, str]]:
-            return {norm(str(k)): (str(k), str(v)) for k, v in d.items()}
-
-        pre_files_m = _norm_map(pre_files_raw)
-        post_files_m = _norm_map(snap["files"])
-        added = sorted(post_files_m[k][0] for k in set(post_files_m) - set(pre_files_m))
-        deleted = sorted(pre_files_m[k][0] for k in set(pre_files_m) - set(post_files_m))
-        modified = sorted(post_files_m[k][0] for k in set(pre_files_m) & set(post_files_m) if pre_files_m[k][1] != post_files_m[k][1])
-
-        pre_links_m = _norm_map(pre_links_raw)
-        post_links_m = _norm_map(snap["symlinks"])
-        links_added = sorted(post_links_m[k][0] for k in set(post_links_m) - set(pre_links_m))
-        links_deleted = sorted(pre_links_m[k][0] for k in set(pre_links_m) - set(post_links_m))
-        links_changed = sorted(post_links_m[k][0] for k in set(pre_links_m) & set(post_links_m) if pre_links_m[k][1] != post_links_m[k][1])
-
-        pre_skipped_m = {norm(str(s)): str(s) for s in pre_skipped_raw}
-        post_skipped_m = {norm(s): s for s in snap["skipped_dirs"]}
-        skipped_added = sorted(post_skipped_m[k] for k in set(post_skipped_m) - set(pre_skipped_m))
-        skipped_deleted = sorted(pre_skipped_m[k] for k in set(pre_skipped_m) - set(post_skipped_m))
-
-        has_diff = any(
-            (added, deleted, modified, links_added, links_deleted, links_changed, skipped_added, skipped_deleted)
-        )
-        report = {
-            "status": "PASS" if not has_diff else "INTEGRITY_FAILED",
-            "target": snap["target"],
-            "added": added,
-            "deleted": deleted,
-            "modified": modified,
-            "symlinks_added": links_added,
-            "symlinks_deleted": links_deleted,
-            "symlinks_changed": links_changed,
-            "skipped_dirs_added": skipped_added,
-            "skipped_dirs_deleted": skipped_deleted,
-        }
         print(json.dumps(report, indent=2))
         return 0 if report["status"] == "PASS" else 1
 
@@ -576,22 +817,38 @@ def cmd_inventory(args: argparse.Namespace) -> int:
     out_path.write_text(json.dumps(inv, indent=2), encoding="utf-8")
 
     if args.budget_out:
-        always_on_tokens = sum(e["frontmatter"]["est_tokens"] for e in budget_entries if e["kind"] == "always_on_rule")
-        cond_rule_tokens = sum(e["frontmatter"]["est_tokens"] for e in budget_entries if e["kind"] == "conditional_rule")
+        always_on_tokens = sum(
+            e["frontmatter"]["est_tokens"] for e in budget_entries if e["kind"] == "always_on_rule" and e["enabled"]
+        )
+        cond_rule_tokens = sum(
+            e["frontmatter"]["est_tokens"] for e in budget_entries if e["kind"] == "conditional_rule" and e["enabled"]
+        )
+        disabled_rules_tokens = sum(
+            e["frontmatter"]["est_tokens"]
+            for e in budget_entries
+            if e["kind"] in ("always_on_rule", "conditional_rule") and not e["enabled"]
+        )
         enabled_skill_tokens = sum(
             e["frontmatter"]["est_tokens"] for e in budget_entries if e["kind"] == "skill" and e["enabled"]
         )
         disabled_skill_tokens = sum(
             e["frontmatter"]["est_tokens"] for e in budget_entries if e["kind"] == "skill" and not e["enabled"]
         )
-        mcp_schema_tokens = sum(e["frontmatter"]["est_tokens"] for e in budget_entries if e["kind"] == "mcp_schema")
+        mcp_schema_tokens = sum(
+            e["frontmatter"]["est_tokens"] for e in budget_entries if e["kind"] == "mcp_schema" and e["enabled"]
+        )
+        disabled_mcp_schema_tokens = sum(
+            e["frontmatter"]["est_tokens"] for e in budget_entries if e["kind"] == "mcp_schema" and not e["enabled"]
+        )
         budget = {
             "formula": "est_tokens = ceil(chars / 4)",
             "always_on_rules_est_tokens": always_on_tokens,
             "conditional_rules_est_tokens": cond_rule_tokens,
+            "disabled_rules_est_tokens": disabled_rules_tokens,
             "enabled_skill_frontmatter_est_tokens": enabled_skill_tokens,
             "disabled_skill_frontmatter_est_tokens": disabled_skill_tokens,
             "mcp_schema_est_tokens": mcp_schema_tokens,
+            "disabled_mcp_schema_est_tokens": disabled_mcp_schema_tokens,
             "entries": budget_entries,
         }
         bpath = Path(args.budget_out)
@@ -696,6 +953,87 @@ def _has_unpinned_shell_runner(text: str) -> bool:
                 pkg = _extract_pkg_spec(rest)
                 if pkg and "==" not in pkg:
                     return True
+            elif cmd in _SHELL_WRAPPERS:
+                if _check_runner_invocation(cmd, rest):
+                    return True
+    return False
+
+
+_SHELL_WRAPPERS = {
+    "cmd", "cmd.exe",
+    "powershell", "powershell.exe",
+    "pwsh", "pwsh.exe",
+    "sh", "bash", "zsh",
+}
+
+
+def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | None:
+    if shell_name in ("cmd", "cmd.exe"):
+        for i, a in enumerate(str_args):
+            if a.lower() in ("/c", "/k"):
+                return i
+    elif shell_name in ("powershell", "powershell.exe", "pwsh", "pwsh.exe"):
+        for i, a in enumerate(str_args):
+            if a.lower() in ("-c", "-command", "/c", "/command"):
+                return i
+    elif shell_name in ("sh", "bash", "zsh"):
+        for i, a in enumerate(str_args):
+            if re.fullmatch(r"-[a-z]*c", a):
+                return i
+    return None
+
+
+def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0) -> bool:
+    if _depth > 4:
+        return False
+    c = Path(cmd).name.lower()
+    if c in ("npx", "npx.cmd"):
+        pkg = _extract_pkg_spec(args)
+        if pkg and not re.search(r"(?<!^)@\d", pkg):
+            return True
+        return False
+    if c in ("uvx", "uvx.exe"):
+        pkg = _extract_pkg_spec(args)
+        if pkg and "==" not in pkg:
+            return True
+        return False
+    if c in _SHELL_WRAPPERS:
+        str_args = [a for a in args if isinstance(a, str)]
+        flag_idx = _find_shell_cmd_flag_index(c, str_args)
+        if flag_idx is None:
+            return False
+        tail = str_args[flag_idx + 1 :]
+        if not tail:
+            return False
+        if len(tail) == 1:
+            return _has_unpinned_shell_runner(tail[0])
+        segments: list[list[str]] = []
+        cur: list[str] = []
+        for tok in tail:
+            if tok in _SHELL_SEP_TOKENS:
+                if cur:
+                    segments.append(cur)
+                    cur = []
+            else:
+                cur.append(tok)
+        if cur:
+            segments.append(cur)
+        for seg in segments:
+            idx = 0
+            while idx < len(seg):
+                t = _unquote_shell_token(seg[idx])
+                if t.lower() in _SHELL_CMD_PREFIXES or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", t):
+                    idx += 1
+                    continue
+                break
+            if idx >= len(seg):
+                continue
+            seg_cmd = _unquote_shell_token(seg[idx]).lstrip("@")
+            seg_rest = [_unquote_shell_token(a) for a in seg[idx + 1 :]]
+            if _check_runner_invocation(seg_cmd, seg_rest, _depth + 1):
+                return True
+            if not seg_rest and any(ch.isspace() for ch in seg_cmd) and _has_unpinned_shell_runner(seg_cmd):
+                return True
     return False
 
 
@@ -703,14 +1041,12 @@ def _check_json_unpinned_runners(obj: Any) -> bool:
     if isinstance(obj, dict):
         cmd = obj.get("command")
         args = obj.get("args")
-        if isinstance(cmd, str) and isinstance(args, list):
-            c = Path(cmd).name.lower()
-            pkg = _extract_pkg_spec(args)
-            if c in ("npx", "npx.cmd") and pkg:
-                if not re.search(r"(?<!^)@\d", pkg):
+        if isinstance(cmd, str):
+            if isinstance(args, list):
+                if _check_runner_invocation(cmd, args):
                     return True
-            if c in ("uvx", "uvx.exe") and pkg:
-                if "==" not in pkg:
+            elif args is None:
+                if _has_unpinned_shell_runner(cmd):
                     return True
         return any(_check_json_unpinned_runners(v) for v in obj.values())
     if isinstance(obj, list):
@@ -741,6 +1077,17 @@ def _lint_file(
         findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
         return
 
+    if ext == ".md" and (fp.name in ("GEMINI.md", "AGENTS.md") or fp.parent.name == "rules"):
+        if len(raw_bytes) > 24000:
+            findings.append(
+                {
+                    "severity": "WARNING",
+                    "code": "RULE_OVER_24KB",
+                    "path": str(fp),
+                    "message": f"Rule file is {len(raw_bytes)} bytes (> 24000); only the first 24000 bytes are loaded",
+                }
+            )
+
     if ext == ".ps1":
         has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
         has_non_ascii = any(b >= 0x80 for b in raw_bytes)
@@ -770,7 +1117,7 @@ def _lint_file(
                     "message": "Invisible or bidi-control Unicode characters detected",
                 }
             )
-        if INLINE_SECRET_RE.search(text):
+        if _has_inline_secret(text):
             findings.append(
                 {
                     "severity": "ERROR",
@@ -861,6 +1208,7 @@ def cmd_lint(args: argparse.Namespace) -> int:
         home = Path(args.home).expanduser() if args.home else Path.home()
         inv, _ = scan_inventory(home, [])
 
+    include_disabled = bool(getattr(args, "include_disabled", False))
     target_spec = args.target or inv.get("target", "machine")
     if target_spec and target_spec != "machine":
         try:
@@ -871,8 +1219,14 @@ def cmd_lint(args: argparse.Namespace) -> int:
         target_skills = resolved["skills"]
         target_plugins = [resolved["plugin"]] if resolved["plugin"] else []
     else:
-        target_skills = [s for s in inv.get("skills", []) if s.get("ownership") != "BUILTIN"]
-        target_plugins = inv.get("plugins", [])
+        target_skills = [
+            s
+            for s in inv.get("skills", [])
+            if s.get("ownership") != "BUILTIN" and (include_disabled or s.get("enabled", True))
+        ]
+        target_plugins = [
+            p for p in inv.get("plugins", []) if include_disabled or p.get("enabled", True)
+        ]
 
     findings: list[dict[str, str]] = []
 
@@ -905,10 +1259,11 @@ def cmd_lint(args: argparse.Namespace) -> int:
         fm_name, fm_desc, fm_len = parse_frontmatter(raw)
         body = raw[fm_len:]
         folder = skill_dir.name
+        is_top_level = bool(s.get("top_level")) or (bool(s.get("plugin")) and folder == "skills")
 
         if not fm_name:
             findings.append({"severity": "ERROR", "code": "MISSING_FM_NAME", "path": str(skill_md), "message": "Missing frontmatter name"})
-        elif fm_name != folder:
+        elif not is_top_level and fm_name != folder:
             findings.append(
                 {
                     "severity": "ERROR",
@@ -951,6 +1306,17 @@ def cmd_lint(args: argparse.Namespace) -> int:
                 }
             )
 
+        body_bytes = len(body.encode("utf-8"))
+        if body_bytes > 24000:
+            findings.append(
+                {
+                    "severity": "WARNING",
+                    "code": "SKILL_BODY_OVER_24KB",
+                    "path": str(skill_md),
+                    "message": f"SKILL.md body is {body_bytes} bytes (> 24000); only the first 24000 bytes are loaded",
+                }
+            )
+
         def _check_md_links(md_path: Path, md_body: str) -> None:
             cleaned = _strip_code_spans(md_body)
             for m in MD_LINK_RE.finditer(cleaned):
@@ -979,14 +1345,25 @@ def cmd_lint(args: argparse.Namespace) -> int:
                         }
                     )
 
-        _check_md_links(skill_md, body)
-        refs_dir = skill_dir / "references"
-        if refs_dir.is_dir() and not is_link_or_junction(refs_dir):
-            for rf in sorted(refs_dir.glob("*.md")):
-                if rf.is_file() and not is_link_or_junction(rf):
-                    _check_md_links(rf, rf.read_text(encoding="utf-8-sig", errors="replace"))
+        lint_skill_dir = skill_dir
+        if is_link_or_junction(skill_dir):
+            try:
+                lint_skill_dir = skill_dir.resolve(strict=True)
+            except (OSError, RuntimeError):
+                lint_skill_dir = skill_dir
 
-        _lint_dir_files(skill_dir, findings, seen_files, reported_plugin_jsons)
+        _check_md_links(skill_md, body)
+        refs_dir = lint_skill_dir / "references"
+        if refs_dir.is_dir() and not is_link_or_junction(refs_dir):
+            for dirpath, dirnames, filenames in os.walk(refs_dir, followlinks=False):
+                dp = Path(dirpath)
+                dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS and not is_link_or_junction(dp / d)]
+                for fn in sorted(filenames):
+                    rf = dp / fn
+                    if rf.suffix.lower() == ".md" and rf.is_file() and not is_link_or_junction(rf):
+                        _check_md_links(rf, rf.read_text(encoding="utf-8-sig", errors="replace"))
+
+        _lint_dir_files(lint_skill_dir, findings, seen_files, reported_plugin_jsons)
 
     for p in target_plugins:
         _lint_dir_files(Path(p["path"]), findings, seen_files, reported_plugin_jsons)
@@ -996,7 +1373,9 @@ def cmd_lint(args: argparse.Namespace) -> int:
             rp = Path(root_str)
             if rp.is_file():
                 _lint_file(rp, findings, seen_files, reported_plugin_jsons)
-            elif rp.is_dir() and rp.name in ("rules", "mcp"):
+            elif rp.is_dir() and (
+                rp.name in ("rules", "mcp") or (rp.name == "plugins" and rp.parent.name == ".agents")
+            ):
                 _lint_dir_files(rp, findings, seen_files, reported_plugin_jsons)
 
     err_count = sum(1 for f in findings if f["severity"] == "ERROR")
@@ -1050,7 +1429,143 @@ def _is_valid_cid(cid: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9._-]+", cid))
 
 
-def _verify_lite(audit_dir: Path, target_spec: str, expected_slugs: set[str]) -> list[str]:
+def _build_inventory_maps(
+    inv: dict[str, Any],
+) -> tuple[dict[str, Path], dict[str, str | None], dict[str, Path], dict[str, list[Path]]]:
+    skill_dir_map: dict[str, Path] = {}
+    skill_plugin_map: dict[str, str | None] = {}
+    plugin_dir_map: dict[str, Path] = {}
+    plugin_skill_dirs: dict[str, list[Path]] = {}
+    for p in inv.get("plugins", []):
+        if isinstance(p, dict) and p.get("name") and p.get("path"):
+            plugin_dir_map[p["name"]] = Path(p["path"]).resolve()
+    for s in inv.get("skills", []):
+        if isinstance(s, dict) and s.get("slug") and s.get("path"):
+            sdir = Path(s["path"]).resolve().parent
+            skill_dir_map[s["slug"]] = sdir
+            pname = s.get("plugin")
+            skill_plugin_map[s["slug"]] = pname
+            if pname:
+                plugin_skill_dirs.setdefault(pname, []).append(sdir)
+    return skill_dir_map, skill_plugin_map, plugin_dir_map, plugin_skill_dirs
+
+
+def _load_lint_findings(lint_path: Path) -> tuple[list[Path], str | None]:
+    if not lint_path.is_file() or lint_path.stat().st_size == 0:
+        return [], f"MISSING or empty raw/lint.json: {lint_path}"
+    try:
+        lint_data = read_json_object(lint_path)
+    except Exception as exc:
+        return [], f"INVALID JSON in {lint_path}: {exc}"
+    raw_findings = lint_data.get("findings")
+    if not isinstance(raw_findings, list):
+        return [], f"INVALID raw/lint.json ({lint_path}): 'findings' must be a list"
+    paths: list[Path] = []
+    for lf in raw_findings:
+        if isinstance(lf, dict) and isinstance(lf.get("path"), str) and lf["path"].strip():
+            paths.append(Path(lf["path"]).resolve())
+    return paths, None
+
+
+def _path_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _skill_has_lint_findings(
+    slug: str,
+    lint_finding_paths: list[Path],
+    skill_dir_map: dict[str, Path],
+    skill_plugin_map: dict[str, str | None],
+    plugin_dir_map: dict[str, Path],
+    plugin_skill_dirs: dict[str, list[Path]],
+) -> bool:
+    sdir = skill_dir_map.get(slug)
+    pname = skill_plugin_map.get(slug)
+    pdir = plugin_dir_map.get(pname) if pname else None
+    sibling_dirs = [d for d in plugin_skill_dirs.get(pname, []) if d != sdir] if pname else []
+    is_top_level_dir = bool(pdir and sdir and sdir == (pdir / "skills"))
+    for lp in lint_finding_paths:
+        if sdir and _path_within(lp, sdir) and not (is_top_level_dir and any(_path_within(lp, sib) for sib in sibling_dirs)):
+            return True
+        if pdir and _path_within(lp, pdir) and not any(_path_within(lp, sib) for sib in sibling_dirs):
+            return True
+    return False
+
+
+def _finding_targets_skill(target: str, slug: str, plugin_name: str | None) -> bool:
+    t = target.strip()
+    if t in (slug, f"skill:{slug}"):
+        return True
+    if plugin_name and t in (plugin_name, f"plugin:{plugin_name}"):
+        return True
+    return False
+
+
+def _verify_snapshot_pair(audit_dir: Path, target_spec: str) -> list[str]:
+    pre_path = audit_dir / "raw" / "pre_hashes.json"
+    post_path = audit_dir / "raw" / "post_hashes.json"
+    if not pre_path.is_file() or pre_path.stat().st_size == 0:
+        return []
+    if not post_path.is_file() or post_path.stat().st_size == 0:
+        return []
+
+    errors: list[str] = []
+    pre: dict[str, Any] | None = None
+    post: dict[str, Any] | None = None
+    try:
+        pre = read_json_object(pre_path)
+    except Exception as exc:
+        errors.append(f"INVALID JSON in {pre_path}: {exc}")
+    try:
+        post = read_json_object(post_path)
+    except Exception as exc:
+        errors.append(f"INVALID JSON in {post_path}: {exc}")
+    if errors or pre is None or post is None:
+        return errors
+
+    pre_target = pre.get("target", "machine")
+    post_target = post.get("target", "machine")
+    if pre_target != target_spec:
+        errors.append(f"pre_hashes.json target mismatch: expected {target_spec!r}, got {pre_target!r}")
+    if post_target != target_spec:
+        errors.append(f"post_hashes.json target mismatch: expected {target_spec!r}, got {post_target!r}")
+    if errors:
+        return errors
+
+    try:
+        diff = _diff_snapshots(pre, post)
+    except ValueError as exc:
+        errors.append(f"snapshot diff failed: {exc}")
+        return errors
+
+    if diff["status"] != "PASS":
+        parts = []
+        for key in (
+            "added",
+            "deleted",
+            "modified",
+            "symlinks_added",
+            "symlinks_deleted",
+            "symlinks_changed",
+            "skipped_dirs_added",
+            "skipped_dirs_deleted",
+        ):
+            if diff[key]:
+                parts.append(f"{key}={len(diff[key])}")
+        errors.append(f"INTEGRITY_FAILED: pre_hashes.json != post_hashes.json ({', '.join(parts)})")
+    return errors
+
+
+def _verify_lite(
+    audit_dir: Path,
+    target_spec: str,
+    expected_slugs: set[str],
+    inv_maps: tuple[dict[str, Path], dict[str, str | None], dict[str, Path], dict[str, list[Path]]] | None = None,
+) -> list[str]:
     errors: list[str] = []
     required = [
         audit_dir / "raw" / "pre_hashes.json",
@@ -1065,6 +1580,27 @@ def _verify_lite(audit_dir: Path, target_spec: str, expected_slugs: set[str]) ->
         if not req.is_file() or req.stat().st_size == 0:
             errors.append(f"MISSING or empty required lite artifact: {req}")
 
+    errors.extend(_verify_snapshot_pair(audit_dir, target_spec))
+
+    if inv_maps is None:
+        inv_path = audit_dir / "raw" / "inventory.json"
+        if inv_path.is_file() and inv_path.stat().st_size > 0:
+            try:
+                inv_maps = _build_inventory_maps(read_json_object(inv_path))
+            except Exception:
+                inv_maps = ({}, {}, {}, {})
+        else:
+            inv_maps = ({}, {}, {}, {})
+    skill_dir_map, skill_plugin_map, plugin_dir_map, plugin_skill_dirs = inv_maps
+
+    lint_path = audit_dir / "raw" / "lint.json"
+    lint_finding_paths: list[Path] = []
+    lint_error_msg: str | None = None
+    if lint_path.is_file() and lint_path.stat().st_size > 0:
+        lint_finding_paths, lint_error_msg = _load_lint_findings(lint_path)
+        if lint_error_msg:
+            errors.append(lint_error_msg)
+
     ledger_path = audit_dir / "audit_ledger.json"
     if ledger_path.is_file():
         try:
@@ -1073,6 +1609,15 @@ def _verify_lite(audit_dir: Path, target_spec: str, expected_slugs: set[str]) ->
                 errors.append(f"lite depth requires audit_ledger.json depth='lite' (got {ledger.get('depth')!r})")
             if ledger.get("target") != target_spec:
                 errors.append(f"audit_ledger.json target mismatch: expected {target_spec!r}, got {ledger.get('target')!r}")
+            findings = ledger.get("findings")
+            errors.extend(_validate_findings_list(findings))
+            blocking_findings = [
+                f for f in (findings if isinstance(findings, list) else [])
+                if isinstance(f, dict)
+                and f.get("severity") in BLOCKING_FINDING_SEVERITIES
+                and isinstance(f.get("target"), str)
+                and f["target"].strip()
+            ]
             skills = ledger.get("skills")
             if not isinstance(skills, list):
                 errors.append("audit_ledger.json missing required 'skills' list")
@@ -1094,6 +1639,25 @@ def _verify_lite(audit_dir: Path, target_spec: str, expected_slugs: set[str]) ->
                     cert = s.get("certification")
                     if cert not in {"STATIC_CLEAN", "NEEDS_WORK"}:
                         errors.append(f"lite depth requires certification in {{'STATIC_CLEAN', 'NEEDS_WORK'}} (skill={slug!r}, got {cert!r})")
+                    if cert == "STATIC_CLEAN":
+                        if lint_error_msg is None and lint_path.is_file() and lint_path.stat().st_size > 0:
+                            if _skill_has_lint_findings(
+                                slug,
+                                lint_finding_paths,
+                                skill_dir_map,
+                                skill_plugin_map,
+                                plugin_dir_map,
+                                plugin_skill_dirs,
+                            ):
+                                errors.append(
+                                    f"audit_ledger.json skill {slug!r}: cannot be STATIC_CLEAN with lint findings in raw/lint.json"
+                                )
+                        pname = skill_plugin_map.get(slug)
+                        for bf in blocking_findings:
+                            if _finding_targets_skill(bf["target"], slug, pname):
+                                errors.append(
+                                    f"audit_ledger.json skill {slug!r}: cannot be STATIC_CLEAN with {bf['severity']} finding {bf.get('id', '?')!r} targeting {bf['target']!r}"
+                                )
                     if s.get("disposition") not in VALID_DISPOSITIONS:
                         errors.append(f"audit_ledger.json skill {slug!r}: invalid disposition={s.get('disposition')!r}")
                 missing = sorted(expected_slugs - seen_slugs)
@@ -1102,8 +1666,6 @@ def _verify_lite(audit_dir: Path, target_spec: str, expected_slugs: set[str]) ->
                 extra = sorted(seen_slugs - expected_slugs)
                 if extra:
                     errors.append(f"audit_ledger.json contains unexpected skills: {extra}")
-            findings = ledger.get("findings")
-            errors.extend(_validate_findings_list(findings))
             if isinstance(findings, list) and findings:
                 rem_path = audit_dir / "REMEDIATION_PLAN.md"
                 if not rem_path.is_file() or rem_path.stat().st_size == 0:
@@ -1155,7 +1717,6 @@ def _verify_checkpoints(audit_dir: Path, expected_slugs: set[str]) -> list[str]:
     return errors
 
 
-VALID_CERTIFICATIONS = {"PRISTINE", "STATIC_CLEAN", "NEEDS_WORK"}
 VALID_STANDARD_CERTIFICATIONS = {"PRISTINE", "NEEDS_WORK"}
 
 
@@ -1176,6 +1737,8 @@ def _verify_standard_deliverables(
         if not raw_req.is_file() or raw_req.stat().st_size == 0:
             errors.append(f"MISSING or empty required Phase 0/4 artifact: {raw_req}")
 
+    errors.extend(_verify_snapshot_pair(audit_dir, target_spec))
+
     report_path = audit_dir / "MASTER_AUDIT_REPORT.md"
     if not report_path.is_file() or report_path.stat().st_size == 0:
         errors.append(f"MISSING or empty MASTER_AUDIT_REPORT.md: {report_path}")
@@ -1190,6 +1753,15 @@ def _verify_standard_deliverables(
                 errors.append(f"standard depth requires audit_ledger.json depth='standard' (got {ledger.get('depth')!r})")
             if ledger.get("target") != target_spec:
                 errors.append(f"audit_ledger.json target mismatch: expected {target_spec!r}, got {ledger.get('target')!r}")
+            findings = ledger.get("findings")
+            errors.extend(_validate_findings_list(findings))
+            blocking_findings = [
+                f for f in (findings if isinstance(findings, list) else [])
+                if isinstance(f, dict)
+                and f.get("severity") in BLOCKING_FINDING_SEVERITIES
+                and isinstance(f.get("target"), str)
+                and f["target"].strip()
+            ]
             skills = ledger.get("skills")
             if not isinstance(skills, list):
                 errors.append("audit_ledger.json missing required 'skills' list")
@@ -1214,6 +1786,13 @@ def _verify_standard_deliverables(
                         errors.append(f"audit_ledger.json skill {slug!r}: standard depth requires boolean pristine (got {pristine!r})")
                     elif cert in VALID_STANDARD_CERTIFICATIONS and pristine != (cert == "PRISTINE"):
                         errors.append(f"audit_ledger.json skill {slug!r}: pristine={pristine!r} contradicts certification={cert!r}")
+                    if pristine is True or cert == "PRISTINE":
+                        pname = skill_plugin_map.get(slug)
+                        for bf in blocking_findings:
+                            if _finding_targets_skill(bf["target"], slug, pname):
+                                errors.append(
+                                    f"audit_ledger.json skill {slug!r}: cannot be PRISTINE/pristine=true with {bf['severity']} finding {bf.get('id', '?')!r} targeting {bf['target']!r}"
+                                )
                     if s.get("disposition") not in VALID_DISPOSITIONS:
                         errors.append(f"audit_ledger.json skill {slug!r}: invalid disposition={s.get('disposition')!r}")
                     if slug in tdd_results:
@@ -1229,8 +1808,6 @@ def _verify_standard_deliverables(
                 if extra:
                     errors.append(f"audit_ledger.json contains unexpected skills: {extra}")
 
-            findings = ledger.get("findings")
-            errors.extend(_validate_findings_list(findings))
             if isinstance(findings, list) and findings:
                 rem_path = audit_dir / "REMEDIATION_PLAN.md"
                 if not rem_path.is_file() or rem_path.stat().st_size == 0:
@@ -1262,7 +1839,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"ERROR: failed to parse inventory.json at {inv_path}: {exc}", file=sys.stderr)
         return 2
     depth = args.depth
+    include_disabled = bool(getattr(args, "include_disabled", False))
     target_spec = args.target or inv.get("target", "machine")
+
+    inv_maps = _build_inventory_maps(inv)
 
     if depth == "lite":
         if target_spec and target_spec != "machine":
@@ -1274,12 +1854,17 @@ def cmd_verify(args: argparse.Namespace) -> int:
             target_spec = resolved["spec"]
             lite_expected = {s["slug"] for s in resolved["skills"]}
         else:
-            lite_expected = {s["slug"] for s in inv.get("skills", []) if s.get("ownership") != "BUILTIN"}
-        errors = _verify_lite(audit_dir, target_spec, lite_expected)
+            lite_expected = {
+                s["slug"]
+                for s in inv.get("skills", [])
+                if s.get("ownership") != "BUILTIN" and (include_disabled or s.get("enabled", True))
+            }
+        errors = _verify_lite(audit_dir, target_spec, lite_expected, inv_maps=inv_maps)
         result = {
             "status": "PASS" if not errors else "FAIL",
             "depth": "lite",
             "target": target_spec,
+            "include_disabled": include_disabled,
             "error_count": len(errors),
             "errors": errors,
         }
@@ -1299,59 +1884,21 @@ def cmd_verify(args: argparse.Namespace) -> int:
             return 2
         expected = [s["slug"] for s in resolved["skills"] if s.get("ownership") != "BUILTIN"]
     else:
-        expected = [s["slug"] for s in inv.get("skills", []) if s.get("ownership") != "BUILTIN"]
+        expected = [
+            s["slug"]
+            for s in inv.get("skills", [])
+            if s.get("ownership") != "BUILTIN" and (include_disabled or s.get("enabled", True))
+        ]
 
-    skill_dir_map: dict[str, Path] = {}
-    skill_plugin_map: dict[str, str | None] = {}
-    plugin_dir_map: dict[str, Path] = {}
-    plugin_skill_dirs: dict[str, list[Path]] = {}
-    for p in inv.get("plugins", []):
-        if isinstance(p, dict) and p.get("name") and p.get("path"):
-            plugin_dir_map[p["name"]] = Path(p["path"]).resolve()
-    for s in inv.get("skills", []):
-        if isinstance(s, dict) and s.get("slug") and s.get("path"):
-            sdir = Path(s["path"]).resolve().parent
-            skill_dir_map[s["slug"]] = sdir
-            pname = s.get("plugin")
-            skill_plugin_map[s["slug"]] = pname
-            if pname:
-                plugin_skill_dirs.setdefault(pname, []).append(sdir)
+    skill_dir_map, skill_plugin_map, plugin_dir_map, plugin_skill_dirs = inv_maps
 
-    lint_parse_error = False
-    lint_finding_paths: list[Path] = []
+    errors: list[str] = []
     lint_path = audit_dir / "raw" / "lint.json"
-    if lint_path.is_file():
-        try:
-            lint_data = read_json_object(lint_path)
-            for lf in lint_data.get("findings", []):
-                if isinstance(lf, dict) and isinstance(lf.get("path"), str) and lf["path"].strip():
-                    lint_finding_paths.append(Path(lf["path"]).resolve())
-        except Exception:
-            lint_parse_error = True
-
-    def _path_within(child: Path, parent: Path) -> bool:
-        try:
-            child.relative_to(parent)
-            return True
-        except ValueError:
-            return False
-
-    def _skill_has_lint_findings(slug: str) -> bool:
-        if lint_parse_error:
-            return True
-        sdir = skill_dir_map.get(slug)
-        pname = skill_plugin_map.get(slug)
-        pdir = plugin_dir_map.get(pname) if pname else None
-        sibling_dirs = [d for d in plugin_skill_dirs.get(pname, []) if d != sdir] if pname else []
-        for lp in lint_finding_paths:
-            if sdir and _path_within(lp, sdir):
-                return True
-            if pdir and _path_within(lp, pdir) and not any(_path_within(lp, sib) for sib in sibling_dirs):
-                return True
-        return False
+    lint_finding_paths, lint_error_msg = _load_lint_findings(lint_path)
+    if lint_error_msg:
+        errors.append(lint_error_msg)
 
     tdd_dir = audit_dir / "tdd"
-    errors: list[str] = []
     global_ids: dict[str, str] = {}
     tdd_results: dict[str, dict[str, Any]] = {}
 
@@ -1481,7 +2028,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 errors.append(f"{slug}: pristine=true requires has_high_or_critical_finding=false")
             if has_medium_or_low is True:
                 errors.append(f"{slug}: pristine=true requires has_medium_or_low_finding=false")
-            if _skill_has_lint_findings(slug):
+            if lint_error_msg:
+                errors.append(f"{slug}: cannot verify pristine=true ({lint_error_msg})")
+            elif _skill_has_lint_findings(
+                slug,
+                lint_finding_paths,
+                skill_dir_map,
+                skill_plugin_map,
+                plugin_dir_map,
+                plugin_skill_dirs,
+            ):
                 errors.append(f"{slug}: pristine=true requires 0 lint errors/warnings for this skill or its parent plugin in raw/lint.json")
             if d.get("verdict") != "PASS_STRONG":
                 errors.append(f"{slug}: pristine=true requires verdict='PASS_STRONG' (got {d.get('verdict')!r})")
@@ -1518,6 +2074,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "status": "PASS" if not errors else "FAIL",
         "depth": "standard",
         "target": target_spec,
+        "include_disabled": include_disabled,
         "check_deliverables": bool(args.check_deliverables),
         "expected_non_builtin_skills": len(expected),
         "error_count": len(errors),
@@ -1556,6 +2113,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--target", help="Optional target scope: 'plugin:<name>' or 'skill:<slug-or-name>'.")
     pl.add_argument("--out", help="Optional output JSON report path.")
     pl.add_argument("--strict", action="store_true", help="Exit 1 on warnings as well as errors.")
+    pl.add_argument("--include-disabled", action="store_true", help="Include disabled plugins and their skills on machine scope.")
     pl.add_argument("--home", help="Override home directory (for testing).")
     pl.set_defaults(func=cmd_lint)
 
@@ -1563,6 +2121,7 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--audit-dir", required=True, help="Audit output directory containing raw/ and tdd/.")
     pv.add_argument("--depth", choices=sorted(VALID_DEPTHS), default="standard", help="Audit depth (default: standard).")
     pv.add_argument("--target", help="Optional target scope override: 'plugin:<name>' or 'skill:<slug-or-name>'.")
+    pv.add_argument("--include-disabled", action="store_true", help="Include disabled plugins and their skills on machine scope.")
     pv.add_argument(
         "--check-deliverables",
         action="store_true",
