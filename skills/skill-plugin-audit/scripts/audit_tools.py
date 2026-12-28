@@ -23,7 +23,9 @@ import math
 import os
 import platform
 import re
+import shlex
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -35,13 +37,26 @@ VALID_ATTRIBUTIONS = {"none", "native_model", "user_rules_overlap", "leaked_desc
 VALID_VERDICTS = {"PASS_STRONG", "PASS_REDUNDANT", "PARTIAL_NOISY", "FAIL_INEFFECTIVE"}
 VALID_DISPOSITIONS = {"KEEP", "TIGHTEN", "SPLIT", "MERGE", "DEMOTE_TO_RULE", "RETIRE"}
 VALID_DEPTHS = {"standard", "lite"}
+VALID_SEVERITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "BLOAT-SIMPLIFY"}
+VALID_FINDING_STATUSES = {"VERIFIED", "UNVERIFIED"}
+WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 INVISIBLE_CHARS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
-MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
-FENCED_CODE_RE = re.compile(r"```.*?```", flags=re.S)
+MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\((<[^>]+>|[^)\s]+(?:\s+[^)]*)?)\)")
+FENCED_CODE_RE = re.compile(
+    r"(?m)^[ \t]{0,3}(?:(`{3,})[^\n]*\r?\n(?:.*?\r?\n)??[ \t]{0,3}\1`*|(~{3,})[^\n]*\r?\n(?:.*?\r?\n)??[ \t]{0,3}\2~*)[ \t]*(?:\r?\n|\Z)",
+    flags=re.S,
+)
 INLINE_CODE_RE = re.compile(r"`[^`]*`")
-UNPINNED_RUNNER_RE = re.compile(r"""\b(?:npx\s+-y\s+["']?(?!@?[\w./-]+@\d)|uvx\s+["']?(?![\w.-]+==))""")
-INLINE_SECRET_RE = re.compile(r"(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z\-_]{35})")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.S)
+UNPINNED_RUNNER_RE = re.compile(r"""\b(?:npx\s+(?:-y|--yes)\s+["']?(?!@?[\w./-]+@\d)|uvx\s+["']?(?![\w.-]+==))""")
+INLINE_SECRET_RE = re.compile(
+    r"(?:sk-(?:proj-|ant-api\d*-)?[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z\-_]{35}|AKIA[0-9A-Z]{16})"
+)
 
 
 def get_candidate_roots(home: Path) -> dict[str, Path]:
@@ -62,6 +77,13 @@ def get_candidate_roots(home: Path) -> dict[str, Path]:
 
 def is_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def read_json_object(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError(f"JSON root must be an object in {path}")
+    return data
 
 
 def sha256_file(path: Path) -> str:
@@ -91,13 +113,26 @@ def parse_target_spec(target: str) -> tuple[str, str]:
     return kind, ident
 
 
+def _strip_yaml_scalar(val: str) -> str:
+    v = val.strip()
+    if not v:
+        return ""
+    if v[0] in ("'", '"'):
+        q = v[0]
+        end = v.find(q, 1)
+        if end != -1:
+            return v[1:end]
+        return v.strip("'\"")
+    return re.sub(r"\s+#.*$", "", v).strip()
+
+
 def parse_frontmatter(text: str) -> tuple[str, str, int]:
-    m = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n)?", text, flags=re.S)
+    m = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", text, flags=re.S)
     if not m:
         return "", "", 0
     fm = m.group(1)
     name_m = re.search(r"(?m)^name:[ \t]*(.+?)[ \t]*$", fm)
-    name = name_m.group(1).strip().strip("'\"") if name_m else ""
+    name = _strip_yaml_scalar(name_m.group(1)) if name_m else ""
 
     desc = ""
     lines = fm.splitlines()
@@ -114,7 +149,13 @@ def parse_frontmatter(text: str) -> tuple[str, str, int]:
                         break
                 desc = " ".join(parts)
             else:
-                desc = val.strip("'\"")
+                parts = [_strip_yaml_scalar(val)]
+                for nxt in lines[i + 1 :]:
+                    if re.match(r"^[ \t]+\S", nxt):
+                        parts.append(_strip_yaml_scalar(nxt))
+                    elif re.match(r"^\S", nxt):
+                        break
+                desc = " ".join(p for p in parts if p)
             break
     return name, desc, len(m.group(0))
 
@@ -138,8 +179,8 @@ def scan_inventory(home: Path, owners: list[str]) -> tuple[dict[str, Any], list[
     cfg_plugins: dict[str, Any] = {}
     if roots["config_json"].is_file():
         try:
-            cfg = json.loads(roots["config_json"].read_text(encoding="utf-8"))
-            if isinstance(cfg, dict) and isinstance(cfg.get("plugins"), dict):
+            cfg = read_json_object(roots["config_json"])
+            if isinstance(cfg.get("plugins"), dict):
                 cfg_plugins = cfg["plugins"]
         except Exception as exc:
             print(f"WARN: failed to parse {roots['config_json']}: {exc}", file=sys.stderr)
@@ -163,20 +204,20 @@ def scan_inventory(home: Path, owners: list[str]) -> tuple[dict[str, Any], list[
         return f"{cand}-{idx}"
 
     def scan_skills_root(root: Path, ownership: str, enabled: bool, plugin_name: str | None) -> int:
-        if not root.is_dir():
+        if is_link_or_junction(root) or not root.is_dir():
             return 0
         count = 0
         for item in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-            if item.is_file():
+            if is_link_or_junction(item) or item.is_file():
                 stray_items.append(str(item))
                 continue
             if not item.is_dir():
                 continue
             skill_md = item / "SKILL.md"
-            if not skill_md.is_file():
+            if is_link_or_junction(skill_md) or not skill_md.is_file():
                 stray_items.append(str(item))
                 continue
-            raw = skill_md.read_text(encoding="utf-8", errors="replace")
+            raw = skill_md.read_text(encoding="utf-8-sig", errors="replace")
             fm_name, fm_desc, fm_len = parse_frontmatter(raw)
             body_text = raw[fm_len:]
             slug = make_slug(item.name, plugin_name)
@@ -212,7 +253,7 @@ def scan_inventory(home: Path, owners: list[str]) -> tuple[dict[str, Any], list[
     plugin_dirs_on_disk: set[str] = set()
     if roots["config_plugins"].is_dir():
         for pdir in sorted(roots["config_plugins"].iterdir(), key=lambda p: p.name.lower()):
-            if not pdir.is_dir():
+            if is_link_or_junction(pdir) or not pdir.is_dir():
                 stray_items.append(str(pdir))
                 continue
             pname = pdir.name
@@ -228,13 +269,11 @@ def scan_inventory(home: Path, owners: list[str]) -> tuple[dict[str, Any], list[
                 pj = pdir / "plugin.json"
                 if pj.is_file():
                     try:
-                        pmeta = json.loads(pj.read_text(encoding="utf-8"))
-                        if not isinstance(pmeta, dict):
-                            raise ValueError("plugin.json root must be a JSON object")
+                        pmeta = read_json_object(pj)
                         atext = _author_text(pmeta.get("author"))
                         if atext:
                             alower = atext.lower()
-                            if not any(o in alower for o in owners):
+                            if not any(re.search(rf"\b{re.escape(o)}\b", alower) for o in owners):
                                 ownership = "THIRD_PARTY_LOCAL"
                     except Exception as exc:
                         ownership = "UNKNOWN"
@@ -263,12 +302,17 @@ def scan_inventory(home: Path, owners: list[str]) -> tuple[dict[str, Any], list[
             budget_entries.append(
                 {"slug": key, "kind": "always_on_rule", "ownership": "OWNED", "enabled": True, "frontmatter": m, "body": m}
             )
-    if roots["config_rules"].is_dir():
+    if roots["config_rules"].is_dir() and not is_link_or_junction(roots["config_rules"]):
         for rf in sorted(roots["config_rules"].glob("*.md")):
-            raw = rf.read_text(encoding="utf-8", errors="replace")
+            if is_link_or_junction(rf):
+                continue
+            raw = rf.read_text(encoding="utf-8-sig", errors="replace")
             m = text_metrics(raw)
+            fm_m = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", raw, flags=re.S)
+            is_always_on = bool(fm_m and re.search(r"(?m)^trigger:[ \t]*always_on[ \t]*$", fm_m.group(1)))
+            rkind = "always_on_rule" if is_always_on else "conditional_rule"
             budget_entries.append(
-                {"slug": f"rule--{rf.stem}", "kind": "conditional_rule", "ownership": "OWNED", "enabled": True, "frontmatter": m, "body": m}
+                {"slug": f"rule--{rf.stem}", "kind": rkind, "ownership": "OWNED", "enabled": True, "frontmatter": m, "body": m}
             )
 
     if roots["agy_mcp_dir"].is_dir():
@@ -354,19 +398,31 @@ def resolve_target(inv: dict[str, Any], target_spec: str) -> dict[str, Any]:
     raise LookupError(f"Skill {ident!r} not found in inventory")
 
 
+def _read_link_target(path: Path) -> str:
+    if not path.is_symlink():
+        return "<junction>"
+    try:
+        return os.readlink(path)
+    except OSError as exc:
+        return f"<unreadable-symlink: {exc}>"
+
+
 def collect_hashes(roots: list[Path], target_label: str = "machine") -> dict[str, Any]:
     files: dict[str, str] = {}
     symlinks: dict[str, str] = {}
     skipped_dirs: list[str] = []
 
     for root in roots:
+        if is_link_or_junction(root):
+            symlinks[str(root)] = _read_link_target(root)
+            continue
         if not root.exists():
             continue
-        if is_link_or_junction(root):
-            symlinks[str(root)] = os.readlink(root) if root.is_symlink() else "<junction>"
-            continue
         if root.is_file():
-            files[str(root)] = sha256_file(root)
+            try:
+                files[str(root)] = sha256_file(root)
+            except OSError as exc:
+                files[str(root)] = f"<read-error: {exc}>"
             continue
 
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -377,7 +433,7 @@ def collect_hashes(roots: list[Path], target_label: str = "machine") -> dict[str
                 if d in SKIP_DIRS:
                     skipped_dirs.append(str(full_d))
                 elif is_link_or_junction(full_d):
-                    symlinks[str(full_d)] = os.readlink(full_d) if full_d.is_symlink() else "<junction>"
+                    symlinks[str(full_d)] = _read_link_target(full_d)
                 else:
                     kept.append(d)
             dirnames[:] = kept
@@ -385,9 +441,12 @@ def collect_hashes(roots: list[Path], target_label: str = "machine") -> dict[str
             for fn in sorted(filenames):
                 fp = dp / fn
                 if is_link_or_junction(fp):
-                    symlinks[str(fp)] = os.readlink(fp) if fp.is_symlink() else "<junction>"
+                    symlinks[str(fp)] = _read_link_target(fp)
                 else:
-                    files[str(fp)] = sha256_file(fp)
+                    try:
+                        files[str(fp)] = sha256_file(fp)
+                    except OSError as exc:
+                        files[str(fp)] = f"<read-error: {exc}>"
 
     return {
         "os": platform.system(),
@@ -429,28 +488,48 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         if not pre_path.is_file():
             print(f"ERROR: --diff file not found: {pre_path}", file=sys.stderr)
             return 2
-        pre = json.loads(pre_path.read_text(encoding="utf-8"))
+        try:
+            pre = read_json_object(pre_path)
+        except Exception as exc:
+            print(f"ERROR: failed to parse --diff JSON {pre_path}: {exc}", file=sys.stderr)
+            return 2
         pre_target = pre.get("target", "machine")
         if pre_target != snap["target"]:
             print(f"ERROR: snapshot target mismatch: pre={pre_target!r} vs post={snap['target']!r}", file=sys.stderr)
             return 2
 
-        pre_files: dict[str, str] = pre.get("files", {})
-        post_files: dict[str, str] = snap["files"]
-        added = sorted(set(post_files) - set(pre_files))
-        deleted = sorted(set(pre_files) - set(post_files))
-        modified = sorted(k for k in set(pre_files) & set(post_files) if pre_files[k] != post_files[k])
+        pre_files_raw = pre.get("files", {})
+        pre_links_raw = pre.get("symlinks", {})
+        pre_skipped_raw = pre.get("skipped_dirs", [])
+        if (
+            not isinstance(pre_files_raw, dict)
+            or not isinstance(pre_links_raw, dict)
+            or not isinstance(pre_skipped_raw, list)
+        ):
+            print(f"ERROR: malformed snapshot structure in {pre_path} (expected dict files/symlinks and list skipped_dirs)", file=sys.stderr)
+            return 2
 
-        pre_links: dict[str, str] = pre.get("symlinks", {})
-        post_links: dict[str, str] = snap["symlinks"]
-        links_added = sorted(set(post_links) - set(pre_links))
-        links_deleted = sorted(set(pre_links) - set(post_links))
-        links_changed = sorted(k for k in set(pre_links) & set(post_links) if pre_links[k] != post_links[k])
+        norm = os.path.normcase if (pre.get("os") == "Windows" or snap.get("os") == "Windows") else (lambda s: s)
 
-        pre_skipped = set(pre.get("skipped_dirs", []))
-        post_skipped = set(snap["skipped_dirs"])
-        skipped_added = sorted(post_skipped - pre_skipped)
-        skipped_deleted = sorted(pre_skipped - post_skipped)
+        def _norm_map(d: dict[str, str]) -> dict[str, tuple[str, str]]:
+            return {norm(str(k)): (str(k), str(v)) for k, v in d.items()}
+
+        pre_files_m = _norm_map(pre_files_raw)
+        post_files_m = _norm_map(snap["files"])
+        added = sorted(post_files_m[k][0] for k in set(post_files_m) - set(pre_files_m))
+        deleted = sorted(pre_files_m[k][0] for k in set(pre_files_m) - set(post_files_m))
+        modified = sorted(post_files_m[k][0] for k in set(pre_files_m) & set(post_files_m) if pre_files_m[k][1] != post_files_m[k][1])
+
+        pre_links_m = _norm_map(pre_links_raw)
+        post_links_m = _norm_map(snap["symlinks"])
+        links_added = sorted(post_links_m[k][0] for k in set(post_links_m) - set(pre_links_m))
+        links_deleted = sorted(pre_links_m[k][0] for k in set(pre_links_m) - set(post_links_m))
+        links_changed = sorted(post_links_m[k][0] for k in set(pre_links_m) & set(post_links_m) if pre_links_m[k][1] != post_links_m[k][1])
+
+        pre_skipped_m = {norm(str(s)): str(s) for s in pre_skipped_raw}
+        post_skipped_m = {norm(s): s for s in snap["skipped_dirs"]}
+        skipped_added = sorted(post_skipped_m[k] for k in set(post_skipped_m) - set(pre_skipped_m))
+        skipped_deleted = sorted(pre_skipped_m[k] for k in set(pre_skipped_m) - set(post_skipped_m))
 
         has_diff = any(
             (added, deleted, modified, links_added, links_deleted, links_changed, skipped_added, skipped_deleted)
@@ -530,17 +609,23 @@ def cmd_inventory(args: argparse.Namespace) -> int:
 
 
 def _strip_code_spans(md_text: str) -> str:
-    return INLINE_CODE_RE.sub("", FENCED_CODE_RE.sub("", md_text))
+    return HTML_COMMENT_RE.sub("", INLINE_CODE_RE.sub("", FENCED_CODE_RE.sub("", md_text)))
 
 
-VALUE_TAKING_FLAGS = {"-p", "--package", "--python", "--from", "--with", "--index-url", "--extra-index-url", "--prefix", "-c", "--cache-dir"}
+VALUE_TAKING_FLAGS = {"--python", "--with", "--index-url", "--extra-index-url", "--prefix", "-c", "--cache-dir"}
+PKG_SPEC_FLAGS = {"-p", "--package", "--from"}
 
 
-def _first_pkg_arg(args: list[Any]) -> str | None:
+def _extract_pkg_spec(args: list[Any]) -> str | None:
+    str_args = [a for a in args if isinstance(a, str)]
+    for i, a in enumerate(str_args):
+        if a in PKG_SPEC_FLAGS and i + 1 < len(str_args):
+            return str_args[i + 1]
+        for pf in ("--package=", "--from="):
+            if a.startswith(pf):
+                return a[len(pf) :]
     skip_next = False
-    for a in args:
-        if not isinstance(a, str):
-            continue
+    for a in str_args:
         if skip_next:
             skip_next = False
             continue
@@ -553,15 +638,76 @@ def _first_pkg_arg(args: list[Any]) -> str | None:
     return None
 
 
+_SHELL_CMD_PREFIXES = {"&", ".", "call", "sudo", "env", "nohup", "time", "command", "exec"}
+_SHELL_SEP_TOKENS = {";", "&&", "||", "|"}
+
+
+def _unquote_shell_token(tok: str) -> str:
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+        return tok[1:-1]
+    return tok
+
+
+def _has_unpinned_shell_runner(text: str) -> bool:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("::") or re.match(r"(?i)^@?rem(?:\s|$)", stripped):
+            continue
+        try:
+            lexer = shlex.shlex(stripped, posix=False, punctuation_chars=";&|")
+            lexer.whitespace_split = True
+            lexer.commenters = "#"
+            tokens = list(lexer)
+        except ValueError:
+            tokens = stripped.split()
+
+        segments: list[list[str]] = []
+        cur: list[str] = []
+        for tok in tokens:
+            if tok in _SHELL_SEP_TOKENS:
+                if cur:
+                    segments.append(cur)
+                    cur = []
+            else:
+                cur.append(tok)
+        if cur:
+            segments.append(cur)
+
+        for seg in segments:
+            idx = 0
+            while idx < len(seg):
+                t = _unquote_shell_token(seg[idx])
+                if t.lower() in _SHELL_CMD_PREFIXES or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", t):
+                    idx += 1
+                    continue
+                break
+            if idx >= len(seg):
+                continue
+            cmd_tok = _unquote_shell_token(seg[idx]).lstrip("@")
+            cmd = re.split(r"[/\\]", cmd_tok)[-1].lower()
+            rest = [_unquote_shell_token(a) for a in seg[idx + 1 :]]
+            if cmd in ("npx", "npx.cmd"):
+                if not any(a in ("-y", "--yes") for a in rest):
+                    continue
+                pkg = _extract_pkg_spec(rest)
+                if pkg and not re.search(r"(?<!^)@\d", pkg):
+                    return True
+            elif cmd in ("uvx", "uvx.exe"):
+                pkg = _extract_pkg_spec(rest)
+                if pkg and "==" not in pkg:
+                    return True
+    return False
+
+
 def _check_json_unpinned_runners(obj: Any) -> bool:
     if isinstance(obj, dict):
         cmd = obj.get("command")
         args = obj.get("args")
         if isinstance(cmd, str) and isinstance(args, list):
             c = Path(cmd).name.lower()
-            pkg = _first_pkg_arg(args)
+            pkg = _extract_pkg_spec(args)
             if c in ("npx", "npx.cmd") and pkg:
-                if not re.search(r"@\d", pkg):
+                if not re.search(r"(?<!^)@\d", pkg):
                     return True
             if c in ("uvx", "uvx.exe") and pkg:
                 if "==" not in pkg:
@@ -572,9 +718,20 @@ def _check_json_unpinned_runners(obj: Any) -> bool:
     return False
 
 
-def _lint_file(fp: Path, findings: list[dict[str, str]], seen_files: set[Path]) -> None:
-    resolved = fp.resolve()
-    if resolved in seen_files or not fp.is_file() or is_link_or_junction(fp):
+def _lint_file(
+    fp: Path,
+    findings: list[dict[str, str]],
+    seen_files: set[Path],
+    reported_plugin_jsons: set[Path] | None = None,
+) -> None:
+    if is_link_or_junction(fp) or not fp.is_file():
+        return
+    try:
+        resolved = fp.resolve()
+    except OSError as exc:
+        findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
+        return
+    if resolved in seen_files:
         return
     seen_files.add(resolved)
     ext = fp.suffix.lower()
@@ -597,7 +754,11 @@ def _lint_file(fp: Path, findings: list[dict[str, str]], seen_files: set[Path]) 
                 }
             )
 
-    if ext in {".md", ".py", ".ps1", ".js", ".mjs", ".ts", ".json", ".sh", ".yaml", ".yml"}:
+    text_exts = {
+        ".md", ".py", ".ps1", ".js", ".mjs", ".ts", ".json",
+        ".sh", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".env", ".xml", ".bat", ".cmd", ".txt",
+    }
+    if ext in text_exts or fp.name == ".env":
         text_bytes = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
         text = text_bytes.decode("utf-8", errors="replace")
         if INVISIBLE_CHARS_RE.search(text):
@@ -620,11 +781,13 @@ def _lint_file(fp: Path, findings: list[dict[str, str]], seen_files: set[Path]) 
             )
         if ext == ".json":
             unpinned = False
+            json_ok = False
             try:
                 parsed = json.loads(text)
+                json_ok = True
                 unpinned = _check_json_unpinned_runners(parsed)
             except Exception as exc:
-                if fp.name != "plugin.json":
+                if not (reported_plugin_jsons and resolved in reported_plugin_jsons):
                     findings.append(
                         {
                             "severity": "ERROR",
@@ -633,7 +796,7 @@ def _lint_file(fp: Path, findings: list[dict[str, str]], seen_files: set[Path]) 
                             "message": f"Invalid JSON: {exc}",
                         }
                     )
-            if not unpinned and UNPINNED_RUNNER_RE.search(text):
+            if not json_ok and not unpinned and UNPINNED_RUNNER_RE.search(text):
                 unpinned = True
             if unpinned:
                 findings.append(
@@ -644,10 +807,19 @@ def _lint_file(fp: Path, findings: list[dict[str, str]], seen_files: set[Path]) 
                         "message": "Unpinned npx -y or uvx runner detected",
                     }
                 )
+        elif ext in {".sh", ".ps1", ".bat", ".cmd"} and _has_unpinned_shell_runner(text):
+            findings.append(
+                {
+                    "severity": "WARNING",
+                    "code": "UNPINNED_RUNNER",
+                    "path": str(fp),
+                    "message": "Unpinned npx -y or uvx runner detected",
+                }
+            )
 
     if ext == ".py":
         try:
-            ast.parse(raw_bytes.decode("utf-8", errors="replace"), filename=str(fp))
+            ast.parse(raw_bytes, filename=str(fp))
         except SyntaxError as exc:
             findings.append(
                 {
@@ -659,14 +831,19 @@ def _lint_file(fp: Path, findings: list[dict[str, str]], seen_files: set[Path]) 
             )
 
 
-def _lint_dir_files(root: Path, findings: list[dict[str, str]], seen_files: set[Path]) -> None:
-    if not root.is_dir():
+def _lint_dir_files(
+    root: Path,
+    findings: list[dict[str, str]],
+    seen_files: set[Path],
+    reported_plugin_jsons: set[Path] | None = None,
+) -> None:
+    if is_link_or_junction(root) or not root.is_dir():
         return
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS and not is_link_or_junction(Path(dirpath) / d)]
         dp = Path(dirpath)
         for fn in sorted(filenames):
-            _lint_file(dp / fn, findings, seen_files)
+            _lint_file(dp / fn, findings, seen_files, reported_plugin_jsons)
 
 
 def cmd_lint(args: argparse.Namespace) -> int:
@@ -675,7 +852,11 @@ def cmd_lint(args: argparse.Namespace) -> int:
         if not inv_path.is_file():
             print(f"ERROR: inventory file not found: {inv_path}", file=sys.stderr)
             return 2
-        inv = json.loads(inv_path.read_text(encoding="utf-8"))
+        try:
+            inv = read_json_object(inv_path)
+        except Exception as exc:
+            print(f"ERROR: failed to parse inventory JSON {inv_path}: {exc}", file=sys.stderr)
+            return 2
     else:
         home = Path(args.home).expanduser() if args.home else Path.home()
         inv, _ = scan_inventory(home, [])
@@ -696,8 +877,13 @@ def cmd_lint(args: argparse.Namespace) -> int:
     findings: list[dict[str, str]] = []
 
     target_plugin_names = {p["name"] for p in target_plugins}
+    reported_plugin_jsons: set[Path] = set()
     for perr in inv.get("plugin_errors", []):
         if perr["plugin"] in target_plugin_names:
+            try:
+                reported_plugin_jsons.add(Path(perr["path"]).resolve())
+            except OSError:
+                pass
             findings.append(
                 {
                     "severity": "ERROR",
@@ -715,7 +901,7 @@ def cmd_lint(args: argparse.Namespace) -> int:
             findings.append({"severity": "ERROR", "code": "MISSING_SKILL_MD", "path": str(skill_md), "message": "SKILL.md missing"})
             continue
 
-        raw = skill_md.read_text(encoding="utf-8", errors="replace")
+        raw = skill_md.read_text(encoding="utf-8-sig", errors="replace")
         fm_name, fm_desc, fm_len = parse_frontmatter(raw)
         body = raw[fm_len:]
         folder = skill_dir.name
@@ -744,13 +930,13 @@ def cmd_lint(args: argparse.Namespace) -> int:
                         "message": f"description is {len(fm_desc)} chars (> 500)",
                     }
                 )
-            if len(fm_name) + len(fm_desc) > 1024:
+            if len(fm_name) + 2 + len(fm_desc) > 1024:
                 findings.append(
                     {
                         "severity": "ERROR",
                         "code": "FM_COMBINED_TOO_LONG",
                         "path": str(skill_md),
-                        "message": f"name + description is {len(fm_name) + len(fm_desc)} chars (> 1024)",
+                        "message": f"name + description is {len(fm_name) + 2 + len(fm_desc)} chars (> 1024)",
                     }
                 )
 
@@ -765,37 +951,53 @@ def cmd_lint(args: argparse.Namespace) -> int:
                 }
             )
 
-        cleaned = _strip_code_spans(body)
-        for m in MD_LINK_RE.finditer(cleaned):
-            href = m.group(1).strip().split()[0]
-            if not href or href.startswith(("http://", "https://", "mailto:", "#", "file://")) or "<" in href or ">" in href:
-                continue
-            rel = href.split("#", 1)[0]
-            if not rel:
-                continue
-            target_file = (skill_dir / rel).resolve()
-            if not target_file.exists():
-                findings.append(
-                    {
-                        "severity": "ERROR",
-                        "code": "BROKEN_REL_LINK",
-                        "path": str(skill_md),
-                        "message": f"Broken relative link: {href}",
-                    }
-                )
+        def _check_md_links(md_path: Path, md_body: str) -> None:
+            cleaned = _strip_code_spans(md_body)
+            for m in MD_LINK_RE.finditer(cleaned):
+                raw_href = m.group(1).strip()
+                if raw_href.startswith("<") and raw_href.endswith(">"):
+                    href = raw_href[1:-1].strip()
+                else:
+                    href = raw_href.split()[0] if raw_href else ""
+                if not href or href.startswith(("http://", "https://", "mailto:", "#", "file://")) or "<" in href or ">" in href:
+                    continue
+                rel = urllib.parse.unquote(href.split("#", 1)[0].split("?", 1)[0])
+                if not rel:
+                    continue
+                try:
+                    target_file = (md_path.parent / rel).resolve()
+                    exists = target_file.exists()
+                except OSError:
+                    exists = False
+                if not exists:
+                    findings.append(
+                        {
+                            "severity": "ERROR",
+                            "code": "BROKEN_REL_LINK",
+                            "path": str(md_path),
+                            "message": f"Broken relative link: {href}",
+                        }
+                    )
 
-        _lint_dir_files(skill_dir, findings, seen_files)
+        _check_md_links(skill_md, body)
+        refs_dir = skill_dir / "references"
+        if refs_dir.is_dir() and not is_link_or_junction(refs_dir):
+            for rf in sorted(refs_dir.glob("*.md")):
+                if rf.is_file() and not is_link_or_junction(rf):
+                    _check_md_links(rf, rf.read_text(encoding="utf-8-sig", errors="replace"))
+
+        _lint_dir_files(skill_dir, findings, seen_files, reported_plugin_jsons)
 
     for p in target_plugins:
-        _lint_dir_files(Path(p["path"]), findings, seen_files)
+        _lint_dir_files(Path(p["path"]), findings, seen_files, reported_plugin_jsons)
 
     if target_spec == "machine":
         for root_str in inv.get("roots_scanned", []):
             rp = Path(root_str)
             if rp.is_file():
-                _lint_file(rp, findings, seen_files)
+                _lint_file(rp, findings, seen_files, reported_plugin_jsons)
             elif rp.is_dir() and rp.name in ("rules", "mcp"):
-                _lint_dir_files(rp, findings, seen_files)
+                _lint_dir_files(rp, findings, seen_files, reported_plugin_jsons)
 
     err_count = sum(1 for f in findings if f["severity"] == "ERROR")
     warn_count = sum(1 for f in findings if f["severity"] == "WARNING")
@@ -818,9 +1020,41 @@ def cmd_lint(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
-def _verify_lite(audit_dir: Path) -> list[str]:
+def _validate_findings_list(findings: Any) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(findings, list):
+        return ["audit_ledger.json missing required 'findings' list"]
+    for idx, f in enumerate(findings):
+        if not isinstance(f, dict):
+            errors.append(f"audit_ledger.json findings[{idx}] must be an object")
+            continue
+        for req_str in ("id", "target", "summary"):
+            if not isinstance(f.get(req_str), str) or not f[req_str].strip():
+                errors.append(f"audit_ledger.json findings[{idx}] missing non-empty '{req_str}'")
+        if f.get("severity") not in VALID_SEVERITIES:
+            errors.append(f"audit_ledger.json findings[{idx}] invalid severity={f.get('severity')!r}")
+        if f.get("status") not in VALID_FINDING_STATUSES:
+            errors.append(f"audit_ledger.json findings[{idx}] invalid status={f.get('status')!r}")
+    return errors
+
+
+def _is_valid_cid(cid: str) -> bool:
+    if not cid or cid != cid.strip():
+        return False
+    if ".." in cid or "/" in cid or "\\" in cid or ":" in cid:
+        return False
+    if Path(cid).name != cid:
+        return False
+    if cid.split(".", 1)[0].upper() in WIN_RESERVED_NAMES:
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9._-]+", cid))
+
+
+def _verify_lite(audit_dir: Path, target_spec: str, expected_slugs: set[str]) -> list[str]:
     errors: list[str] = []
     required = [
+        audit_dir / "raw" / "pre_hashes.json",
+        audit_dir / "raw" / "post_hashes.json",
         audit_dir / "raw" / "inventory.json",
         audit_dir / "raw" / "catalog_budget.json",
         audit_dir / "raw" / "lint.json",
@@ -828,33 +1062,52 @@ def _verify_lite(audit_dir: Path) -> list[str]:
         audit_dir / "audit_ledger.json",
     ]
     for req in required:
-        if not req.is_file():
-            errors.append(f"MISSING required lite artifact: {req}")
+        if not req.is_file() or req.stat().st_size == 0:
+            errors.append(f"MISSING or empty required lite artifact: {req}")
 
     ledger_path = audit_dir / "audit_ledger.json"
     if ledger_path.is_file():
         try:
-            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-            if not isinstance(ledger, dict):
-                errors.append("audit_ledger.json root must be a JSON object")
+            ledger = read_json_object(ledger_path)
+            if ledger.get("depth") != "lite":
+                errors.append(f"lite depth requires audit_ledger.json depth='lite' (got {ledger.get('depth')!r})")
+            if ledger.get("target") != target_spec:
+                errors.append(f"audit_ledger.json target mismatch: expected {target_spec!r}, got {ledger.get('target')!r}")
+            skills = ledger.get("skills")
+            if not isinstance(skills, list):
+                errors.append("audit_ledger.json missing required 'skills' list")
             else:
-                if ledger.get("depth") != "lite":
-                    errors.append(f"lite depth requires audit_ledger.json depth='lite' (got {ledger.get('depth')!r})")
-                skills = ledger.get("skills")
-                if not isinstance(skills, list):
-                    errors.append("audit_ledger.json missing required 'skills' list")
-                else:
-                    for s in skills:
-                        if isinstance(s, dict):
-                            if s.get("pristine") is not None:
-                                errors.append(f"lite depth requires pristine=null (skill={s.get('slug')!r}, got {s.get('pristine')!r})")
-                            if str(s.get("certification", "")).upper() == "PRISTINE":
-                                errors.append(f"lite depth cannot certify PRISTINE (skill={s.get('slug')!r})")
-                findings = ledger.get("findings")
-                if not isinstance(findings, list):
-                    errors.append("audit_ledger.json missing required 'findings' list")
-                elif findings and not (audit_dir / "REMEDIATION_PLAN.md").is_file():
-                    errors.append("MISSING REMEDIATION_PLAN.md (audit_ledger.json has findings)")
+                seen_slugs: set[str] = set()
+                for s in skills:
+                    if not isinstance(s, dict):
+                        errors.append("audit_ledger.json skills entries must be objects")
+                        continue
+                    slug = s.get("slug")
+                    if not isinstance(slug, str) or not slug.strip():
+                        errors.append("audit_ledger.json skill entry missing non-empty 'slug'")
+                        continue
+                    if slug in seen_slugs:
+                        errors.append(f"audit_ledger.json duplicate skill slug: {slug!r}")
+                    seen_slugs.add(slug)
+                    if s.get("pristine") is not None:
+                        errors.append(f"lite depth requires pristine=null (skill={slug!r}, got {s.get('pristine')!r})")
+                    cert = s.get("certification")
+                    if cert not in {"STATIC_CLEAN", "NEEDS_WORK"}:
+                        errors.append(f"lite depth requires certification in {{'STATIC_CLEAN', 'NEEDS_WORK'}} (skill={slug!r}, got {cert!r})")
+                    if s.get("disposition") not in VALID_DISPOSITIONS:
+                        errors.append(f"audit_ledger.json skill {slug!r}: invalid disposition={s.get('disposition')!r}")
+                missing = sorted(expected_slugs - seen_slugs)
+                if missing:
+                    errors.append(f"audit_ledger.json missing expected skills: {missing}")
+                extra = sorted(seen_slugs - expected_slugs)
+                if extra:
+                    errors.append(f"audit_ledger.json contains unexpected skills: {extra}")
+            findings = ledger.get("findings")
+            errors.extend(_validate_findings_list(findings))
+            if isinstance(findings, list) and findings:
+                rem_path = audit_dir / "REMEDIATION_PLAN.md"
+                if not rem_path.is_file() or rem_path.stat().st_size == 0:
+                    errors.append("MISSING or empty REMEDIATION_PLAN.md (audit_ledger.json has findings)")
         except Exception as exc:
             errors.append(f"INVALID JSON in {ledger_path}: {exc}")
     return errors
@@ -874,27 +1127,125 @@ def _verify_checkpoints(audit_dir: Path, expected_slugs: set[str]) -> list[str]:
     covered: set[str] = set()
     for cf in cp_files:
         try:
-            d = json.loads(cf.read_text(encoding="utf-8"))
+            d = read_json_object(cf)
         except Exception as exc:
             errors.append(f"INVALID JSON in {cf}: {exc}")
             continue
-        if not isinstance(d, dict):
-            errors.append(f"{cf.name}: checkpoint must be a JSON object")
-            continue
+        if not isinstance(d.get("lead"), str) or not d["lead"].strip():
+            errors.append(f"{cf.name}: missing non-empty 'lead'")
         if d.get("status") != "DONE":
             errors.append(f"{cf.name}: status must be 'DONE' (got {d.get('status')!r})")
         sc = d.get("skills_completed")
-        if not isinstance(sc, list):
-            errors.append(f"{cf.name}: skills_completed must be a list")
+        if not isinstance(sc, list) or any(not isinstance(x, str) or not x.strip() for x in sc):
+            errors.append(f"{cf.name}: skills_completed must be a list of non-empty strings")
         else:
-            covered.update(str(x) for x in sc)
+            covered.update(sc)
         fc = d.get("findings_count")
         if not isinstance(fc, dict):
             errors.append(f"{cf.name}: findings_count must be an object")
+        else:
+            for sev in VALID_SEVERITIES:
+                val = fc.get(sev)
+                if not is_int(val) or val < 0:
+                    errors.append(f"{cf.name}: findings_count[{sev!r}] must be non-negative int (got {val!r})")
 
     missing = sorted(expected_slugs - covered)
     if missing:
         errors.append(f"checkpoints missing skills_completed coverage for: {missing}")
+    return errors
+
+
+VALID_CERTIFICATIONS = {"PRISTINE", "STATIC_CLEAN", "NEEDS_WORK"}
+VALID_STANDARD_CERTIFICATIONS = {"PRISTINE", "NEEDS_WORK"}
+
+
+def _verify_standard_deliverables(
+    audit_dir: Path,
+    target_spec: str,
+    expected_slugs: set[str],
+    tdd_results: dict[str, dict[str, Any]],
+    skill_plugin_map: dict[str, str | None],
+) -> list[str]:
+    errors: list[str] = []
+    for raw_req in (
+        audit_dir / "raw" / "catalog_budget.json",
+        audit_dir / "raw" / "lint.json",
+        audit_dir / "raw" / "pre_hashes.json",
+        audit_dir / "raw" / "post_hashes.json",
+    ):
+        if not raw_req.is_file() or raw_req.stat().st_size == 0:
+            errors.append(f"MISSING or empty required Phase 0/4 artifact: {raw_req}")
+
+    report_path = audit_dir / "MASTER_AUDIT_REPORT.md"
+    if not report_path.is_file() or report_path.stat().st_size == 0:
+        errors.append(f"MISSING or empty MASTER_AUDIT_REPORT.md: {report_path}")
+
+    ledger_path = audit_dir / "audit_ledger.json"
+    if not ledger_path.is_file():
+        errors.append(f"MISSING required Phase 4 artifact: {ledger_path}")
+    else:
+        try:
+            ledger = read_json_object(ledger_path)
+            if ledger.get("depth") != "standard":
+                errors.append(f"standard depth requires audit_ledger.json depth='standard' (got {ledger.get('depth')!r})")
+            if ledger.get("target") != target_spec:
+                errors.append(f"audit_ledger.json target mismatch: expected {target_spec!r}, got {ledger.get('target')!r}")
+            skills = ledger.get("skills")
+            if not isinstance(skills, list):
+                errors.append("audit_ledger.json missing required 'skills' list")
+            else:
+                seen_slugs: set[str] = set()
+                for s in skills:
+                    if not isinstance(s, dict):
+                        errors.append("audit_ledger.json skills entries must be objects")
+                        continue
+                    slug = s.get("slug")
+                    if not isinstance(slug, str) or not slug.strip():
+                        errors.append("audit_ledger.json skill entry missing non-empty 'slug'")
+                        continue
+                    if slug in seen_slugs:
+                        errors.append(f"audit_ledger.json duplicate skill slug: {slug!r}")
+                    seen_slugs.add(slug)
+                    cert = s.get("certification")
+                    if cert not in VALID_STANDARD_CERTIFICATIONS:
+                        errors.append(f"audit_ledger.json skill {slug!r}: invalid standard certification={cert!r}")
+                    pristine = s.get("pristine")
+                    if not isinstance(pristine, bool):
+                        errors.append(f"audit_ledger.json skill {slug!r}: standard depth requires boolean pristine (got {pristine!r})")
+                    elif cert in VALID_STANDARD_CERTIFICATIONS and pristine != (cert == "PRISTINE"):
+                        errors.append(f"audit_ledger.json skill {slug!r}: pristine={pristine!r} contradicts certification={cert!r}")
+                    if s.get("disposition") not in VALID_DISPOSITIONS:
+                        errors.append(f"audit_ledger.json skill {slug!r}: invalid disposition={s.get('disposition')!r}")
+                    if slug in tdd_results:
+                        tdd = tdd_results[slug]
+                        if pristine != tdd.get("pristine"):
+                            errors.append(f"audit_ledger.json skill {slug!r}: pristine={pristine!r} != tdd pristine={tdd.get('pristine')!r}")
+                        if s.get("disposition") != tdd.get("disposition"):
+                            errors.append(f"audit_ledger.json skill {slug!r}: disposition={s.get('disposition')!r} != tdd disposition={tdd.get('disposition')!r}")
+                missing = sorted(expected_slugs - seen_slugs)
+                if missing:
+                    errors.append(f"audit_ledger.json missing expected skills: {missing}")
+                extra = sorted(seen_slugs - expected_slugs)
+                if extra:
+                    errors.append(f"audit_ledger.json contains unexpected skills: {extra}")
+
+            findings = ledger.get("findings")
+            errors.extend(_validate_findings_list(findings))
+            if isinstance(findings, list) and findings:
+                rem_path = audit_dir / "REMEDIATION_PLAN.md"
+                if not rem_path.is_file() or rem_path.stat().st_size == 0:
+                    errors.append("MISSING or empty REMEDIATION_PLAN.md (audit_ledger.json has findings)")
+        except Exception as exc:
+            errors.append(f"INVALID JSON in {ledger_path}: {exc}")
+
+    if target_spec == "machine" and expected_slugs:
+        domains_dir = audit_dir / "domains"
+        if not domains_dir.is_dir():
+            errors.append(f"MISSING domains directory for machine standard audit: {domains_dir}")
+        else:
+            non_empty_md = [f for f in domains_dir.glob("*.md") if f.is_file() and f.stat().st_size > 0]
+            if not non_empty_md:
+                errors.append(f"NO non-empty domain report .md files found in {domains_dir}")
     return errors
 
 
@@ -905,12 +1256,26 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"ERROR: missing inventory.json at {inv_path}", file=sys.stderr)
         return 2
 
-    inv = json.loads(inv_path.read_text(encoding="utf-8"))
+    try:
+        inv = read_json_object(inv_path)
+    except Exception as exc:
+        print(f"ERROR: failed to parse inventory.json at {inv_path}: {exc}", file=sys.stderr)
+        return 2
     depth = args.depth
     target_spec = args.target or inv.get("target", "machine")
 
     if depth == "lite":
-        errors = _verify_lite(audit_dir)
+        if target_spec and target_spec != "machine":
+            try:
+                resolved = resolve_target(inv, target_spec)
+            except (ValueError, LookupError) as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            target_spec = resolved["spec"]
+            lite_expected = {s["slug"] for s in resolved["skills"]}
+        else:
+            lite_expected = {s["slug"] for s in inv.get("skills", []) if s.get("ownership") != "BUILTIN"}
+        errors = _verify_lite(audit_dir, target_spec, lite_expected)
         result = {
             "status": "PASS" if not errors else "FAIL",
             "depth": "lite",
@@ -928,6 +1293,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         except (ValueError, LookupError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
+        target_spec = resolved["spec"]
         if resolved["kind"] == "skill" and resolved["skills"][0].get("ownership") == "BUILTIN":
             print(f"ERROR: standard TDD verify does not apply to built-in skill {target_spec!r}", file=sys.stderr)
             return 2
@@ -935,9 +1301,59 @@ def cmd_verify(args: argparse.Namespace) -> int:
     else:
         expected = [s["slug"] for s in inv.get("skills", []) if s.get("ownership") != "BUILTIN"]
 
+    skill_dir_map: dict[str, Path] = {}
+    skill_plugin_map: dict[str, str | None] = {}
+    plugin_dir_map: dict[str, Path] = {}
+    plugin_skill_dirs: dict[str, list[Path]] = {}
+    for p in inv.get("plugins", []):
+        if isinstance(p, dict) and p.get("name") and p.get("path"):
+            plugin_dir_map[p["name"]] = Path(p["path"]).resolve()
+    for s in inv.get("skills", []):
+        if isinstance(s, dict) and s.get("slug") and s.get("path"):
+            sdir = Path(s["path"]).resolve().parent
+            skill_dir_map[s["slug"]] = sdir
+            pname = s.get("plugin")
+            skill_plugin_map[s["slug"]] = pname
+            if pname:
+                plugin_skill_dirs.setdefault(pname, []).append(sdir)
+
+    lint_parse_error = False
+    lint_finding_paths: list[Path] = []
+    lint_path = audit_dir / "raw" / "lint.json"
+    if lint_path.is_file():
+        try:
+            lint_data = read_json_object(lint_path)
+            for lf in lint_data.get("findings", []):
+                if isinstance(lf, dict) and isinstance(lf.get("path"), str) and lf["path"].strip():
+                    lint_finding_paths.append(Path(lf["path"]).resolve())
+        except Exception:
+            lint_parse_error = True
+
+    def _path_within(child: Path, parent: Path) -> bool:
+        try:
+            child.relative_to(parent)
+            return True
+        except ValueError:
+            return False
+
+    def _skill_has_lint_findings(slug: str) -> bool:
+        if lint_parse_error:
+            return True
+        sdir = skill_dir_map.get(slug)
+        pname = skill_plugin_map.get(slug)
+        pdir = plugin_dir_map.get(pname) if pname else None
+        sibling_dirs = [d for d in plugin_skill_dirs.get(pname, []) if d != sdir] if pname else []
+        for lp in lint_finding_paths:
+            if sdir and _path_within(lp, sdir):
+                return True
+            if pdir and _path_within(lp, pdir) and not any(_path_within(lp, sib) for sib in sibling_dirs):
+                return True
+        return False
+
     tdd_dir = audit_dir / "tdd"
     errors: list[str] = []
     global_ids: dict[str, str] = {}
+    tdd_results: dict[str, dict[str, Any]] = {}
 
     if target_spec == "machine" and tdd_dir.is_dir():
         expected_set = set(expected)
@@ -951,10 +1367,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
             errors.append(f"MISSING TDD checkpoint: {fp}")
             continue
         try:
-            d = json.loads(fp.read_text(encoding="utf-8"))
+            d = read_json_object(fp)
         except Exception as exc:
             errors.append(f"INVALID JSON in {fp}: {exc}")
             continue
+        tdd_results[slug] = d
 
         if d.get("slug") != slug:
             errors.append(f"{slug}: slug field ({d.get('slug')!r}) != filename stem ({slug!r})")
@@ -978,9 +1395,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if d.get("disposition") not in VALID_DISPOSITIONS:
             errors.append(f"{slug}: invalid disposition={d.get('disposition')!r}")
 
-        has_high_crit = d.get("has_high_or_critical_finding", False)
+        has_high_crit = d.get("has_high_or_critical_finding")
         if not isinstance(has_high_crit, bool):
             errors.append(f"{slug}: has_high_or_critical_finding must be boolean")
+        has_medium_or_low = d.get("has_medium_or_low_finding")
+        if not isinstance(has_medium_or_low, bool):
+            errors.append(f"{slug}: has_medium_or_low_finding must be boolean")
         min_reps = 5 if (d.get("skill_type") == "DISCIPLINE" or has_high_crit is True) else 3
 
         trig = d.get("trigger_eval") if isinstance(d.get("trigger_eval"), dict) else {}
@@ -1015,10 +1435,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
             errors.append(f"{slug}: trigger_eval.conversation_ids must have exactly 4 items")
         else:
             for cid in trig_ids:
-                if not isinstance(cid, str) or not cid.strip():
-                    errors.append(f"{slug}: trigger_eval.conversation_ids contains empty/non-string ID")
+                if not isinstance(cid, str) or not _is_valid_cid(cid):
+                    errors.append(f"{slug}: trigger_eval.conversation_ids contains invalid ID: {cid!r}")
                 else:
-                    skill_ids.append(cid.strip())
+                    skill_ids.append(cid)
 
         for arm_name, arm in (("red", red), ("green", green)):
             reps = arm.get("reps")
@@ -1028,18 +1448,21 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 errors.append(f"{slug}: {arm_name}.reps must be int >= {min_reps} (got {reps!r})")
             if not is_int(passed) or (is_int(reps) and not (0 <= passed <= reps)):
                 errors.append(f"{slug}: {arm_name}.passed must be int in 0..reps (got {passed!r})")
-            elif reps == 3 and passed in (1, 2):
-                errors.append(f"{slug}: {arm_name} split result ({passed}/3) must escalate to >= 5 reps")
+            elif (reps == 3 and passed in (1, 2)) or (reps == 4 and passed == 2):
+                errors.append(f"{slug}: {arm_name} split result ({passed}/{reps}) must escalate to >= 5 reps")
             if not isinstance(ids, list) or not ids:
                 errors.append(f"{slug}: {arm_name}.conversation_ids must be a non-empty list")
             else:
                 if is_int(reps) and len(ids) != reps:
                     errors.append(f"{slug}: {arm_name}.conversation_ids length ({len(ids)}) != reps ({reps})")
                 for cid in ids:
-                    if not isinstance(cid, str) or not cid.strip():
-                        errors.append(f"{slug}: {arm_name}.conversation_ids contains empty/non-string ID")
+                    if not isinstance(cid, str) or not _is_valid_cid(cid):
+                        errors.append(f"{slug}: {arm_name}.conversation_ids contains invalid ID: {cid!r}")
                     else:
-                        skill_ids.append(cid.strip())
+                        skill_ids.append(cid)
+
+        if is_int(red.get("reps")) and is_int(green.get("reps")) and red["reps"] != green["reps"]:
+            errors.append(f"{slug}: red.reps ({red['reps']}) != green.reps ({green['reps']})")
 
         if len(skill_ids) != len(set(skill_ids)):
             errors.append(f"{slug}: duplicate conversation_ids detected within skill")
@@ -1052,9 +1475,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if d.get("pristine") is True:
             g_reps = green.get("reps")
             g_passed = green.get("passed")
+            r_passed = red.get("passed")
             loopholes = green.get("loopholes")
             if has_high_crit is True:
                 errors.append(f"{slug}: pristine=true requires has_high_or_critical_finding=false")
+            if has_medium_or_low is True:
+                errors.append(f"{slug}: pristine=true requires has_medium_or_low_finding=false")
+            if _skill_has_lint_findings(slug):
+                errors.append(f"{slug}: pristine=true requires 0 lint errors/warnings for this skill or its parent plugin in raw/lint.json")
             if d.get("verdict") != "PASS_STRONG":
                 errors.append(f"{slug}: pristine=true requires verdict='PASS_STRONG' (got {d.get('verdict')!r})")
             if tp != 2 or fp_val != 0:
@@ -1065,23 +1493,32 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 req_pass = math.ceil(0.8 * g_reps) if g_reps >= 5 else g_reps
                 if g_passed < req_pass:
                     errors.append(f"{slug}: pristine=true requires green.passed >= {req_pass} for {g_reps} reps (got {g_passed})")
+            if is_int(r_passed) and is_int(g_passed) and g_passed <= r_passed:
+                errors.append(f"{slug}: pristine=true requires green.passed ({g_passed}) > red.passed ({r_passed})")
 
-        # Shallow transcript presence check
+        # Exact per-conversation_id transcript presence check
         tr_dir = tdd_dir / slug
         if not tr_dir.is_dir():
             errors.append(f"{slug}: missing raw transcript directory {tr_dir}")
         else:
-            non_empty_jsonl = [f for f in tr_dir.glob("*.jsonl") if f.is_file() and f.stat().st_size > 0]
-            if not non_empty_jsonl:
-                errors.append(f"{slug}: no non-empty .jsonl transcript files in {tr_dir}")
+            for cid in sorted(set(skill_ids)):
+                tf = tr_dir / f"{cid}.jsonl"
+                if not tf.is_file():
+                    errors.append(f"{slug}: missing transcript file {tf.name}")
+                elif tf.stat().st_size == 0:
+                    errors.append(f"{slug}: empty transcript file {tf.name}")
 
     if target_spec == "machine" and expected:
         errors.extend(_verify_checkpoints(audit_dir, set(expected)))
+
+    if args.check_deliverables:
+        errors.extend(_verify_standard_deliverables(audit_dir, target_spec, set(expected), tdd_results, skill_plugin_map))
 
     result = {
         "status": "PASS" if not errors else "FAIL",
         "depth": "standard",
         "target": target_spec,
+        "check_deliverables": bool(args.check_deliverables),
         "expected_non_builtin_skills": len(expected),
         "error_count": len(errors),
         "errors": errors,
@@ -1126,12 +1563,21 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--audit-dir", required=True, help="Audit output directory containing raw/ and tdd/.")
     pv.add_argument("--depth", choices=sorted(VALID_DEPTHS), default="standard", help="Audit depth (default: standard).")
     pv.add_argument("--target", help="Optional target scope override: 'plugin:<name>' or 'skill:<slug-or-name>'.")
+    pv.add_argument(
+        "--check-deliverables",
+        action="store_true",
+        help="Also validate Phase 4 deliverables (MASTER_AUDIT_REPORT.md, audit_ledger.json, REMEDIATION_PLAN.md, domains/*.md) under standard depth.",
+    )
     pv.set_defaults(func=cmd_verify)
 
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)

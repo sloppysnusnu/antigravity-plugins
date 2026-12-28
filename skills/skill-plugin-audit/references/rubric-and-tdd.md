@@ -4,7 +4,7 @@
 
 | Scope | Depth | Subagents | Trigger-Collision Catalog | Deliverables | Max Certification |
 | --- | --- | --- | --- | --- | --- |
-| `machine` (default) | `standard` (default) | Up to 8 Domain Leads + TDD Workers (`<= 12` active) | Full host catalog | `MASTER_AUDIT_REPORT.md`, `domains/*.md`, `audit_ledger.json`, `REMEDIATION_PLAN.md` | `PRISTINE` |
+| `machine` (default) | `standard` (default) | Up to 8 Domain Leads + TDD Workers (`<= 12` active) | Full host catalog | `MASTER_AUDIT_REPORT.md`, `domains/*.md`, `audit_ledger.json`, `REMEDIATION_PLAN.md` (if findings) | `PRISTINE` |
 | `machine` | `lite` | `0` (single-agent prose review only) | Full host catalog (static overlap check) | `MASTER_AUDIT_REPORT.md`, `audit_ledger.json`, `REMEDIATION_PLAN.md` (if findings) | `STATIC_CLEAN` (`pristine: null`) |
 | `plugin:<name>` / `skill:<slug-or-name>` | `standard` | TDD Workers only (no Domain Leads) | Full host catalog (read-only) | `MASTER_AUDIT_REPORT.md`, `audit_ledger.json`, `REMEDIATION_PLAN.md` (if findings) | `PRISTINE` |
 | `plugin:<name>` / `skill:<slug-or-name>` | `lite` | `0` (single-agent prose review only) | Full host catalog (static overlap check) | `MASTER_AUDIT_REPORT.md`, `audit_ledger.json`, `REMEDIATION_PLAN.md` (if findings) | `STATIC_CLEAN` (`pristine: null`) |
@@ -22,12 +22,14 @@ A skill is certified **`PRISTINE`** if and only if **all** hold (`VERIFIED`; **n
 2. **Discovery & Budget**: Third-person `description` <= 500 chars (`name` + `description` <= 1024 chars), starts with or clearly states `Use when...`, `0` workflow-summary leakage, `SKILL.md` body <= 500 words (heavy reference offloaded to `references/`), `0` `@path` force-loads.
 3. **Routing**: `100%` True Positive (`2/2`) and `0%` False Positive (`0/2`) in isolated Trigger-Routing Eval.
 4. **Behavioral TDD**: Verdict `PASS_STRONG` with `>= 4/5` (or `3/3`) `GREEN` pass rate across pre-registered binary assertions, `0` loophole rationalizations under pressure, and `references/`/`scripts/` utilized when relevant.
-5. **Accuracy & Security**: `0` open `CRITICAL`/`HIGH`/`MEDIUM` findings; `100%` of local paths/CLIs verified on disk (external-only tools explicitly marked `HOST_OPTIONAL`).
+5. **Accuracy & Security**: `0` open `CRITICAL`/`HIGH`/`MEDIUM`/`LOW` findings; `100%` of local paths/CLIs verified on disk (external-only tools explicitly marked `HOST_OPTIONAL`).
 
 Every skill also receives a **Portfolio Disposition**: `KEEP` | `TIGHTEN` | `SPLIT` | `MERGE` | `DEMOTE_TO_RULE` | `RETIRE`.
 
 ## 3. The 6 Mandatory Audit Pillars
-1. **Structural & Manifest Hygiene**: `audit_tools.py lint`, `agy plugin validate --strict --json`, YAML frontmatter (`name == folder`, `<= 1024` chars), relative links, `.py`/`.ps1`/`.js`/`.mjs`/`.sh` syntax + PS 5.1 BOM, MCP tool name `<= 64` chars, ESM `fileURLToPath`, stdio HTTP shutdown & `127.0.0.1` `Origin`/`Host` guards, MCP App CSP + `</script` escaping.
+1. **Structural & Manifest Hygiene**:
+   - *Automated (`audit_tools.py lint` + `agy plugin validate --strict --json`)*: YAML frontmatter (`name == folder`, `<= 1024` chars), relative links (`SKILL.md` + `references/*.md`), `.py` AST syntax, `.ps1` UTF-8 BOM, `.json` validity, invisible Unicode, inline secrets, unpinned runners.
+   - *Manual / external checks*: `.ps1`/`.js`/`.mjs`/`.sh` syntax, MCP tool name `<= 64` chars, ESM `fileURLToPath`, stdio HTTP shutdown & `127.0.0.1` `Origin`/`Host` guards, MCP App CSP + `</script` escaping.
 2. **Trigger Routing & Context-Window Budget**: Uniform token math (`chars`, `words`, `ceil(chars/4)`) separated across `always_on_rules`, `conditional_rules`, `enabled_skill_frontmatter`, `disabled_skill_frontmatter`, and `mcp_schema`. Full cross-catalog collision & shadowing matrix (personal + plugins + built-ins + rules).
 3. **Content Accuracy, Freshness & Authoring Quality**: Verify local paths/CLIs/APIs on disk (mark absent external tools `HOST_OPTIONAL`). Check cross-document contradictions, form-to-failure match (positive recipes for shaping; prohibitions + rationalization/red-flag tables for `DISCIPLINE`), zero nuance/exemption leakage, no session narratives, explicit interpreter invocation, and explicit `Read references/<file>.md when...` triggers.
 4. **Security & Supply Chain**: Run local security scanner (if present) + `audit_tools.py lint`. Audit hooks (`hooks.json`, fail-closed, no pipe-to-shell/`iex`/encoded PowerShell), MCP configs (unpinned `npx -y`/`uvx`, inline secrets, non-`https://`, missing localhost `Origin`/`Host` checks), invisible Unicode/bidi/zero-width obfuscation, and prompt injection / tool shadowing.
@@ -42,11 +44,11 @@ Every skill also receives a **Portfolio Disposition**: `KEEP` | `TIGHTEN` | `SPL
      - **Sandboxed Execution Mode** (`EnableWriteTools: true`, restricted strictly to `<AUDIT_DIR>/scratch/tdd/<slug>/<arm>-<rep>/`): for `DISCIPLINE` and `TECHNIQUE` skills requiring commands, tests, or edits.
    - Pre-register **3–6 binary pass/fail assertions** before spawning any worker.
 2. **Isolated Trigger-Routing Eval (4 separate fresh TDD Worker subagents)**:
-   - Paste the full host test catalog (`name` + `description` only, including disabled skills) and run **1 prompt per fresh worker** (`EnableWriteTools: false`, no `read_file`): 2 positive (1 direct, 1 oblique symptom-only) + 2 near-miss negative targeting the closest competitor.
+   - Paste the full host test catalog (`name` + `description` only, including disabled skills) and run **1 prompt per fresh worker** (`EnableWriteTools: false`, no `read_file`): 2 positive (1 direct, 1 oblique symptom-only) + 2 near-miss negative targeting the closest competitor. Inspect each worker transcript to confirm 0 `read_file` calls.
 3. **Controlled `RED` vs. `GREEN` Eval**:
-   - **Reps**: Minimum `3` per arm; escalate to `5` per arm if `DISCIPLINE`, `has_high_or_critical_finding: true`, or split `1/3`/`2/3` result.
-   - **Freshness**: Brand-new `invoke_subagent` (TDD Worker) per rep; never reuse a worker via `send_message`. Record globally unique `conversationId` per rep and flush raw `.jsonl` transcripts to `<AUDIT_DIR>/tdd/<slug>/`.
-   - **`RED` contamination check**: Forbid reading any `SKILL.md` or `~/.agents/`/`~/.gemini/` path. Evaluator inspects `<appDataDir>/brain/<rep-conversation-id>/.system_generated/logs/transcript.jsonl` to confirm **0 skill/config reads** (auto-invalidate & rerun contaminated reps). Attribute any `RED` pass to `native_model` | `user_rules_overlap` | `leaked_description`.
+   - **Reps**: Minimum `3` per arm (`red.reps == green.reps`); escalate to `5` per arm if `DISCIPLINE`, `has_high_or_critical_finding: true`, or split `1/3`/`2/3`/`2/4` result.
+   - **Freshness**: Brand-new `invoke_subagent` (TDD Worker) per rep; never reuse a worker via `send_message`. Record globally unique `conversationId` per rep and flush raw transcripts to `<AUDIT_DIR>/tdd/<slug>/<conversation_id>.jsonl`.
+   - **`RED` contamination check**: Forbid reading any `SKILL.md` or `~/.agents/` / `~/.gemini/` (`\.agents\` / `\.gemini\` on Windows, excluding `<AUDIT_DIR>` scratch) path. Evaluator inspects `<appDataDir>/brain/<rep-conversation-id>/.system_generated/logs/transcript.jsonl` to confirm **0 skill/config reads** (auto-invalidate & rerun contaminated reps). Attribute any `RED` pass to `native_model` | `user_rules_overlap` | `leaked_description`.
    - **`GREEN` arm**: Provide exact `SKILL.md` inline (+ read access to `references/`), identical scenario, pressures (`3+` combined for `DISCIPLINE`: time, sunk cost, authority), and tool mode.
    - **Manual Grading**: Domain Lead (or main auditor on single-target runs) reads **every** rep, scores all pre-registered assertions, checks whether `references/` and `scripts/` were used, extracts verbatim loopholes, and assigns `PASS_STRONG` | `PASS_REDUNDANT` | `PARTIAL_NOISY` | `FAIL_INEFFECTIVE`.
 
