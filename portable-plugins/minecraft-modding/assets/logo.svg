@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Minecraft Modding Plugin Logo">
+  <!-- Isometric grass/stone-inspired geometric block with ~10% margin -->
+  <g stroke="#1E293B" stroke-width="4" stroke-linejoin="round">
+    <!-- Top face (emerald/grass green) -->
+    <polygon points="64,14 110,40 64,66 18,40" fill="#4ADE80"/>
+    <!-- Left face (earthy brown / terracotta) -->
+    <polygon points="18,40 64,66 64,114 18,88" fill="#B45309"/>
+    <!-- Right face (deep stone / slate) -->
+    <polygon points="110,40 64,66 64,114 110,88" fill="#475569"/>
+  </g>
+  <!-- Crisp pixel-style accent on top face -->
+  <polygon points="64,26 88,40 64,54 40,40" fill="#22C55E" opacity="0.85"/>
+  <!-- Subtle grass overhang bands on left and right faces -->
+  <polygon points="20,42 62,66 62,76 20,52" fill="#22C55E"/>
+  <polygon points="108,42 66,66 66,76 108,52" fill="#16A34A"/>
+</svg>

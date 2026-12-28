@@ -1,0 +1,48 @@
+# Audit Rubric, PRISTINE Bar & Controlled TDD Protocol
+
+## 1. Severity Rubric
+- **`CRITICAL`**: Active security/RCE/secret exposure, silent data-loss/destructive instruction, or broken core harness load (plugin/skill fails to load).
+- **`HIGH`**: `FAIL_INEFFECTIVE` TDD verdict, trigger collision causing wrong skill activation, broken local script/entrypoint, `agy plugin validate` error, or direct contradiction with `GEMINI.md` / host OS.
+- **`MEDIUM`**: `PARTIAL_NOISY` TDD verdict, workflow-leakage in `description`, broken relative link, unpinned `npx`/`uvx` runner, missing `references/` trigger, or `agy plugin validate --strict` warning.
+- **`LOW`**: Minor style/clarity polish, non-blocking metadata omission, or low-impact wording friction.
+- **`BLOAT-SIMPLIFY`**: `PASS_REDUNDANT` TDD verdict, unused `references/`/`scripts/` dead weight, `SKILL.md` > 500 words without offloading, or redundant overlap with another skill/rule.
+
+## 2. PRISTINE Skill Acceptance Bar
+A skill is certified **`PRISTINE`** if and only if **all** hold (`VERIFIED`):
+1. **Structural**: `0` validator errors/warnings, `0` broken relative links, `0` syntax/PS-5.1-BOM errors.
+2. **Discovery & Budget**: Third-person `description` <= 500 chars (`name` + `description` <= 1024 chars), starts with or clearly states `Use when...`, `0` workflow-summary leakage, `SKILL.md` <= 500 words (heavy reference offloaded to `references/`), `0` `@path` force-loads.
+3. **Routing**: `100%` True Positive (`2/2`) and `0%` False Positive (`0/2`) in isolated Trigger-Routing Eval.
+4. **Behavioral TDD**: Verdict `PASS_STRONG` with `>= 4/5` (or `3/3`) `GREEN` pass rate across pre-registered binary assertions, `0` loophole rationalizations under pressure, and `references/`/`scripts/` utilized when relevant.
+5. **Accuracy & Security**: `0` open `CRITICAL`/`HIGH`/`MEDIUM` findings; `100%` of local paths/CLIs verified on disk (external-only tools explicitly marked `HOST_OPTIONAL`).
+
+Every skill also receives a **Portfolio Disposition**: `KEEP` | `TIGHTEN` | `SPLIT` | `MERGE` | `DEMOTE_TO_RULE` | `RETIRE`.
+
+## 3. The 6 Mandatory Audit Pillars
+1. **Structural & Manifest Hygiene**: `agy plugin validate --strict --json`, YAML frontmatter (`name == folder`, `<= 1024` chars), relative links, `.py`/`.ps1`/`.js`/`.mjs`/`.sh` syntax + PS 5.1 BOM, MCP tool name `<= 64` chars, ESM `fileURLToPath`, stdio HTTP shutdown & `127.0.0.1` `Origin`/`Host` guards, MCP App CSP + `</script` escaping.
+2. **Trigger Routing & Context-Window Budget**: Uniform token math (`chars`, `words`, `ceil(chars/4)`) across enabled frontmatter, always-on rules (`GEMINI.md`/`AGENTS.md`), eager MCP schemas, and disabled latent cost. Full cross-catalog collision & shadowing matrix (personal + plugins + built-ins + rules).
+3. **Content Accuracy, Freshness & Authoring Quality**: Verify local paths/CLIs/APIs on disk (mark absent external tools `HOST_OPTIONAL`). Check cross-document contradictions, form-to-failure match (positive recipes for shaping; prohibitions + rationalization/red-flag tables for `DISCIPLINE`), zero nuance/exemption leakage, no session narratives, explicit interpreter invocation, and explicit `Read references/<file>.md when...` triggers.
+4. **Security & Supply Chain**: Run local security scanner (if present) or equivalent static scan. Audit hooks (`hooks.json`, fail-closed, no pipe-to-shell/`iex`/encoded PowerShell), MCP configs (unpinned `npx -y`/`uvx`, inline secrets, non-`https://`, missing localhost `Origin`/`Host` checks), invisible Unicode/bidi/zero-width obfuscation, and prompt injection / tool shadowing.
+5. **Script & Runtime Smoke Tests**: Syntax/AST check all scripts. After static-before-exec review, run `--help`/`--dry-run`/synthetic fixtures in `cwd=<AUDIT_DIR>/scratch/` with `PYTHONDONTWRITEBYTECODE=1`, verifying fast/loud failure on invalid inputs.
+6. **Exhaustive Controlled Behavioral TDD**: See Section 4 below.
+
+## 4. Controlled Behavioral TDD Protocol (All Non-Built-In Skills)
+1. **Classify & Pre-Register Assertions**:
+   - Classify: `DISCIPLINE` | `TECHNIQUE` | `PATTERN` | `REFERENCE`.
+   - Choose execution mode (identical on `RED` and `GREEN` for tool parity):
+     - **Pure-Text Artifact Mode** (`EnableWriteTools: false`): for `PATTERN`, `REFERENCE`, and advisory skills.
+     - **Sandboxed Execution Mode** (`EnableWriteTools: true`, restricted strictly to `<AUDIT_DIR>/scratch/tdd/<slug>/<arm>-<rep>/`): for `DISCIPLINE` and `TECHNIQUE` skills requiring commands, tests, or edits.
+   - Pre-register **3–6 binary pass/fail assertions** before spawning any worker.
+2. **Isolated Trigger-Routing Eval (4 separate fresh `Gemini Helium (Medium)` workers)**:
+   - Paste the test catalog (`name` + `description` only, including disabled skills) and run **1 prompt per fresh worker** (`EnableWriteTools: false`, no `read_file`): 2 positive (1 direct, 1 oblique symptom-only) + 2 near-miss negative targeting the closest competitor.
+3. **Controlled `RED` vs. `GREEN` Eval**:
+   - **Reps**: Minimum `3` per arm; escalate to `5` per arm if `DISCIPLINE`, any `CRITICAL`/`HIGH` static finding, or split `1/3`/`2/3` result.
+   - **Freshness**: Brand-new `invoke_subagent` (`Model: "Gemini Helium (Medium)"`) per rep; never reuse a worker via `send_message`. Record unique `conversationId` per rep.
+   - **`RED` contamination check**: Forbid reading any `SKILL.md` or `~/.agents/`/`~/.gemini/` path. Domain Lead inspects `<appDataDir>/brain/<rep-conversation-id>/.system_generated/logs/transcript.jsonl` to confirm **0 skill/config reads** (auto-invalidate & rerun contaminated reps). Attribute any `RED` pass to `native_model` | `user_rules_overlap` | `leaked_description`.
+   - **`GREEN` arm**: Provide exact `SKILL.md` inline (+ read access to `references/`), identical scenario, pressures (`3+` combined for `DISCIPLINE`: time, sunk cost, authority), and tool mode.
+   - **Manual Grading**: Tier-1 Domain Lead (`Gemini Neon (Low)`) reads **every** rep, scores all pre-registered assertions, checks whether `references/` and `scripts/` were used, extracts verbatim loopholes, and assigns `PASS_STRONG` | `PASS_REDUNDANT` | `PARTIAL_NOISY` | `FAIL_INEFFECTIVE`.
+
+## 5. Remediation Plan Requirements (`REMEDIATION_PLAN.md`)
+- Zero `...` placeholders or vague advice: provide complete unified diffs, exact char-counted frontmatter rewrites, and OS-native commands.
+- **Part A — Owned Assets**: Ordered by impact/risk, plus a **Post-Remediation Regression Re-Test Spec** (exact saved TDD scenarios, assertions, and trigger prompts to re-run after applying edits to prove `PRISTINE` status).
+- **Part B — Third-Party & Marketplace Plugins**: Upstream issue drafts, disable/pin/version-lock actions, or local-override mitigations (never fragile in-place patches overwritten on update).
+- **Part C — Built-in Skills**: Precedence/naming/trigger adjustments on owned assets only.

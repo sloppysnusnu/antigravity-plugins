@@ -1,0 +1,6 @@
+{
+  "name": "minecraft-modding",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "description": "Minecraft 1.7.10, 1.12.2, and 1.21.x modding, modpack, resource pack, Patchouli, Ruins, and Alchemistry skills bundled with CraftTweaker ZenScript rules."
+}

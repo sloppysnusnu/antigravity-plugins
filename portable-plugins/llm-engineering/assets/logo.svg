@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="llm-engineering">
+  <rect x="12" y="12" width="104" height="104" rx="22" fill="#0F172A" stroke="#38BDF8" stroke-width="4"/>
+  <g stroke="#38BDF8" stroke-width="3.5" stroke-linecap="round" opacity="0.85">
+    <line x1="38" y1="42" x2="64" y2="34"/>
+    <line x1="38" y1="42" x2="64" y2="64"/>
+    <line x1="38" y1="86" x2="64" y2="64"/>
+    <line x1="38" y1="86" x2="64" y2="94"/>
+    <line x1="64" y1="34" x2="90" y2="48"/>
+    <line x1="64" y1="64" x2="90" y2="48"/>
+    <line x1="64" y1="64" x2="90" y2="80"/>
+    <line x1="64" y1="94" x2="90" y2="80"/>
+  </g>
+  <g fill="#F8FAFC" stroke="#0EA5E9" stroke-width="3">
+    <circle cx="38" cy="42" r="7"/>
+    <circle cx="38" cy="86" r="7"/>
+    <circle cx="64" cy="34" r="7"/>
+    <circle cx="64" cy="64" r="8" fill="#38BDF8" stroke="#F8FAFC"/>
+    <circle cx="64" cy="94" r="7"/>
+    <circle cx="90" cy="48" r="7"/>
+    <circle cx="90" cy="80" r="7"/>
+  </g>
+</svg>

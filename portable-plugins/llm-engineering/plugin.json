@@ -1,0 +1,6 @@
+{
+  "name": "llm-engineering",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "description": "End-to-end LLM engineering skills covering architecture and pretraining, data curation and tokenization, distributed training and performance, post-training alignment, and evaluation and deployment."
+}

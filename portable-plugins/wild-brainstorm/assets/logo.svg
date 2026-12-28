@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="50%" r="60%">
+      <stop offset="0%" stop-color="#2a0845"/>
+      <stop offset="55%" stop-color="#120226"/>
+      <stop offset="100%" stop-color="#05000d"/>
+    </radialGradient>
+    <linearGradient id="neon1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff00e5"/>
+      <stop offset="50%" stop-color="#00f7ff"/>
+      <stop offset="100%" stop-color="#b8ff00"/>
+    </linearGradient>
+    <linearGradient id="neon2" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffe600"/>
+      <stop offset="50%" stop-color="#ff007f"/>
+      <stop offset="100%" stop-color="#7000ff"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Deep cosmic background -->
+  <rect width="256" height="256" rx="48" fill="url(#bg)"/>
+
+  <!-- Psychedelic concentric warp rings -->
+  <g fill="none" stroke-linecap="round" opacity="0.85">
+    <circle cx="128" cy="128" r="106" stroke="url(#neon1)" stroke-width="5" stroke-dasharray="28 14 10 14"/>
+    <circle cx="128" cy="128" r="88" stroke="url(#neon2)" stroke-width="6" stroke-dasharray="18 12 40 12"/>
+    <circle cx="128" cy="128" r="70" stroke="#00f7ff" stroke-width="3" stroke-dasharray="8 10"/>
+  </g>
+
+  <!-- Swirling acid-trip rays -->
+  <g stroke-width="7" stroke-linecap="round" fill="none" filter="url(#glow)">
+    <path d="M128 24 C170 50 185 88 128 128" stroke="#ff00e5"/>
+    <path d="M232 128 C206 170 168 185 128 128" stroke="#b8ff00"/>
+    <path d="M128 232 C86 206 71 168 128 128" stroke="#00f7ff"/>
+    <path d="M24 128 C50 86 88 71 128 128" stroke="#ffe600"/>
+    <path d="M54 54 C96 42 124 72 128 128" stroke="#ff3c00" stroke-width="4"/>
+    <path d="M202 202 C160 214 132 184 128 128" stroke="#c300ff" stroke-width="4"/>
+  </g>
+
+  <!-- Central prism-brain lightning core -->
+  <g filter="url(#glow)">
+    <polygon points="128,46 196,128 128,210 60,128" fill="#14002b" stroke="url(#neon1)" stroke-width="6"/>
+    <polygon points="128,70 174,128 128,186 82,128" fill="url(#neon2)" opacity="0.35"/>
+    <!-- Lightning bolt -->
+    <polygon points="138,68 98,132 126,132 114,190 160,122 130,122" fill="#ffe600" stroke="#ffffff" stroke-width="2.5" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Floating neon sparks -->
+  <circle cx="48" cy="72" r="5" fill="#b8ff00"/>
+  <circle cx="208" cy="70" r="6" fill="#00f7ff"/>
+  <circle cx="206" cy="192" r="5" fill="#ff00e5"/>
+  <circle cx="52" cy="188" r="6" fill="#ffe600"/>
+</svg>
