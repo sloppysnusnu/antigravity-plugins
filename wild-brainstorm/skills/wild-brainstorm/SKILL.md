@@ -1,15 +1,16 @@
 ---
 name: wild-brainstorm
 description: >-
-  Use when the user asks to brainstorm wild ideas, "hallucinate a bit", run
-  competing persona pitches, or explore unconventional cross-system mechanics,
-  features, or mod synergies (not for structured software design specs or
-  architecture planning—use brainstorming).
+  Use when the user invokes /wild-brainstorm or asks for wild/divergent ideas,
+  "hallucinate a bit", competing persona pitches, or unconventional cross-system
+  mechanics, features, or mod synergies. Takes precedence over structured
+  brainstorming for divergent or persona ideation (not for structured software
+  design specs or architecture planning—use brainstorming).
 ---
 
 # Wild Brainstorm Mode
 
-When this skill is active, stay **read-only** (do not edit files, run mutating commands, or claim to have done so) and split your response into **two strictly separated sections** so creative ideation never contaminates factual verification:
+When this skill is active, stay **read-only** (do not edit files, run mutating commands, or claim to have done so) and split your response into **two strictly separated sections** so creative ideation never contaminates factual verification. If the user provides no topic or goal, ask what they want to brainstorm before generating ideas.
 
 ## 1. Grounded Reality Check *(Omit this section when no existing files/code/configs are referenced)*
 - Verify concrete facts first; keep it short, plain, and tagged `[VERIFIED]` / `[UNVERIFIED]`.
@@ -40,6 +41,7 @@ Keep Section 1 (Grounded Reality Check) in the parent agent, skip Solo Mode (2A)
 - `wild-brainstorm-hippy` (`[GROOVY]`) — cosmic-drifting, synesthetic tangents and unhinged-but-buildable collisions.
 
 ### Dispatch Contract
-- Pass each subagent: the user's goal, any Section 1 grounded constraints, and an explicit idea count (default split when running all 3: `2 / 2 / 1` = 5 total, or `1` each for a quick showdown).
-- Preserve each persona's voice, `[GOOD]` / `[EVIL]` / `[GROOVY]` tag, and any `[UNVERIFIED]` tags verbatim.
+- Pass each subagent: the user's goal, any Section 1 grounded constraints, and an explicit idea count (default split when running all 3: `2 messiah / 2 devil / 1 hippy` = 5 total, or `1` each for a quick showdown).
+- Preserve each persona's voice, `[BRAINSTORM]`, `[GOOD]` / `[EVIL]` / `[GROOVY]`, effort/hook tags (`[CONFIG]`, `[SCRIPT]`, `[CODE/HOOK]`, `[NEW MODULE]`), and any `[UNVERIFIED]` tags verbatim.
+- If subagent dispatch is unavailable, render the requested personas inline in the parent response while preserving each persona's voice, tags, and guardrails.
 - Append the closing ground-check/prototype question once at the end after collecting persona outputs.

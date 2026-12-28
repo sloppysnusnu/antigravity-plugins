@@ -1,6 +1,12 @@
 {
   "name": "wild-brainstorm",
-  "version": "1.0.0",
-  "description": "Togglable brainstorm mode: pairs a grounded reality check with 5 wild [BRAINSTORM] ideas or optional parallel persona pitches (messiah, devil, hippy).",
-  "logo": "assets/logo.svg"
+  "displayName": "Wild Brainstorm",
+  "version": "1.1.0",
+  "description": "Togglable brainstorm & adversarial critique bundle: pairs wild [BRAINSTORM] ideation (solo or messiah/devil/hippy personas) with /summon-satan for ruthless devil's-advocate critiques.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/wild-brainstorm 5 wild ideas for this system",
+    "/wild-brainstorm run a messiah vs devil vs hippy showdown on this feature",
+    "/summon-satan critique this plan and expose the hidden traps"
+  ]
 }
