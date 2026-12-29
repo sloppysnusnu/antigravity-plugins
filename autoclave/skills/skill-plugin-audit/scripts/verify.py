@@ -98,7 +98,10 @@ def _build_inventory_maps(
         if ppath is not None and not isinstance(ppath, str):
             raise ValueError(f"Malformed inventory.json: plugin 'path' must be a string (got {type(ppath).__name__})")
         if pname and ppath:
-            plugin_dir_map[pname] = Path(ppath).resolve()
+            try:
+                plugin_dir_map[pname] = Path(ppath).resolve()
+            except OSError as exc:
+                raise ValueError(f"Malformed inventory.json: invalid plugin 'path' {ppath!r}: {exc}") from exc
     for s in skills_list:
         if not isinstance(s, dict):
             continue
@@ -112,7 +115,10 @@ def _build_inventory_maps(
         if pname is not None and not isinstance(pname, str):
             raise ValueError(f"Malformed inventory.json: skill 'plugin' must be a string or null (got {type(pname).__name__})")
         if slug and spath:
-            sdir = Path(spath).resolve().parent
+            try:
+                sdir = Path(spath).resolve().parent
+            except OSError as exc:
+                raise ValueError(f"Malformed inventory.json: invalid skill 'path' {spath!r}: {exc}") from exc
             skill_dir_map[slug] = sdir
             skill_plugin_map[slug] = pname
             if pname:
@@ -179,7 +185,10 @@ def _load_lint_findings(
             actual_warn += 1
         else:
             return [], f"INVALID raw/lint.json ({lint_path}): findings[{idx}] invalid severity {sev!r} (expected 'ERROR' or 'WARNING')"
-        paths.append(Path(lp).resolve())
+        try:
+            paths.append(Path(lp).resolve())
+        except OSError as exc:
+            return [], f"INVALID raw/lint.json ({lint_path}): findings[{idx}] invalid 'path' {lp!r}: {exc}"
     if lint_data.get("status") == "PASS" and actual_err > 0:
         return [], f"INVALID raw/lint.json ({lint_path}): status='PASS' contradicts {actual_err} ERROR findings"
     if is_int(err_cnt) and err_cnt != actual_err:
@@ -247,18 +256,47 @@ def _finding_targets_skill(
         t = f"{kind_l}:{ident_s}"
         if kind_l in ("file", "path"):
             if kind_l == "file" and (ident_s.startswith("//") or ident_s.startswith("/")):
-                parsed_u = urllib.parse.urlparse(t)
-                uri_path = urllib.parse.unquote(parsed_u.path or "")
-                if parsed_u.netloc and parsed_u.netloc.lower() != "localhost":
-                    if re.fullmatch(r"[A-Za-z]:", parsed_u.netloc):
-                        uri_path = f"{parsed_u.netloc}{uri_path}"
+                # Strip extended-length `?` device prefix before urlparse() truncates at `?`
+                t_dec = t
+                for _ in range(3):
+                    nxt_dec = urllib.parse.unquote(t_dec)
+                    if nxt_dec == t_dec:
+                        break
+                    t_dec = nxt_dec
+                m_ext_v = re.match(r"(?i)^file://(?:localhost)?[/\\]*([/\\]{2}[?.][/\\].*)$", t_dec)
+                if m_ext_v:
+                    raw_ext = m_ext_v.group(1)
+                    m_unc_v = re.match(r"(?i)^[/\\]{2}[?.][/\\]unc[/\\](.*)$", raw_ext)
+                    if m_unc_v:
+                        raw_path_candidate = "\\\\" + m_unc_v.group(1)
                     else:
-                        uri_path = f"//{parsed_u.netloc}{uri_path}"
-                elif re.match(r"^/[A-Za-z]:", uri_path):
-                    uri_path = uri_path[1:]
-                raw_path_candidate = uri_path
+                        raw_path_candidate = raw_ext[4:]
+                else:
+                    parsed_u = urllib.parse.urlparse(t)
+                    uri_path = parsed_u.path or ""
+                    for _ in range(3):
+                        dec_up = urllib.parse.unquote(uri_path)
+                        if dec_up == uri_path:
+                            break
+                        uri_path = dec_up
+                    if parsed_u.netloc and parsed_u.netloc.lower() != "localhost":
+                        if re.fullmatch(r"[A-Za-z]:", parsed_u.netloc):
+                            uri_path = f"{parsed_u.netloc}{uri_path}"
+                        else:
+                            uri_path = f"//{parsed_u.netloc}{uri_path}"
+                    elif re.match(r"^/+[A-Za-z]:", uri_path):
+                        uri_path = uri_path.lstrip("/")
+                    raw_path_candidate = uri_path
             else:
-                raw_path_candidate = urllib.parse.unquote(ident_s) if kind_l == "file" else ident_s
+                if kind_l == "file":
+                    raw_path_candidate = ident_s
+                    for _ in range(3):
+                        dec_f = urllib.parse.unquote(raw_path_candidate)
+                        if dec_f == raw_path_candidate:
+                            break
+                        raw_path_candidate = dec_f
+                else:
+                    raw_path_candidate = ident_s
         elif kind_l == "skill":
             sl_pos = min((p for p in (ident_s.find("/"), ident_s.find("\\")) if p != -1), default=-1)
             if sl_pos != -1:
@@ -268,10 +306,11 @@ def _finding_targets_skill(
                     if skill_dir is None:
                         return True
                     raw_path_candidate = str(skill_dir / sub)
-                elif plugin_dir is not None and skill_dir is not None and _path_within((plugin_dir / "skills" / sub).resolve(), skill_dir.resolve()):
+                elif not is_top_level_dir and plugin_dir is not None and skill_dir is not None and _path_within((plugin_dir / "skills" / sub).resolve(), skill_dir.resolve()):
                     raw_path_candidate = str(plugin_dir / "skills" / sub)
                 elif skill_dir is not None and ".." in sub:
-                    raw_path_candidate = str(skill_dir.parent / head.strip() / sub)
+                    base_parent = (plugin_dir / "skills") if (is_top_level_dir and plugin_dir is not None) else skill_dir.parent
+                    raw_path_candidate = str(base_parent / head.strip() / sub)
                 else:
                     raw_path_candidate = ident_s
             else:
@@ -335,12 +374,15 @@ def _finding_targets_skill(
             elif skill_dir is not None and rel_head == skill_dir.name.lower():
                 if is_top_level_dir and plugin_dir is not None:
                     raw_path_candidate = str(plugin_dir / raw_path_candidate)
+                elif len(rel_parts) > 1 and ".." in rel_parts[1]:
+                    raw_path_candidate = str(skill_dir / rel_parts[1])
                 else:
                     return True
             elif plugin_dir is not None and rel_head == "skills":
                 raw_path_candidate = str(plugin_dir / raw_path_candidate)
             elif skill_dir is not None and len(rel_parts) > 1 and ".." in rel_parts[1]:
-                raw_path_candidate = str(skill_dir.parent / rel_parts[0].strip() / rel_parts[1])
+                base_parent = (plugin_dir / "skills") if (is_top_level_dir and plugin_dir is not None) else skill_dir.parent
+                raw_path_candidate = str(base_parent / rel_parts[0].strip() / rel_parts[1])
         try:
             rp = Path(raw_path_candidate).resolve()
             sibs = sibling_dirs or []

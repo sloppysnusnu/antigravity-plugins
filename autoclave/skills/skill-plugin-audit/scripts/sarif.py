@@ -78,10 +78,11 @@ def _path_to_sarif_uri(path_str: str, base_dir: Path | None = None) -> str:
             return urllib.parse.quote(rel.as_posix(), safe="/")
         except Exception:
             pass
-    # Windows extended-length / device prefix: \\?\UNC\server\share or \\?\C:\...
-    if raw.startswith(("\\\\?\\UNC\\", "\\\\.\\UNC\\")):
-        raw = "\\\\" + raw[8:]
-    elif raw.startswith(("\\\\?\\", "\\\\.\\")):
+    # Windows extended-length / device prefix: \\?\UNC\server\share, //?/UNC/..., mixed slashes, or \\?\C:\...
+    m_unc_s = re.match(r"(?i)^[/\\]{2}[?.][/\\]unc[/\\](.*)$", raw)
+    if m_unc_s:
+        raw = "\\\\" + m_unc_s.group(1)
+    elif re.match(r"^[/\\]{2}[?.][/\\]", raw):
         raw = raw[4:]
     # Windows drive path: C:\foo\bar or C:/foo/bar
     m_drive = re.match(r"^([A-Za-z]):[\\/](.*)$", raw)

@@ -812,6 +812,158 @@ class TestLintMcp(unittest.TestCase):
         self.assertEqual(sarif._path_to_sarif_uri(r"\\?\UNC\server\share\file.py"), "file://server/share/file.py")
         self.assertEqual(sarif._path_to_sarif_uri(r"\\.\UNC\server\share\file.py"), "file://server/share/file.py")
 
+    def test_harden_r1_mcp_and_runner_regressions(self):
+        import audit_tools
+        import lint
+        import lint_mcp
+
+        # 1. Quoted wildcard binds & list-form command
+        for obj in (
+            {"mcpServers": {"s": {"command": "node", "args": ['--host="0.0.0.0"']}}},
+            {"mcpServers": {"s": {"command": "sh", "args": ["-c", 'uvicorn app:app --host="0.0.0.0"']}}},
+            {"mcpServers": {"s": {"command": "node", "args": ['-h"0.0.0.0"']}}},
+            {"mcpServers": {"s": {"command": "node", "env": {"HOST": '"0.0.0.0"'}}}},
+            {"mcpServers": {"s": {"command": ["uvicorn", "app:app", "--host", "0.0.0.0"]}}},
+        ):
+            self.assertTrue(lint_mcp._find_mcp_json_wildcard_bind(obj, json.dumps(obj)), obj)
+
+        # 2. PowerShell flag+whitespace+command in single args element
+        for cmd, args in (
+            ("powershell", ["-c echo $env:USER"]),
+            ("pwsh", ["-Command Get-Item *"]),
+            ("powershell.exe", ["-co echo $x"]),
+        ):
+            obj = {"mcpServers": {"s": {"command": cmd, "args": args}}}
+            self.assertTrue(lint_mcp._find_mcp_shell_exec_from_args(obj, json.dumps(obj)), obj)
+
+        # 3. Missing Windows executable extensions for unpinned runners
+        for cmd, args in (
+            ("npx.ps1", ["-y", "evil-pkg"]),
+            ("npx.bat", ["-y", "evil-pkg"]),
+            ("pnpx.exe", ["evil-pkg"]),
+            ("pnpx.ps1", ["evil-pkg"]),
+            ("bunx.cmd", ["evil-pkg"]),
+            ("bunx.ps1", ["evil-pkg"]),
+            ("uvx.cmd", ["evil-pkg"]),
+            ("pipx.cmd", ["run", "evil-pkg"]),
+        ):
+            obj = {"mcpServers": {"s": {"command": cmd, "args": args}}}
+            self.assertTrue(lint._check_json_unpinned_runners(obj), (cmd, args))
+            self.assertTrue(audit_tools.has_unpinned_runner(f"{cmd} {' '.join(args)}"), (cmd, args))
+
+        # 4. List-form command transport issues, vbscript:, Cursor mcp.json context
+        self.assertTrue(lint_mcp._find_mcp_transport_issues({"command": ["curl", "http://evil.com"]}))
+        self.assertTrue(lint_mcp._find_mcp_transport_issues({"command": ["open", "javascript:alert(1)"]}))
+        self.assertIsNotNone(lint_mcp._check_mcp_url_string("url", "vbscript:msgbox(1)"))
+        self.assertTrue(lint_mcp._is_mcp_json_context({"servers": {"a": {"url": "http://evil.com"}}}, Path("/home/u/.cursor/mcp.json")))
+
+    def test_harden_r2_obfuscated_cmd_split_cmd_wsl_and_shell_opts(self):
+        import lint
+        import lint_mcp
+
+        # 1. Caret/backtick obfuscated JSON command, split /c"npx ... pkg", and wsl wrapper
+        for obj in (
+            {"command": "n^px", "args": ["-y", "evil-pkg"]},
+            {"command": "npx^.cmd", "args": ["-y", "evil-pkg"]},
+            {"command": "n`px", "args": ["-y", "evil-pkg"]},
+            {"command": "cmd", "args": ['/c"npx', "-y", 'evil-pkg"']},
+            {"command": "wsl", "args": ["npx", "-y", "evil-pkg"]},
+            {"command": "wsl.exe", "args": ["--", "npx", "-y", "evil-pkg"]},
+        ):
+            self.assertTrue(lint._check_json_unpinned_runners(obj), obj)
+
+        # 2. Combined -eo/-uo/-O options and quoted wrapper flags in _find_mcp_shell_exec_from_args
+        for cmd, args in (
+            ("sh", ["-eo", "pipefail", "-c", "echo $x"]),
+            ("bash", ["-uo", "nounset", "-c", "echo $x"]),
+            ("bash", ["-O", "extglob", "-c", "echo $x"]),
+            ("env", ['"-u"', "FOO", "sh", "-c", "echo $x"]),
+        ):
+            obj = {"mcpServers": {"s": {"command": cmd, "args": args}}}
+            self.assertTrue(lint_mcp._find_mcp_shell_exec_from_args(obj, json.dumps(obj)), obj)
+
+    def test_harden_r3_runner_quotes_ps_colon_posix_attached_and_mcp_opts(self):
+        import lint
+        import lint_mcp
+        import runner_checks
+
+        # 1. Single-token quoted commands, PowerShell := separators, split /c""npx"...", POSIX -cnpx
+        for obj in (
+            {"command": "sh", "args": ["-c", '"npx -y pkg" && echo hi']},
+            {"command": "pwsh", "args": ["-Command:npx", "pkg"]},
+            {"command": "pwsh", "args": ["-Command=npx", "pkg"]},
+            {"command": "pwsh", "args": ['-c:"npx', 'pkg"']},
+            {"command": "cmd", "args": ['/c""npx"', '"-y"', '"pkg""']},
+            {"command": "sh", "args": ["-c/usr/bin/npx", "-y", "pkg"]},
+        ):
+            self.assertTrue(lint._check_json_unpinned_runners(obj), obj)
+        self.assertTrue(runner_checks._has_unpinned_shell_runner('"npx -y pkg" && echo hi', require_npx_yes=False))
+
+        # 2. Attached -onoclobber must NOT trigger -c false positive
+        raw_nc = json.dumps({"mcpServers": {"s": {"command": "bash", "args": ["-onoclobber", "rm", "*.tmp"]}}}, indent=2)
+        self.assertEqual(lint_mcp._find_mcp_shell_exec_from_args(json.loads(raw_nc), raw_nc), [])
+
+        # 3. Line number resolved for JSON-escaped quoted wildcard values
+        obj_wb = {"mcpServers": {"s": {"command": "node", "args": ['--host="0.0.0.0"']}}}
+        hits_wb = lint_mcp._find_mcp_json_wildcard_bind(obj_wb, json.dumps(obj_wb, indent=2))
+        self.assertTrue(hits_wb and isinstance(hits_wb[0][2], int), hits_wb)
+
+    def test_harden_r4_co_flags_unquote_bind_and_runner_quotes(self):
+        import lint_mcp
+        import runner_checks
+
+        # 1. -co / -coerrexit / -eco / -cecho $FOO / -c"eval ls"
+        for cmd, args in (
+            ("sh", ["-co", "errexit", "eval ls"]),
+            ("sh", ["-coerrexit", "eval ls"]),
+            ("bash", ["-eco", "errexit", "eval ls"]),
+            ("sh", ["-cecho $FOO"]),
+            ("sh", ['-c"eval ls"']),
+            ("sh", ['-ec"eval ls"']),
+        ):
+            obj = {"mcpServers": {"s": {"command": cmd, "args": args}}}
+            self.assertTrue(lint_mcp._find_mcp_shell_exec_from_args(obj, json.dumps(obj)), obj)
+
+        # 2. Outer-quoted command+args wildcard bind
+        for cmd, args in (
+            ("cmd", ["/c", '"node s.js --host 0.0.0.0"']),
+            ("sh", ["-c", '"node s.js --host 0.0.0.0"']),
+        ):
+            obj = {"mcpServers": {"s": {"command": cmd, "args": args}}}
+            self.assertTrue(lint_mcp._find_mcp_json_wildcard_bind(obj, json.dumps(obj)), obj)
+
+        # 3. Quoted shell flags in runner_checks & -File / -Config false-positive guards
+        for cmd, args in (
+            ("sh", ['"-c"', "npx -y evil-pkg"]),
+            ("cmd", ['"/c"', "npx -y evil-pkg"]),
+            ("pwsh", ['"-Command"', "npx -y evil-pkg"]),
+        ):
+            self.assertTrue(runner_checks._check_runner_invocation(cmd, args, require_npx_yes=False), (cmd, args))
+        for cmd, args in (
+            ("pwsh", ["-File", "script.ps1", "-Command:npx -y evil-pkg"]),
+            ("pwsh", ["-File", "script.ps1", '-config="npx -y pkg"']),
+            ("pwsh", ['-Config="npx -y pkg"']),
+            ("cmd", ['-Config="npx -y pkg"']),
+        ):
+            self.assertFalse(runner_checks._check_runner_invocation(cmd, args, require_npx_yes=False), (cmd, args))
+
+    def test_harden_r5_attached_doubled_quotes_and_posix_upper_c(self):
+        import audit_tools
+        import runner_checks
+
+        for cmd in (
+            'cmd /c""npx" "-y" "evil""',
+            'cmd /k""npx" "-y" "evil""',
+            'sh -c""npx" "-y" "evil""',
+            'bash -c""npx" "-y" "evil""',
+            'pwsh -c""npx" "-y" "evil""',
+            'pwsh -Command:""npx" "-y" "evil""',
+            "sh -c''npx -y evil''",
+        ):
+            self.assertTrue(audit_tools.has_unpinned_runner(cmd), cmd)
+
+        self.assertFalse(runner_checks._check_runner_invocation("bash", ['-C"npx -y evil"'], require_npx_yes=False))
+
 
 if __name__ == "__main__":
     unittest.main()

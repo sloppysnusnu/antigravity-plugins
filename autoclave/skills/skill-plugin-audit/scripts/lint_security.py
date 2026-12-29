@@ -29,7 +29,15 @@ from security_rules import (
     _AUTH_SCHEME_PREFIX_RE,
     _BASE64_CMD_RE,
     _BASE64_DEC_RE,
+    _BASE64_DECODE_FLAG_RE,
+    _BASE64_EXEC_PREFIX_RE,
     _BASE64_EXEC_TARGETS,
+    _BASE64_WORD_RE,
+    _CURL_WGET_RE,
+    _EVAL_PREFIX_RE,
+    _PROC_SUB_PREFIX_RE,
+    _SHELL_C_PREFIX_RE,
+    _SUBSHELL_OPEN_RE,
     _ENV_VAR_REF_RE,
     _HOOK_CMD_KEYS,
     _PEM_HEADER_RE,
@@ -670,13 +678,169 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
         found.append("pipe-to-shell")
     if has_b64_exec:
         found.append("base64-shell-exec")
+    def _iter_subshell_spans_linear(
+        text_blob: str, start_idx: int, end_idx: int | None = None, *, first_only: bool = False
+    ) -> list[str]:
+        """Extract `$(...)`, `` `...` ``, and `<(...)` spans linearly while respecting quotes inside `$(...)`."""
+        spans: list[str] = []
+        n_t = len(text_blob) if end_idx is None else min(len(text_blob), end_idx)
+        i_t = start_idx
+        while i_t < n_t:
+            ch = text_blob[i_t]
+            if (ch == "$" or ch == "<") and i_t + 1 < n_t and text_blob[i_t + 1] == "(":
+                j_t = i_t + 2
+                depth = 1
+                in_q: str | None = None
+                while j_t < n_t and depth > 0:
+                    cj = text_blob[j_t]
+                    if in_q == "'":
+                        if cj == "'":
+                            in_q = None
+                    elif in_q == '"':
+                        if cj == "\\" and j_t + 1 < n_t:
+                            j_t += 2
+                            continue
+                        if cj == '"':
+                            in_q = None
+                    else:
+                        if cj == "\\" and j_t + 1 < n_t:
+                            j_t += 2
+                            continue
+                        if cj in ("'", '"'):
+                            in_q = cj
+                        elif cj == "(":
+                            depth += 1
+                        elif cj == ")":
+                            depth -= 1
+                    j_t += 1
+                end_span = j_t - 1 if depth == 0 else j_t
+                spans.append(text_blob[i_t + 2 : end_span])
+                if first_only:
+                    return spans
+                i_t = j_t
+                continue
+            if ch == "`":
+                j_t = i_t + 1
+                while j_t < n_t:
+                    if text_blob[j_t] == "\\" and j_t + 1 < n_t:
+                        j_t += 2
+                        continue
+                    if text_blob[j_t] == "`":
+                        break
+                    j_t += 1
+                spans.append(text_blob[i_t + 1 : j_t])
+                if first_only:
+                    return spans
+                i_t = j_t + 1 if j_t < n_t else n_t
+                continue
+            i_t += 1
+        return spans
+
+    def _command_segment_end(line: str, start_idx: int) -> int:
+        """Return index of first top-level `;`, `&&`, `||`, `&`, or `|` outside quotes/subshells/backticks."""
+        n_l = len(line)
+        i_l = start_idx
+        in_q: str | None = None
+        in_bt = False
+        depth = 0
+        while i_l < n_l:
+            ch = line[i_l]
+            if in_q == "'":
+                if ch == "'":
+                    in_q = None
+            elif in_q == '"':
+                if ch == "\\" and i_l + 1 < n_l:
+                    i_l += 2
+                    continue
+                if ch == '"':
+                    in_q = None
+            elif in_bt:
+                if ch == "\\" and i_l + 1 < n_l:
+                    i_l += 2
+                    continue
+                if ch == "`":
+                    in_bt = False
+            else:
+                if ch == "\\" and i_l + 1 < n_l:
+                    i_l += 2
+                    continue
+                if ch in ("'", '"'):
+                    in_q = ch
+                elif ch == "`":
+                    in_bt = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")" and depth > 0:
+                    depth -= 1
+                elif depth == 0 and ch in (";", "|", "&"):
+                    if ch == "|" and i_l > 0 and line[i_l - 1] == ">":
+                        i_l += 1
+                        continue
+                    return i_l
+            i_l += 1
+        return n_l
+
+    def _has_cmd_sub_download_linear(text_blob: str) -> bool:
+        for line in text_blob.splitlines():
+            m = _SHELL_C_PREFIX_RE.search(line)
+            while m:
+                seg_end = _command_segment_end(line, m.end())
+                for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
+                    if _CURL_WGET_RE.search(span):
+                        return True
+                m = _SHELL_C_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
+        return False
+
+    def _has_base64_cmd_sub_linear(text_blob: str) -> bool:
+        for line in text_blob.splitlines():
+            m = _BASE64_EXEC_PREFIX_RE.search(line)
+            while m:
+                seg_end = _command_segment_end(line, m.end())
+                for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
+                    m_b64 = _BASE64_WORD_RE.search(span)
+                    if m_b64 and _BASE64_DECODE_FLAG_RE.search(span, m_b64.end()):
+                        return True
+                m = _BASE64_EXEC_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
+            mp = _PROC_SUB_PREFIX_RE.search(line)
+            while mp:
+                ps_start = max(mp.start(), mp.end() - 2)
+                spans_ps = _iter_subshell_spans_linear(line, ps_start, first_only=True)
+                if spans_ps:
+                    span0 = spans_ps[0]
+                    m_b64p = _BASE64_WORD_RE.search(span0)
+                    if m_b64p and _BASE64_DECODE_FLAG_RE.search(span0, m_b64p.end()):
+                        return True
+                    next_pos = ps_start + 2 + len(span0) + 1
+                else:
+                    next_pos = max(mp.end(), ps_start + 2)
+                mp = _PROC_SUB_PREFIX_RE.search(line, max(next_pos, mp.end()))
+        return False
+
+    def _has_eval_download_linear(text_blob: str) -> bool:
+        for line in text_blob.splitlines():
+            m = _EVAL_PREFIX_RE.search(line)
+            while m:
+                seg_end = _command_segment_end(line, m.end())
+                for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
+                    if _CURL_WGET_RE.search(span):
+                        return True
+                m = _EVAL_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
+        return False
+
     deobf_scan = re.sub(r"""(?<=[A-Za-z0-9_])(?:""|''|\\?["']|\\|`|\^)+(?=[A-Za-z0-9_])""", "", scan_text)
+    candidates = [scan_text]
+    if deobf_scan != scan_text:
+        candidates.append(deobf_scan)
+    if scan_text_extra:
+        candidates.append(scan_text_extra)
+    if any(_has_cmd_sub_download_linear(c) for c in candidates):
+        found.append("cmd-sub-shell")
+    if any(_has_base64_cmd_sub_linear(c) for c in candidates):
+        found.append("base64-cmd-sub")
+    if any(_has_eval_download_linear(c) for c in candidates):
+        found.append("eval-download")
     for label, pat in _SHELL_RCE_PATTERNS:
-        if (
-            pat.search(scan_text)
-            or (deobf_scan != scan_text and pat.search(deobf_scan))
-            or (scan_text_extra and pat.search(scan_text_extra))
-        ):
+        if any(pat.search(c) for c in candidates):
             found.append(label)
     return found
 

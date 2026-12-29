@@ -74,7 +74,7 @@ def _has_mcp_marker_key(obj: Any, _depth: int = 0) -> bool:
 
 def _is_mcp_json_context(obj: Any, fp: Path) -> bool:
     name_l = fp.name.lower()
-    if name_l in ("mcp_config.json", ".mcp.json", "hooks.json") or fp.parent.name.lower() == "mcp" or fp.parent.parent.name.lower() == "mcp":
+    if name_l in ("mcp_config.json", ".mcp.json", "mcp.json", "hooks.json") or fp.parent.name.lower() == "mcp" or fp.parent.parent.name.lower() == "mcp":
         return True
     return _has_mcp_marker_key(obj)
 
@@ -83,7 +83,7 @@ def _is_mcp_json_context(obj: Any, fp: Path) -> bool:
 def _check_mcp_url_string(key_label: str, raw_url: str) -> tuple[str, str] | None:
     u = re.sub(r"[\x00-\x1f\x7f]+", "", raw_url.strip())
     ul = u.lower()
-    if ul.startswith(("javascript:", "file:", "data:")):
+    if ul.startswith(("javascript:", "vbscript:", "file:", "data:")):
         return ("ERROR", f"Unsafe URL scheme in '{key_label}': {u[:60]!r}")
     if ul.startswith(("http://", "ws://", "ftp://")):
         after_scheme = u.split("://", 1)[1]
@@ -115,8 +115,8 @@ def _check_mcp_arg_token(arg: str) -> list[tuple[str, str]]:
             if h and h not in seen_msgs:
                 seen_msgs.add(h)
                 hits.append(h)
-    for m_scheme in re.finditer(r"""(?i)(?:https?://|wss?://|ftp://|javascript:|file:|data:)""", s):
-        m_url = re.match(r"""(?i)(?:https?://|wss?://|ftp://|javascript:|file:|data:)(?:\[[0-9A-Fa-f:.]+\]|[^\s,"'}\[\]])+""", s[m_scheme.start() :])
+    for m_scheme in re.finditer(r"""(?i)(?:https?://|wss?://|ftp://|javascript:|vbscript:|file:|data:)""", s):
+        m_url = re.match(r"""(?i)(?:https?://|wss?://|ftp://|javascript:|vbscript:|file:|data:)(?:\[[0-9A-Fa-f:.]+\]|[^\s,"'}\[\]])+""", s[m_scheme.start() :])
         if m_url:
             h = _check_mcp_url_string("args", m_url.group(0))
             if h and h not in seen_msgs:
@@ -135,7 +135,7 @@ def _find_mcp_transport_issues(obj: Any) -> list[tuple[str, str]]:
                 hit = _check_mcp_url_string(str(k), v)
                 if hit:
                     issues.append(hit)
-            elif kl == "args" and isinstance(v, list):
+            elif kl in ("args", "command") and isinstance(v, list):
                 for arg in v:
                     if isinstance(arg, str):
                         issues.extend(_check_mcp_arg_token(arg))
@@ -157,6 +157,10 @@ def _find_json_needle_line(raw_text: str, needle: str) -> int | None:
     if not needle:
         return None
     idx = raw_text.find(needle)
+    if idx == -1:
+        esc = json.dumps(needle)[1:-1]
+        if esc != needle:
+            idx = raw_text.find(esc)
     if idx == -1:
         return None
     return raw_text.count("\n", 0, idx) + 1
@@ -352,17 +356,22 @@ def _find_mcp_json_wildcard_bind(obj: Any, raw_text: str) -> list[tuple[str, str
         flat: list[str] = []
         for a in str_args:
             if any(ch.isspace() for ch in a.strip()):
-                flat.extend(_split_shell_words_linear(a))
+                parts = _split_shell_words_linear(a)
+                if len(parts) == 1:
+                    unq = _unquote_shell_token(parts[0].strip())
+                    if unq != parts[0].strip() and any(ch.isspace() for ch in unq):
+                        parts = _split_shell_words_linear(unq)
+                flat.extend(parts)
             else:
                 flat.append(a)
         for i, tok in enumerate(flat):
             tl = _unquote_shell_token(tok.strip())
             m_eq = re.match(r"(?i)^(?:--host|--hostname|--bind|--listen|-h|-b)=(.+)$", tl)
             m_att = re.match(r"(?i)^(?:-h|-b)(.+)$", tl) if not m_eq else None
-            if m_eq and _is_wildcard_bind_addr(m_eq.group(1)):
+            if m_eq and _is_wildcard_bind_addr(_unquote_shell_token(m_eq.group(1).strip())):
                 line = _find_json_needle_line(raw_text, tok)
                 hits.append(("ERROR", f"MCP server {source} bind wildcard address ({tok})", line))
-            elif m_att and _is_wildcard_bind_addr(m_att.group(1)):
+            elif m_att and _is_wildcard_bind_addr(_unquote_shell_token(m_att.group(1).strip())):
                 line = _find_json_needle_line(raw_text, tok)
                 hits.append(("ERROR", f"MCP server {source} bind wildcard address ({tok})", line))
             elif tl.lower() in ("--host", "--hostname", "--bind", "--listen", "-h", "-b") and i + 1 < len(flat):
@@ -374,7 +383,9 @@ def _find_mcp_json_wildcard_bind(obj: Any, raw_text: str) -> list[tuple[str, str
     def _walk(node: Any) -> None:
         if isinstance(node, dict):
             cmd = node.get("command")
-            if isinstance(cmd, str) and cmd.strip():
+            if isinstance(cmd, list):
+                _scan_tokens([a for a in cmd if isinstance(a, str)], "command")
+            elif isinstance(cmd, str) and cmd.strip():
                 _scan_tokens(_split_shell_words_linear(cmd), "command")
             args = node.get("args")
             if isinstance(args, list):
@@ -385,7 +396,8 @@ def _find_mcp_json_wildcard_bind(obj: Any, raw_text: str) -> list[tuple[str, str
             if isinstance(env, dict):
                 for ek, ev in env.items():
                     if isinstance(ev, str) and re.search(r"(?i)(?:^|_)(?:HOST(?:NAME)?|BIND(?:_URL)?|LISTEN(?:_URL)?|SERVER_URL)(?:_|$)", str(ek)):
-                        if _is_wildcard_bind_addr(ev):
+                        ev_u = _unquote_shell_token(ev.strip())
+                        if _is_wildcard_bind_addr(ev_u):
                             line = _find_json_needle_line(raw_text, f'"{ek}"')
                             hits.append(("ERROR", f"MCP server env {ek!r} binds wildcard address ({ev.strip()})", line))
             for v in node.values():
@@ -438,7 +450,7 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                     env_eq_any=True,
                     taskset_extra=True,
                     case_sensitive_env_s=True,
-                    unquote=False,
+                    unquote=True,
                 )
                 if env_split is None:
                     idx = next_idx
@@ -489,18 +501,25 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                 tu = _unquote_shell_token(t)
                 if tu == "--":
                     break
+                if re.fullmatch(r"[-+][a-bd-zA-Z]*[oO]", tu) or tu in ("--rcfile", "--init-file"):
+                    skip_opt_val = True
+                    continue
+                if re.match(r"^[-+][a-bd-zA-Z]*[oO].+$", tu):
+                    continue
                 if re.fullmatch(r"-[a-z]*c[a-z]*", tu):
+                    if re.fullmatch(r"-[a-z]*c[a-z]*[oO]", tu) and i + 1 < len(rest):
+                        is_shell_exec = True
+                        payload = " ".join(rest[i + 2 :])
+                        break
                     is_shell_exec = True
                     payload = " ".join(rest[i + 1 :])
                     break
                 m_att = re.match(r"^-[a-z]*c(.+)$", tu)
                 if m_att:
                     is_shell_exec = True
-                    payload = " ".join([m_att.group(1), *rest[i + 1 :]]).strip()
+                    att_p = _unquote_shell_token(m_att.group(1).strip())
+                    payload = " ".join([att_p, *rest[i + 1 :]]).strip()
                     break
-                if tu in ("-o", "+o", "--rcfile", "--init-file"):
-                    skip_opt_val = True
-                    continue
                 if not tu.startswith(("-", "+")):
                     break
         elif base in ("powershell", "pwsh"):
@@ -514,10 +533,11 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                     is_shell_exec = True
                     payload = " ".join(rest[i + 1 :])
                     break
-                m_ps = re.match(r"""^[-/](?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)(?:[:=]|(?=["']))(.*)$""", tu, flags=re.I)
+                m_ps = re.match(r"""^[-/](?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)(?:\s+|[:=]|(?=["']))(.+)$""", tu, flags=re.I)
                 if m_ps:
                     is_shell_exec = True
-                    payload = " ".join([m_ps.group(1), *rest[i + 1 :]]).strip()
+                    ps_p = _unquote_shell_token(m_ps.group(1).strip())
+                    payload = " ".join([ps_p, *rest[i + 1 :]]).strip()
                     break
         elif is_eval:
             payload = " ".join(rest)

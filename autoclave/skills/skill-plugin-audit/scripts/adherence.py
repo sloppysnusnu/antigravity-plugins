@@ -167,24 +167,40 @@ def _norm_slash_path(raw: str) -> str:
 
 
 def _unwrap_uri_or_ext_path(raw: str) -> str:
-    s = raw.strip().strip('"').strip("'")
+    raw_s = raw.strip().strip('"').strip("'")
+    s_dec = raw_s
     for _ in range(3):
-        dec = urllib.parse.unquote(s)
-        if dec == s:
+        dec = urllib.parse.unquote(s_dec)
+        if dec == s_dec:
             break
-        s = dec
-    if s.lower().startswith("file://"):
-        parsed_u = urllib.parse.urlparse(s)
-        uri_path = urllib.parse.unquote(parsed_u.path or "")
-        if parsed_u.netloc and parsed_u.netloc.lower() != "localhost":
-            if re.fullmatch(r"[A-Za-z]:", parsed_u.netloc):
-                uri_path = f"{parsed_u.netloc}{uri_path}"
-            else:
-                uri_path = f"//{parsed_u.netloc}{uri_path}"
-        elif re.match(r"^/[A-Za-z]:", uri_path):
-            uri_path = uri_path[1:]
-        s = uri_path
-    if s.startswith(("\\\\?\\", "//?/")):
+        s_dec = dec
+    if raw_s.lower().startswith("file://"):
+        # Handle Windows extended-length `?` before urlparse() truncates it as a query string
+        m_ext_uri = re.match(r"(?i)^file://(?:localhost)?[/\\]*([/\\]{2}[?.][/\\].*)$", s_dec)
+        if m_ext_uri:
+            s = m_ext_uri.group(1)
+        else:
+            parsed_u = urllib.parse.urlparse(raw_s)
+            uri_path = parsed_u.path or ""
+            for _ in range(3):
+                dec_up = urllib.parse.unquote(uri_path)
+                if dec_up == uri_path:
+                    break
+                uri_path = dec_up
+            if parsed_u.netloc and parsed_u.netloc.lower() != "localhost":
+                if re.fullmatch(r"[A-Za-z]:", parsed_u.netloc):
+                    uri_path = f"{parsed_u.netloc}{uri_path}"
+                else:
+                    uri_path = f"//{parsed_u.netloc}{uri_path}"
+            elif re.match(r"^/+[A-Za-z]:", uri_path):
+                uri_path = uri_path.lstrip("/")
+            s = uri_path
+    else:
+        s = s_dec
+    m_unc_a = re.match(r"(?i)^([/\\]{2})[?.][/\\]unc[/\\](.*)$", s)
+    if m_unc_a:
+        s = ("\\\\" if m_unc_a.group(1).startswith("\\") else "//") + m_unc_a.group(2)
+    elif re.match(r"^[/\\]{2}[?.][/\\]", s):
         s = s[4:]
     return s
 
@@ -638,18 +654,31 @@ def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any
     if "contaminated" in adh:
         if not isinstance(adh["contaminated"], bool):
             errs.append(f"{slug}: adherence.contaminated must be boolean (got {adh['contaminated']!r})")
-        elif adh["contaminated"] is False:
+        else:
             c_paths = adh.get("contaminated_paths")
-            if isinstance(c_paths, list) and len(c_paths) > 0:
+            if "contaminated_paths" in adh:
+                if not isinstance(c_paths, list):
+                    errs.append(f"{slug}: adherence.contaminated_paths must be a list (got {c_paths!r})")
+                elif any(not isinstance(item, str) or not item.strip() for item in c_paths):
+                    errs.append(f"{slug}: adherence.contaminated_paths entries must be non-empty strings")
+            if adh["contaminated"] is False and isinstance(c_paths, list) and len(c_paths) > 0:
                 errs.append(f"{slug}: adherence.contaminated=false contradicts non-empty contaminated_paths ({len(c_paths)} item(s))")
-        elif adh["contaminated"] is True:
-            c_paths = adh.get("contaminated_paths")
-            if isinstance(c_paths, list) and len(c_paths) == 0:
-                errs.append(f"{slug}: adherence.contaminated=true requires non-empty contaminated_paths")
-            if d.get("pristine") is True:
-                errs.append(f"{slug}: pristine=true requires adherence.contaminated=false")
-            if isinstance(viols, list) and len(viols) == 0:
-                errs.append(f"{slug}: adherence.contaminated=true requires non-empty violations")
+            elif adh["contaminated"] is True:
+                if not isinstance(c_paths, list) or len(c_paths) == 0:
+                    errs.append(f"{slug}: adherence.contaminated=true requires non-empty contaminated_paths")
+                if d.get("pristine") is True:
+                    errs.append(f"{slug}: pristine=true requires adherence.contaminated=false")
+                if isinstance(viols, list) and len(viols) == 0:
+                    errs.append(f"{slug}: adherence.contaminated=true requires non-empty violations")
+    elif "contaminated_paths" in adh:
+        c_paths_only = adh.get("contaminated_paths")
+        if not isinstance(c_paths_only, list):
+            errs.append(f"{slug}: adherence.contaminated_paths must be a list (got {c_paths_only!r})")
+        else:
+            if any(not isinstance(item, str) or not item.strip() for item in c_paths_only):
+                errs.append(f"{slug}: adherence.contaminated_paths entries must be non-empty strings")
+            if d.get("pristine") is True and len(c_paths_only) > 0:
+                errs.append(f"{slug}: pristine=true contradicts non-empty contaminated_paths ({len(c_paths_only)} item(s))")
 
     if d.get("pristine") is True and isinstance(viols, list) and len(viols) > 0:
         errs.append(f"{slug}: pristine=true requires adherence.violations=[] (got {len(viols)} violation(s))")

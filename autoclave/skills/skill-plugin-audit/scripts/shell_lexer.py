@@ -18,7 +18,7 @@ _PIPE_WRAPPER_VALUE_FLAGS_BY_CMD: dict[str, set[str]] = {
         "-a", "-u", "-U", "-g", "-p", "-h", "-D", "-R", "-T", "-C", "-r", "-t", "-c",
         "--auth-type", "--chroot", "--user", "--other-user", "--group", "--prompt", "--host", "--chdir",
     },
-    "env": {"-u", "-C", "-a", "--unset", "--chdir", "--argv0"},
+    "env": {"-u", "-C", "-a", "-S", "--unset", "--chdir", "--argv0", "--split-string"},
     "exec": {"-a"},
     "xargs": {
         "-a", "-n", "-L", "-I", "-d", "-E", "-s", "-P",
@@ -141,7 +141,7 @@ def _split_top_level_ops(text: str) -> list[str]:
             if ch == "'":
                 in_q = None
         else:
-            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'"):
+            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'", ";", "|", "&", "\\"):
                 buf.append(ch)
                 buf.append(text[i + 1])
                 i += 2
@@ -208,7 +208,7 @@ def _split_top_level_pipes(pipeline: str) -> list[str]:
             if ch == "'":
                 in_q = None
         else:
-            if ch == "\\" and i + 1 < n and pipeline[i + 1] in ('"', "'"):
+            if ch == "\\" and i + 1 < n and pipeline[i + 1] in ('"', "'", "|", ";", "&", "\\"):
                 buf.append(ch)
                 buf.append(pipeline[i + 1])
                 i += 2
@@ -224,6 +224,10 @@ def _split_top_level_pipes(pipeline: str) -> list[str]:
                 depth = max(0, depth - 1)
                 buf.append(ch)
             elif depth == 0 and ch == "|":
+                if i > 0 and pipeline[i - 1] == ">":
+                    buf.append("|")
+                    i += 1
+                    continue
                 if i + 1 < n and pipeline[i + 1] == "|":
                     buf.append("||")
                     i += 2
@@ -343,30 +347,59 @@ def _decode_inline_ansi_c_segments(tok: str) -> str:
     i = 0
     n = len(tok)
     in_q: str | None = None
+    sub_stack: list[str | None] = []
     while i < n:
         ch = tok[i]
         if in_q == '"':
-            if ch == "\\" and i + 1 < n:
+            if ch == "\\" and i + 1 < n and not (sub_stack and sub_stack[-1] == "'"):
                 out.append(ch)
                 out.append(tok[i + 1])
                 i += 2
                 continue
-            if ch == "$" and i + 1 < n and tok[i + 1] == "'":
-                j = i + 2
-                while j < n:
-                    c = tok[j]
-                    if c == "\\" and j + 1 < n:
-                        j += 2
-                        continue
-                    if c == "'":
-                        break
-                    j += 1
-                if j < n and tok[j] == "'":
-                    out.append(_decode_ansi_c_escapes(tok[i + 2 : j]))
-                    i = j + 1
+            if ch == "$" and i + 1 < n and tok[i + 1] == "(":
+                sub_stack.append(None)
+                out.append("$(")
+                i += 2
+                continue
+            if sub_stack:
+                inner_q = sub_stack[-1]
+                if inner_q == "'":
+                    out.append(ch)
+                    if ch == "'":
+                        sub_stack[-1] = None
+                    i += 1
                     continue
+                if inner_q == '"':
+                    out.append(ch)
+                    if ch == '"':
+                        sub_stack[-1] = None
+                    i += 1
+                    continue
+                if ch in ("'", '"'):
+                    sub_stack[-1] = ch
+                    out.append(ch)
+                    i += 1
+                    continue
+                if ch == "(":
+                    sub_stack.append(None)
+                elif ch == ")":
+                    sub_stack.pop()
+                elif ch == "$" and i + 1 < n and tok[i + 1] == "'":
+                    j = i + 2
+                    while j < n:
+                        c = tok[j]
+                        if c == "\\" and j + 1 < n:
+                            j += 2
+                            continue
+                        if c == "'":
+                            break
+                        j += 1
+                    if j < n and tok[j] == "'":
+                        out.append(_decode_ansi_c_escapes(tok[i + 2 : j]))
+                        i = j + 1
+                        continue
             out.append(ch)
-            if ch == '"':
+            if ch == '"' and not sub_stack:
                 in_q = None
             i += 1
         elif in_q == "'":
@@ -390,6 +423,10 @@ def _decode_inline_ansi_c_segments(tok: str) -> str:
             else:
                 out.append("$'")
                 i += 2
+        elif ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(tok[i + 1])
+            i += 2
         elif ch in ('"', "'"):
             in_q = ch
             out.append(ch)
@@ -697,7 +734,7 @@ def _split_top_level_amps(text: str) -> list[str]:
             if ch == "'":
                 in_q = None
         else:
-            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'"):
+            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'", ";", "|", "&", "\\"):
                 buf.append(ch)
                 buf.append(text[i + 1])
                 i += 2
@@ -806,7 +843,13 @@ def _extract_env_split_payload(
 def _is_wrapper_value_flag(wrapper: str, tok: str) -> bool:
     """Return True if `tok` is a flag for `wrapper` that consumes the next argument."""
     val_flags = _PIPE_WRAPPER_VALUE_FLAGS_BY_CMD.get(wrapper, set())
-    return tok in val_flags or (tok.startswith("--") and tok.lower() in val_flags)
+    if tok in val_flags or (tok.startswith("--") and tok.lower() in val_flags):
+        return True
+    if len(tok) > 2 and tok.startswith("-") and not tok.startswith("--") and re.fullmatch(r"-[A-Za-z]+", tok):
+        for i_c, ch in enumerate(tok[1:], start=1):
+            if f"-{ch}" in val_flags:
+                return i_c == len(tok) - 1
+    return False
 
 
 def _is_wrapper_positional_arg(wrapper: str, tok: str, *, taskset_extra: bool = False) -> bool:

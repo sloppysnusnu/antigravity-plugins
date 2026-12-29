@@ -146,6 +146,8 @@ Requires globally unique non-empty `conversation_ids`, `red.contaminated_count =
     "required_checks": 2,
     "passed_checks": 2,
     "violations": [],
+    "contaminated": false,
+    "contaminated_paths": [],
     "turn_to_skill_read": 1,
     "references_read": ["references/schemas.md"],
     "scripts_invoked": []
@@ -155,6 +157,7 @@ Requires globally unique non-empty `conversation_ids`, `red.contaminated_count =
   "disposition": "KEEP|TIGHTEN|SPLIT|MERGE|DEMOTE_TO_RULE|RETIRE"
 }
 ```
+Note: `contaminated` (boolean) and `contaminated_paths` (list of non-empty strings) must stay consistent — `contaminated: false` cannot have non-empty `contaminated_paths`, and `contaminated: true` requires non-empty `contaminated_paths` and `violations` (and is incompatible with `pristine: true`).
 (`adherence` is optional for backwards compatibility and populated from `audit_tools.py check-adherence`. When present and `--no-adherence` is not set, `verify` validates optional boolean `skill_inline` (when `true`, `SKILL_NOT_READ` is omitted and `pristine: true` exempts `skill_md_read: false` and 0-check runs), and enforces that `bool(adherence.references_read) == green.references_used`, `bool(adherence.scripts_invoked) == green.scripts_used`, and `adherence.violations == []` when `pristine: true`.)
 
 ## 5. `<AUDIT_DIR>/checkpoints/<lead-slug>.json` (`standard` + `machine` only)

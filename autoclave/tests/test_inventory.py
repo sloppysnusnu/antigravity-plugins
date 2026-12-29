@@ -628,6 +628,44 @@ class TestInventoryAndSnapshots(unittest.TestCase):
                 out_lint,
             )
 
+    def test_harden_r1_inventory_symlink_guards(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            pdir = home / ".gemini" / "config" / "plugins" / "sym-plug"
+            sdir = pdir / "skills" / "s1"
+            sdir.mkdir(parents=True)
+            (sdir / "SKILL.md").write_text("---\nname: s1\ndescription: Use when s1.\n---\n# s1\n", encoding="utf-8")
+            cfg = home / ".gemini" / "config" / "config.json"
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text('{"plugins":{"sym-plug":{"enabled":false}}}', encoding="utf-8")
+            pj = pdir / "plugin.json"
+            pj.write_text('{"name":"sym-plug","disabled":true}', encoding="utf-8")
+
+            orig_is_link = inventory.is_link_or_junction
+
+            def fake_is_link(p: Path) -> bool:
+                return Path(p) in (cfg, pj) or orig_is_link(p)
+
+            with patch.object(inventory, "is_link_or_junction", side_effect=fake_is_link):
+                inv, _ = inventory.scan_inventory(home, [])
+            plugins = [p for p in inv["plugins"] if p["name"] == "sym-plug"]
+            self.assertEqual(len(plugins), 1)
+            self.assertTrue(plugins[0]["enabled"])
+
+    def test_harden_r5_collect_hashes_follow_root_links(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "plug"
+            (root / "skills" / "s1").mkdir(parents=True)
+            (root / "skills" / "s1" / "SKILL.md").write_text("---\nname: s1\ndescription: x\n---\n", encoding="utf-8")
+            orig = inventory.is_link_or_junction
+            with patch.object(inventory, "is_link_or_junction", side_effect=lambda p: Path(p) == root or orig(p)):
+                snap = inventory.collect_hashes([root], target_label="plugin:plug", follow_root_links=True)
+            self.assertEqual(snap["file_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

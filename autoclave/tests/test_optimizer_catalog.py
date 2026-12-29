@@ -536,6 +536,184 @@ class TestOptimizerCatalog(unittest.TestCase):
         ):
             self.assertEqual(desc_hygiene._modals_of(sent), {"discouraged"}, sent)
 
+    def test_harden_r1_modals_brief_and_strip_neg_version_dot(self):
+        import catalog
+        import desc_hygiene
+        import optimizer_tools
+
+        # 1. Modal negation combinations
+        self.assertEqual(desc_hygiene._modals_of("It is never allowed to write."), {"forbidden"})
+        self.assertEqual(desc_hygiene._modals_of("Writes were never permitted."), {"forbidden"})
+        self.assertEqual(desc_hygiene._modals_of("Cannot be allowed to write."), {"forbidden"})
+        self.assertEqual(desc_hygiene._modals_of("Users may never have to restart."), {"discouraged"})
+        self.assertEqual(desc_hygiene._modals_of("It is never required to restart."), {"discouraged"})
+
+        # 2. Unhashable routed_to/status and case-insensitive expected match in build_rewriter_brief
+        brief = optimizer_tools.build_rewriter_brief(
+            {
+                "mode": "single",
+                "targets": [{"slug": "MySkill", "name": "MySkill", "baseline_description": "Use when testing."}],
+                "queries": [{"id": "q1", "split": "train", "expected": "MySkill", "prompt": "p"}],
+            },
+            [
+                {
+                    "id": "att1",
+                    "misses": [
+                        {"query_id": "q1", "routed_to": ["a", "b"], "status": "OK"},
+                        {"query_id": "q1", "routed_to": ["a", "b"], "status": "OK"},
+                        {"query_id": "q1", "routed_to": "myskill", "status": "OK"},
+                    ],
+                }
+            ],
+            [],
+        )
+        self.assertEqual(len(brief["attempts"][0]["misses"]), 1)
+
+        # 3. Unclosed-paren negative clause does not truncate at version dot
+        cleaned = catalog.strip_negative_clauses("Use when editing Python (not for Python 3.12 profiling")
+        self.assertNotIn("profiling", cleaned)
+        self.assertNotIn("3.12", cleaned)
+
+    def test_harden_r2_negated_modal_chains_and_should_trigger_false(self):
+        import desc_hygiene
+        import optimizer_tools
+
+        for sent, expected in (
+            ("Users are not going to be allowed to edit.", {"forbidden"}),
+            ("Users won't be allowed to edit.", {"forbidden"}),
+            ("Users will not be allowed to edit.", {"forbidden"}),
+            ("Users have never been allowed to edit.", {"forbidden"}),
+            ("Users will never be allowed to edit.", {"forbidden"}),
+            ("Users may never be allowed to edit.", {"forbidden"}),
+            ("Users might never be allowed to edit.", {"forbidden"}),
+            ("Users should not be allowed to edit.", {"discouraged"}),
+            ("Users must not be allowed to edit.", {"forbidden"}),
+            ("Users may not be allowed to edit.", {"forbidden"}),
+            ("Users cannot be required to edit.", {"discouraged"}),
+            ("Users won't be required to edit.", {"discouraged"}),
+            ("Users will not be required to edit.", {"discouraged"}),
+            ("Users must not be required to edit.", {"discouraged"}),
+            ("Users have never been required to edit.", {"discouraged"}),
+        ):
+            self.assertEqual(desc_hygiene._modals_of(sent), expected, sent)
+
+        brief = optimizer_tools.build_rewriter_brief(
+            {
+                "mode": "single",
+                "targets": [{"slug": "a", "name": "a", "baseline_description": "Use when a."}],
+                "queries": [{"id": "q1", "split": "train", "should_trigger": False, "prompt": "unrelated"}],
+            },
+            [{"id": "att1", "misses": [{"query_id": "q1", "routed_to": "NONE", "status": "ok"}]}],
+            [],
+        )
+        self.assertEqual(brief["attempts"][0]["misses"], [])
+
+    def test_harden_r3_modal_polarity_single_true_and_strip_clauses(self):
+        import catalog
+        import desc_hygiene
+        import optimizer_tools
+
+        # 1. Modal polarity, idioms, double negation, explicit prohibitions
+        for sent, expected in (
+            ("Users must not be required to log in.", {"discouraged"}),
+            ("This cannot be required to run.", {"discouraged"}),
+            ("This may not be required to deploy.", {"discouraged"}),
+            ("It is no longer allowed to write files.", {"forbidden"}),
+            ("It is no longer required to pass --flag.", {"discouraged"}),
+            ("It has not been allowed to run.", {"forbidden"}),
+            ("It has not been required to run.", {"discouraged"}),
+            ("It might not be allowed to run.", {"forbidden"}),
+            ("It will not ever be allowed to run.", {"forbidden"}),
+            ("It won't ever be allowed to run.", {"forbidden"}),
+            ("It cannot ever be allowed to run.", {"forbidden"}),
+            ("It must not ever be allowed to run.", {"forbidden"}),
+            ("Do not be allowed to run.", {"discouraged"}),
+            ("Don't be allowed to run.", {"discouraged"}),
+            ("It may or may not be allowed to run.", set()),
+            ("It is never not allowed to run.", {"permitted"}),
+            ("Users are forbidden to delete backups.", {"forbidden"}),
+            ("It is prohibited to write here.", {"forbidden"}),
+            ("It cannot help but fail.", set()),
+        ):
+            self.assertEqual(desc_hygiene._modals_of(sent), expected, sent)
+
+        # 2. Single-mode should_trigger: true & stripped routed_to
+        brief = optimizer_tools.build_rewriter_brief(
+            {
+                "mode": "single",
+                "targets": [{"slug": "my-skill", "name": "my-skill", "baseline_description": "Use when testing."}],
+                "queries": [
+                    {"id": "q1", "split": "train", "should_trigger": True, "prompt": "run my skill"},
+                    {"id": "q2", "split": "train", "expected": "NONE", "prompt": "nope"},
+                ],
+            },
+            [
+                {
+                    "id": "att1",
+                    "misses": [
+                        {"query_id": "q1", "routed_to": "my-skill", "status": "OK"},
+                        {"query_id": "q2", "routed_to": " NONE ", "status": "OK"},
+                    ],
+                }
+            ],
+            [],
+        )
+        self.assertEqual(brief["attempts"][0]["misses"], [])
+
+        # 3. Unclosed-paren em-dash / -- bounds, dotted `use ... instead`, nested `(not for ...)`
+        self.assertIn("keeps v2.0", catalog.strip_negative_clauses("Use when auditing (not for v1.0—keeps v2.0"))
+        self.assertIn("still keep c", catalog.strip_negative_clauses("Use when auditing (a, not for b--still keep c"))
+        self.assertNotIn("v2.0", catalog.strip_negative_clauses("Use when auditing. Use v2.0 instead."))
+        self.assertNotIn("foo.py", catalog.strip_negative_clauses("Use when auditing (use foo.py instead)."))
+        self.assertNotIn("bar", catalog.strip_negative_clauses("Use when auditing (foo (not for bar))."))
+
+    def test_harden_r4_ever_modals_instead_dd_and_nested_paren(self):
+        import catalog
+        import desc_hygiene
+
+        for sent, expected in (
+            ("Users are not ever allowed to run this.", {"forbidden"}),
+            ("Users are no longer ever allowed to run this.", {"forbidden"}),
+            ("Users are not ever permitted to run this.", {"forbidden"}),
+            ("Users aren't ever allowed to run this.", {"forbidden"}),
+            ("Users have not ever been allowed to run this.", {"forbidden"}),
+            ("This is not ever permitted.", {"forbidden"}),
+            ("Users must not ever need to run this.", {"discouraged"}),
+            ("Users must not ever have to run this.", {"discouraged"}),
+            ("Users shall not ever need to run this.", {"discouraged"}),
+            ("Users will not ever need to run this.", {"discouraged"}),
+            ("Users may not ever have to run this.", {"discouraged"}),
+            ("Users must never ever need to run this.", {"discouraged"}),
+            ("Users may or may not ever be allowed to run this.", set()),
+        ):
+            self.assertEqual(desc_hygiene._modals_of(sent), expected, sent)
+
+        self.assertIn("keep this -- end", catalog.strip_negative_clauses("Audits code, use bar instead -- keep this -- end"))
+        self.assertIn("keep this", catalog.strip_negative_clauses("Audits code, use bar instead -- keep this."))
+        nested_out = catalog.strip_negative_clauses("Audits code (foo (not for PRs) baz) for Python.")
+        self.assertIn("baz", nested_out)
+        self.assertNotIn("PRs", nested_out)
+
+    def test_harden_r5_instead_dd_contractions_and_recursion_cap(self):
+        import catalog
+        import desc_hygiene
+
+        self.assertEqual(catalog.strip_negative_clauses("Use when foo -- use bar instead"), "Use when foo")
+        self.assertIsInstance(catalog.strip_negative_clauses("(" * 1000 + "not for a" + ")" * 1000), str)
+
+        for sent, expected in (
+            ("hasn't been allowed", {"forbidden"}),
+            ("haven't been permitted", {"forbidden"}),
+            ("hadn't been allowed", {"forbidden"}),
+            ("hasn't ever been allowed", {"forbidden"}),
+            ("hasn't been required", {"discouraged"}),
+            ("haven't been required", {"discouraged"}),
+            ("hadn't been required", {"discouraged"}),
+            ("should never be required", {"discouraged"}),
+            ("never going to be allowed", {"forbidden"}),
+        ):
+            self.assertEqual(desc_hygiene._modals_of(sent), expected, sent)
+
 
 if __name__ == "__main__":
     unittest.main()

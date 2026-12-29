@@ -74,6 +74,9 @@ def check_candidate_hard(
         errors.append({"code": "NAME_EMPTY", "message": "Skill name is empty."})
     name = name if isinstance(name, str) else ""
     safe_name = name
+    if not isinstance(desc, str):
+        errors.append({"code": "DESC_EMPTY", "message": "Description must be a non-empty string."})
+        return errors
     cleaned = desc.strip()
     if not cleaned:
         errors.append({"code": "DESC_EMPTY", "message": "Description is empty."})
@@ -404,6 +407,7 @@ def replace_frontmatter_description(
     flow_depth = 0
     flow_can_quote = True
     sub_block_scalar = False
+    sub_block_indent = 0
     sub_pending = False
     in_other_block = False
     while i < len(fm_lines):
@@ -424,7 +428,7 @@ def replace_frontmatter_description(
         indent = len(line) - len(stripped)
         if in_other_block:
             if sub_block_scalar:
-                if stripped.strip() == "" or indent > 0:
+                if stripped.strip() == "" or indent > sub_block_indent:
                     new_fm.append(line)
                     i += 1
                     continue
@@ -437,16 +441,24 @@ def replace_frontmatter_description(
                 ls_n = stripped.rstrip("\r\n")
                 sub_v = ""
                 next_sub_pending = False
-                if ls_n.startswith(("- ", "-\t")):
-                    sub_v = ls_n[1:].lstrip(" \t")
-                    if hasattr(audit_mod, "YAML_KEY_LINE_RE"):
-                        m_sn_seq = audit_mod.YAML_KEY_LINE_RE.match(sub_v)
-                        if m_sn_seq:
-                            _, sub_v, _ = audit_mod.extract_yaml_key_and_val(m_sn_seq)
-                    if sub_v == "" or sub_v.startswith("#"):
+                if ls_n.startswith(("- ", "-\t")) or ls_n == "-":
+                    seq_cur = ls_n
+                    last_dash = indent
+                    while seq_cur.startswith(("- ", "-\t")):
+                        last_dash = indent + (len(ls_n) - len(seq_cur))
+                        seq_cur = seq_cur[1:].lstrip(" \t")
+                    if seq_cur == "" or seq_cur == "-" or seq_cur.startswith("#"):
                         next_sub_pending = True
-                elif ls_n == "-":
-                    next_sub_pending = True
+                    else:
+                        sub_v = seq_cur
+                        sub_blk_is_key = False
+                        if hasattr(audit_mod, "YAML_KEY_LINE_RE"):
+                            m_sn_seq = audit_mod.YAML_KEY_LINE_RE.match(sub_v)
+                            if m_sn_seq:
+                                _, sub_v, _ = audit_mod.extract_yaml_key_and_val(m_sn_seq)
+                                sub_blk_is_key = True
+                        if sub_v == "" or sub_v.startswith("#"):
+                            next_sub_pending = True
                 elif hasattr(audit_mod, "YAML_KEY_LINE_RE"):
                     m_sn = audit_mod.YAML_KEY_LINE_RE.match(ls_n)
                     if m_sn:
@@ -460,6 +472,10 @@ def replace_frontmatter_description(
                 sub_pending = next_sub_pending
                 if re.match(r"^[>|](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?[ \t]*$", sub_v):
                     sub_block_scalar = True
+                    if ls_n.startswith(("- ", "-\t")):
+                        sub_block_indent = (indent + (len(ls_n) - len(seq_cur))) if sub_blk_is_key else last_dash
+                    else:
+                        sub_block_indent = indent
                 elif hasattr(audit_mod, "advance_yaml_flow_and_quote_state"):
                     if sub_v.startswith(('"', "'")):
                         in_quote = audit_mod.advance_yaml_quote_state(sub_v, sub_v[0], 1)
@@ -470,6 +486,35 @@ def replace_frontmatter_description(
                 continue
             in_other_block = False
             sub_pending = False
+        if indent == 0 and (stripped.startswith(("- ", "-\t")) or stripped.rstrip("\r\n") == "-"):
+            raw_s0 = stripped.rstrip("\r\n")
+            seq_cur0 = raw_s0
+            last_dash0 = 0
+            while seq_cur0.startswith(("- ", "-\t")):
+                last_dash0 = len(raw_s0) - len(seq_cur0)
+                seq_cur0 = seq_cur0[1:].lstrip(" \t")
+            sub_v0 = seq_cur0
+            sub_blk0_is_key = False
+            if hasattr(audit_mod, "YAML_KEY_LINE_RE") and sub_v0 and sub_v0 != "-" and not sub_v0.startswith("#"):
+                m_s0 = audit_mod.YAML_KEY_LINE_RE.match(sub_v0)
+                if m_s0:
+                    _, sub_v0, _ = audit_mod.extract_yaml_key_and_val(m_s0)
+                    sub_blk0_is_key = True
+            if sub_v0 == "" or sub_v0 == "-" or sub_v0.startswith("#"):
+                in_other_block = True
+                sub_pending = True
+            elif re.match(r"^[>|](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?[ \t]*$", sub_v0):
+                in_other_block = True
+                sub_block_scalar = True
+                sub_block_indent = (len(raw_s0) - len(seq_cur0)) if sub_blk0_is_key else last_dash0
+            elif hasattr(audit_mod, "advance_yaml_flow_and_quote_state"):
+                if sub_v0.startswith(('"', "'")):
+                    in_quote = audit_mod.advance_yaml_quote_state(sub_v0, sub_v0[0], 1)
+                elif sub_v0.startswith(("{", "[")):
+                    in_quote, flow_depth, flow_can_quote = audit_mod.advance_yaml_flow_and_quote_state(sub_v0, None, 0, 0, True)
+            new_fm.append(line)
+            i += 1
+            continue
         m_desc = re.match(r"""^(?:description|"description"|'description')[ \t]*:[ \t]*(.*)$""", line_noeol) if indent == 0 else None
         if m_desc:
             if replaced:

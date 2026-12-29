@@ -304,6 +304,136 @@ class TestYamlFrontmatter(unittest.TestCase):
         self.assertEqual(e_j4, [])
         self.assertEqual(m_j4["a"], "b]c")
 
+    def test_harden_r1_flow_hash_and_nested_sequence_peeling(self):
+        # JSON-style quoted value containing ` #` must not truncate
+        m1, _, e1 = audit_tools.parse_frontmatter_mapping('---\ntags: [{"a":"b # not comment"}]\n---\nbody\n')
+        self.assertEqual(e1, [])
+        self.assertEqual(m1["tags"], '[{"a":"b # not comment"}]')
+        m2, _, e2 = audit_tools.parse_frontmatter_mapping('---\nmeta: {"k":"v # keep"}\n---\nbody\n')
+        self.assertEqual(e2, [])
+        self.assertEqual(m2["meta"], '{"k":"v # keep"}')
+        m3, _, e3 = audit_tools.parse_frontmatter_mapping("---\ntags: [{'a':'b # keep'}]\n---\nbody\n")
+        self.assertEqual(e3, [])
+        self.assertEqual(m3["tags"], "[{'a':'b # keep'}]")
+
+        # Nested block sequence indicators (`- - ...`) preserve multiline quote/flow state
+        m4, _, e4 = audit_tools.parse_frontmatter_mapping(
+            '---\nname: x\nitems:\n  - - "line1\n---\nline2"\ndescription: real\n---\nbody\n'
+        )
+        self.assertEqual(e4, [])
+        self.assertEqual(m4["description"], "real")
+        m5, _, e5 = audit_tools.parse_frontmatter_mapping(
+            '---\nname: x\nitems:\n- - "line1\n---\nline2"\ndescription: real\n---\nbody\n'
+        )
+        self.assertEqual(e5, [])
+        self.assertEqual(m5["description"], "real")
+        m6, _, e6 = audit_tools.parse_frontmatter_mapping(
+            '---\nname: x\nitems:\n  - - {\n    a: 1,\n---\n    b: 2\n  }\ndescription: real\n---\nbody\n'
+        )
+        self.assertEqual(e6, [])
+        self.assertEqual(m6["description"], "real")
+        m7, _, e7 = audit_tools.parse_frontmatter_mapping(
+            '---\nitems:\n  - - "a\nnot_a_key\n  b"\ndescription: real\n---\nbody\n'
+        )
+        self.assertEqual(e7, [])
+        self.assertEqual(m7["description"], "real")
+
+    def test_harden_r2_seq_block_indent_and_double_colon(self):
+        # 1. Sequence-nested block scalar indent uses content column, not `-` column
+        fm_s1, end1, _ = audit_tools.split_frontmatter_block(
+            '---\nitems:\n  - a: |\n      hello\n    b: "still\n---\nnot closed"\n---\n'
+        )
+        self.assertIn('not closed"', fm_s1 or "")
+        self.assertGreater(end1, 50)
+        m_s2, _, e_s2 = audit_tools.parse_frontmatter_mapping(
+            '---\nitems:\n  - - a: |\n        hello\n    - b: "still\n---\nnot closed"\n---\n'
+        )
+        self.assertEqual(e_s2, [])
+        self.assertIn("not closed", m_s2.get("items", ""))
+        fm_s3, end3, _ = audit_tools.split_frontmatter_block(
+            '---\n- - a: |\n      hello\n  - b: "still\n---\nnot closed"\n---\n'
+        )
+        self.assertIn('not closed"', fm_s3 or "")
+        self.assertGreater(end3, 43)
+
+        # 2. Consecutive colons after quoted key must stop `colon_after_closed_q` (comment still strips to EOL)
+        from lib.yaml_frontmatter.scalars import _advance_yaml_flow_and_quote_state
+
+        self.assertEqual(
+            _advance_yaml_flow_and_quote_state('{"a"::"b # comment"}', None, 0, 0, True),
+            (None, 1, False),
+        )
+        self.assertEqual(
+            _advance_yaml_flow_and_quote_state('{"a":"b # comment"}', None, 0, 0, True),
+            (None, 0, False),
+        )
+        _, _, e_cc1 = audit_tools.parse_frontmatter_mapping('---\nx: {"a"::"b # comment"}\n---\n')
+        self.assertTrue(any("Unclosed YAML frontmatter" in e for e in e_cc1), e_cc1)
+        _, _, e_cc2 = audit_tools.parse_frontmatter_mapping('---\nx: {"a": :"b # not comment"}\n---\n')
+        self.assertTrue(any("Unclosed YAML frontmatter" in e for e in e_cc2), e_cc2)
+        m_cc3, _, e_cc3 = audit_tools.parse_frontmatter_mapping('---\nx: {"a":"b # keep"}\n---\n')
+        self.assertEqual(e_cc3, [])
+        self.assertEqual(m_cc3["x"], '{"a":"b # keep"}')
+
+    def test_harden_r3_bare_block_headers_and_multiline_colon(self):
+        # 1. Bare `- |`, `- - |`, and next-line `  |` preserve content aligned with header
+        for raw in (
+            '---\nitems:\n  - |\n    note: "unclosed quote\n---\nbody\n',
+            '---\nitems:\n  - |\n    - "unclosed quote\n---\nbody\n',
+            '---\nitems:\n- |\n  note: "unclosed quote\n---\nbody\n',
+            '---\ndesc:\n  |\n  note: "unclosed quote\n---\nbody\n',
+            '---\nitems:\n  - - |\n      - "unclosed quote\n---\nbody\n',
+        ):
+            _, _, unclosed = audit_tools.split_frontmatter_block(raw)
+            self.assertFalse(unclosed, raw)
+
+        # 2. JSON-style quoted key ending a line followed by `:"value}\n---\n"}` on next line
+        t2 = '---\n{"a"\n:"b}\n---\n"}\n---\nbody\n'
+        fm2, end2, unclosed2 = audit_tools.split_frontmatter_block(t2)
+        self.assertFalse(unclosed2)
+        self.assertGreater(end2, 18)
+        self.assertIn("---", fm2 or "")
+
+        # 3. strip_jsonc must NOT strip leading/lone commas in `[,]`
+        from lib import constants
+
+        self.assertEqual(constants.strip_jsonc("[,]"), "[,]")
+
+    def test_harden_r4_multiline_flow_ex_comment_and_nested_bare_dash(self):
+        # 1. Multiline JSON-style `"key"\n:"val } more"` in parse_frontmatter_mapping
+        for raw, exp_key in (
+            ('---\ndata: {"a"\n:"b } c"\n}\n---\nbody\n', "data"),
+            ('---\ndata: {"a"\n  :"b } c"\n}\n---\nbody\n', "data"),
+        ):
+            m, _, errs = audit_tools.parse_frontmatter_mapping(raw)
+            self.assertEqual(errs, [], raw)
+            self.assertIn("b } c", m.get(exp_key, ""), raw)
+
+        m_nest, _, e_nest = audit_tools.parse_frontmatter_mapping(
+            '---\nmeta:\n  data: {"a"\n  :"b } c"\nother_inside_flow: 1\n}\n---\nbody\n'
+        )
+        self.assertEqual(e_nest, [], m_nest)
+        self.assertNotIn("other_inside_flow", m_nest)
+
+        # 2. Comment between closed quoted key and next-line `:"val # ..."`
+        m_cmt, _, e_cmt = audit_tools.parse_frontmatter_mapping('---\ndata: {"a" # comment\n:"b # c"}\n---\nbody\n')
+        self.assertEqual(e_cmt, [])
+        self.assertIn("b # c", m_cmt.get("data", ""))
+
+        # 3. Nested bare dash `- -` tracks innermost `-` column
+        for raw_bd in (
+            '---\nitems:\n  - -\n    |\n    - "unclosed\n---\nbody\n',
+            '---\nitems:\n- -\n  |\n  - "unclosed\n---\nbody\n',
+        ):
+            _, _, unclosed = audit_tools.split_frontmatter_block(raw_bd)
+            self.assertTrue(unclosed, raw_bd)
+
+    def test_harden_r5_next_line_flow_with_quoted_colon_bracket(self):
+        _, _, e1 = audit_tools.parse_frontmatter_mapping('---\ntags:\n  ["[foo]: bar", , "baz"]\n---\nbody\n')
+        self.assertTrue(e1)
+        _, _, e2 = audit_tools.parse_frontmatter_mapping('---\ntags:\n  ["[foo]: bar"] junk\n---\nbody\n')
+        self.assertTrue(e2)
+
 
 if __name__ == "__main__":
     unittest.main()

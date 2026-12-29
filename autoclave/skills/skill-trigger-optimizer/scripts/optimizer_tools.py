@@ -232,6 +232,11 @@ def build_rewriter_brief(
     raw_queries = eval_data.get("queries", [])
     if not isinstance(raw_queries, list):
         raise ValueError("eval_set.queries must be a list.")
+    mode_val = eval_data.get("mode", "single")
+    single_target_name: str | None = None
+    if mode_val == "single" and targets:
+        t0 = targets[0]
+        single_target_name = t0.get("name") or t0.get("slug")
     train_queries: dict[str, dict[str, Any]] = {}
     for q in raw_queries:
         if not isinstance(q, dict) or q.get("split") != "train":
@@ -239,9 +244,15 @@ def build_rewriter_brief(
         qid = q.get("id")
         if not isinstance(qid, str) or not qid.strip():
             continue
+        exp_q = q.get("expected")
+        if exp_q is None:
+            if q.get("should_trigger") is False:
+                exp_q = "NONE"
+            elif q.get("should_trigger") is True and isinstance(single_target_name, str) and single_target_name:
+                exp_q = single_target_name
         entry: dict[str, Any] = {
             "id": qid,
-            "expected": q.get("expected"),
+            "expected": exp_q,
             "prompt": str(q.get("prompt", "")),
         }
         if isinstance(q.get("competitor"), str) and q["competitor"].strip():
@@ -306,19 +317,38 @@ def build_rewriter_brief(
                 tq = train_queries[qid]
                 routed = mr.get("routed_to")
                 status = mr.get("status", "OK")
-                if routed == tq["expected"] and status == "OK":
+                status_ok = isinstance(status, str) and status.strip().upper() == "OK"
+                exp_val = tq.get("expected")
+                if exp_val is None and tq.get("should_trigger") is False:
+                    exp_val = "NONE"
+                routed_match = (
+                    routed.strip().lower() == exp_val.strip().lower()
+                    if isinstance(routed, str) and isinstance(exp_val, str)
+                    else routed == exp_val
+                )
+                if routed_match and status_ok:
                     continue
-                sig = (qid, routed, status)
+                routed_key = (
+                    (type(routed).__name__, routed)
+                    if isinstance(routed, (str, int, float, bool, type(None)))
+                    else ("json", json.dumps(routed, sort_keys=True, default=str))
+                )
+                status_key = (
+                    (type(status).__name__, status)
+                    if isinstance(status, (str, int, float, bool, type(None)))
+                    else ("json", json.dumps(status, sort_keys=True, default=str))
+                )
+                sig = (qid, routed_key, status_key)
                 if sig in seen_misses:
                     continue
                 seen_misses.add(sig)
                 miss_entry: dict[str, Any] = {
                     "query_id": qid,
                     "prompt": tq["prompt"],
-                    "expected": tq["expected"],
+                    "expected": exp_val,
                     "routed_to": routed,
                 }
-                if status != "OK":
+                if not status_ok:
                     miss_entry["status"] = status
                 misses_out.append(miss_entry)
         att_out["misses"] = misses_out

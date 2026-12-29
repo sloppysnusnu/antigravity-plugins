@@ -30,11 +30,11 @@ _NEG_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _NEG_TAIL_RE = re.compile(
-    r"(?:^|,|;|—|--|\.(?=\s|$)|\s+)\s*(?:not\s+for|do\s+not\s+use|don['\u2019]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b.*?(?=;|—|--|\.\s|\.$|$)",
+    r"(?:^|,|;|—|--|(?<=\()|\.(?=\s|$)|\s+)\s*(?:not\s+for|do\s+not\s+use|don['\u2019]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b.*?(?=;|—|--|\.\s|\.$|$)",
     re.IGNORECASE,
 )
 _INSTEAD_TAIL_RE = re.compile(
-    r"(?:^|,|;|—|--|\.(?=\s|$))\s*use\s+[^\s,;—.)]+(?:\s+[^\s,;—.)]+){0,4}\s+instead\b[^;—.)]*(?=;|—|--|\.\s|\.$|\)|$)",
+    r"(?:^|,|;|—|--|\.(?=\s|$))\s*use\s+(?:[^\s,;—.)-]|-(?!-)|\.(?!\s|$))+(?:\s+(?:[^\s,;—.)-]|-(?!-)|\.(?!\s|$))+){0,4}\s+instead\b(?:[^;—.)-]|-(?!-)|\.(?!\s|$))*(?=;|—|--|\.\s|\.$|\)|$)",
     re.IGNORECASE,
 )
 _LINE_BREAK_CHARS = ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
@@ -206,8 +206,10 @@ def resolve_owned_targets(
     return mode, resolved
 
 
-def strip_negative_clauses(text: str) -> str:
+def strip_negative_clauses(text: str, _depth: int = 0) -> str:
     """Remove negative exclusion clauses ('not for...', 'do not use...') before BM25 indexing."""
+    if _depth > 8:
+        return re.sub(r"\s+", " ", _INSTEAD_TAIL_RE.sub(" ", _NEG_TAIL_RE.sub(" ", text))).strip()
     out: list[str] = []
     i = 0
     n = len(text)
@@ -223,6 +225,9 @@ def strip_negative_clauses(text: str) -> str:
                 j += 1
             if depth == 0 and (_NEG_PHRASE_RE.search(text[i:j]) or _INSTEAD_TAIL_RE.search(text[i + 1 : j - 1])):
                 inner = text[i + 1 : j - 1]
+                # Recursively strip nested paren groups before outer tail regexes so inner `)` doesn't eat siblings
+                if "(" in inner:
+                    inner = strip_negative_clauses(inner, _depth + 1)
                 kept = _NEG_TAIL_RE.sub(" ", inner)
                 kept = _INSTEAD_TAIL_RE.sub(" ", kept).strip(" ;,.-—")
                 out.append(f" ({kept}) " if kept else " ")
@@ -230,7 +235,7 @@ def strip_negative_clauses(text: str) -> str:
                 continue
             if depth != 0 and (_NEG_PHRASE_RE.search(text[i:j]) or _INSTEAD_TAIL_RE.search(text[i + 1 : j])):
                 inner = text[i + 1 : j]
-                kept = re.sub(r"(?i)(?:^|\s+)(?:not\s+for|do\s+not\s+use|don['’]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b[^;.]*", " ", inner)
+                kept = re.sub(r"(?i)(?:^|\s+)(?:not\s+for|do\s+not\s+use|don['’]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b(?:[^;.\-—]|\.(?!\s|$)|-(?!-))*", " ", inner)
                 kept = _INSTEAD_TAIL_RE.sub(" ", kept).strip(" ;,.-—")
                 out.append(f" ({kept}" if kept else " ")
                 i = j

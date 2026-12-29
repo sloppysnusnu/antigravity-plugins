@@ -270,10 +270,17 @@ def strip_jsonc(text: str) -> str:
             i += 1
             continue
         if ch == ",":
+            prev_ns = out[-1] if out else ""
+            for k in range(len(out) - 1, -1, -1):
+                if out[k] not in (" ", "\t", "\r", "\n"):
+                    prev_ns = out[k]
+                    break
+            else:
+                prev_ns = ""
             j = i + 1
             while j < n and cleaned[j] in (" ", "\t", "\r", "\n"):
                 j += 1
-            if j < n and cleaned[j] in ("}", "]"):
+            if j < n and cleaned[j] in ("}", "]") and prev_ns not in ("{", "[", ",", ""):
                 i += 1
                 continue
         out.append(ch)

@@ -283,20 +283,22 @@ def _advance_yaml_quote_state(s: str, quote_ch: str, start_idx: int = 0) -> str 
     return quote_ch
 
 
-def _advance_yaml_flow_and_quote_state(
+def _advance_yaml_flow_and_quote_state_ex(
     s: str,
     in_quote: str | None,
     flow_depth: int,
     start_idx: int = 0,
     can_open_quote: bool = True,
-) -> tuple[str | None, int, bool]:
-    """Advance quote, `{`/`}` flow-depth, and next-line quote-start eligibility across a single YAML line."""
+    prev_closed_q: bool = False,
+) -> tuple[str | None, int, bool, bool]:
+    """Advance quote, `{`/`}` flow-depth, quote-start eligibility, and trailing closed-quote flag."""
     i = start_idx
     n = len(s)
     q = in_quote
     d = flow_depth
     last_ns = ""
-    closed_q_before_colon = False
+    closed_q_before_colon = prev_closed_q
+    colon_after_closed_q = False
     while i < n:
         ch = s[i]
         if q == '"':
@@ -307,6 +309,7 @@ def _advance_yaml_flow_and_quote_state(
                 q = None
                 last_ns = '"'
                 closed_q_before_colon = True
+                colon_after_closed_q = False
         elif q == "'":
             if ch == "'" and i + 1 < n and s[i + 1] == "'":
                 i += 2
@@ -315,33 +318,56 @@ def _advance_yaml_flow_and_quote_state(
                 q = None
                 last_ns = "'"
                 closed_q_before_colon = True
+                colon_after_closed_q = False
         else:
             if ch == "#" and (i == 0 or s[i - 1] in (" ", "\t")):
                 break
             if ch in ('"', "'"):
                 at_line_lead = (last_ns == "")
-                if (not at_line_lead and _is_flow_quote_start(s, i)) or (at_line_lead and can_open_quote):
-                    if not (i > 0 and s[i - 1] == ":" and not closed_q_before_colon):
+                if (
+                    (not at_line_lead and (_is_flow_quote_start(s, i) or (i > 0 and s[i - 1] == ":" and colon_after_closed_q)))
+                    or (at_line_lead and can_open_quote)
+                ):
+                    if not (i > 0 and s[i - 1] == ":" and not colon_after_closed_q):
                         q = ch
                         i += 1
                         continue
                 last_ns = ch
                 closed_q_before_colon = False
+                colon_after_closed_q = False
             elif ch in ("{", "["):
                 d += 1
                 last_ns = ch
                 closed_q_before_colon = False
+                colon_after_closed_q = False
             elif ch in ("}", "]") and d > 0:
                 d -= 1
                 last_ns = ch
                 closed_q_before_colon = False
+                colon_after_closed_q = False
             elif ch == ":":
                 last_ns = ch
+                colon_after_closed_q = closed_q_before_colon
+                closed_q_before_colon = False
             elif ch not in (" ", "\t", "\r"):
                 last_ns = ch
                 closed_q_before_colon = False
+                colon_after_closed_q = False
         i += 1
     next_can_open = (last_ns in ("{", "[", ",", ":")) if last_ns else can_open_quote
+    next_closed_q = closed_q_before_colon if last_ns else prev_closed_q
+    return q, d, next_can_open, next_closed_q
+
+
+def _advance_yaml_flow_and_quote_state(
+    s: str,
+    in_quote: str | None,
+    flow_depth: int,
+    start_idx: int = 0,
+    can_open_quote: bool = True,
+) -> tuple[str | None, int, bool]:
+    """Advance quote, `{`/`}` flow-depth, and next-line quote-start eligibility across a single YAML line."""
+    q, d, next_can_open, _ = _advance_yaml_flow_and_quote_state_ex(s, in_quote, flow_depth, start_idx, can_open_quote, False)
     return q, d, next_can_open
 
 

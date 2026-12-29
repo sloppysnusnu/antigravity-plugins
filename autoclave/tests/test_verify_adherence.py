@@ -1386,6 +1386,292 @@ class TestVerifyAndAdherence(unittest.TestCase):
         errs = adherence._validate_adherence_block("s", d_empty, {"references_used": False, "scripts_used": False})
         self.assertTrue(any("contaminated_paths" in e for e in errs), errs)
 
+    def test_harden_r1_verify_lint_adherence_regressions(self) -> None:
+        from unittest.mock import patch
+        import adherence
+        import lint
+        import verify
+
+        # 1. Top-level plugin skill must not match sibling skill:other-skill/SKILL.md
+        self.assertFalse(
+            verify._finding_targets_skill(
+                "skill:other-skill/SKILL.md",
+                "demo--demo",
+                "demo",
+                skill_name="demo",
+                skill_dir=Path(r"C:\plugins\demo\skills"),
+                plugin_dir=Path(r"C:\plugins\demo"),
+                sibling_dirs=[Path(r"C:\plugins\demo\skills\other-skill")],
+            )
+        )
+
+        # 2. Windows extended-length UNC path unwrapping
+        self.assertEqual(
+            adherence._unwrap_uri_or_ext_path(r"\\?\UNC\server\share\audit\scratch.txt"),
+            r"\\server\share\audit\scratch.txt",
+        )
+        self.assertFalse(
+            adherence._is_red_forbidden_path(r"\\?\UNC\server\share\audit\SKILL.md", Path(r"\\server\share\audit"))
+        )
+
+        # 3. Non-list contaminated_paths fails validation
+        d_bad_cp = {
+            "pristine": True,
+            "adherence": {
+                "required_checks": 1,
+                "passed_checks": 1,
+                "contaminated": False,
+                "contaminated_paths": "SKILL.md",
+                "violations": [],
+                "references_read": [],
+                "scripts_invoked": [],
+            },
+        }
+        errs_cp = adherence._validate_adherence_block("s", d_bad_cp, {"references_used": False, "scripts_used": False})
+        self.assertTrue(any("contaminated_paths must be a list" in e for e in errs_cp), errs_cp)
+
+        # 4. Unreadable references/*.md emits READ_ERROR instead of crashing
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            sdir = home / ".gemini" / "config" / "skills" / "demo-skill"
+            (sdir / "references").mkdir(parents=True)
+            smd = sdir / "SKILL.md"
+            ref = sdir / "references" / "ref.md"
+            smd.write_text("---\nname: demo-skill\ndescription: Use when testing.\n---\n# body\n", encoding="utf-8")
+            ref.write_text("# ref\n", encoding="utf-8")
+            orig_rt = Path.read_text
+
+            def deny_ref(self_p: Path, *a: Any, **kw: Any) -> str:
+                if self_p.resolve() == ref.resolve():
+                    raise PermissionError("Access denied")
+                return orig_rt(self_p, *a, **kw)
+
+            import io
+            from contextlib import redirect_stdout
+            import audit_tools
+
+            buf = io.StringIO()
+            with patch.object(Path, "read_text", deny_ref), redirect_stdout(buf):
+                rc = audit_tools.main(["lint", "--home", str(home), "--skip-external-syntax"])
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["skills_checked"], 1, payload)
+            self.assertEqual(rc, 1)
+            self.assertTrue(any(f["code"] == "READ_ERROR" and f["path"].endswith("ref.md") for f in payload["findings"]))
+
+    def test_harden_r2_file_uri_ext_unc_and_relative_dotdot(self) -> None:
+        import adherence
+        import sarif
+        import verify
+
+        # 1. file:// URIs containing extended-length `?` must not truncate at `?`
+        self.assertTrue(
+            adherence._is_red_forbidden_path(r"file:////?/C:/Users/Admin/.agents/skills/foo/SKILL.md", None)
+        )
+        self.assertTrue(
+            adherence._is_red_forbidden_path(r"file:////?/UNC/server/share/.agents/skills/foo/SKILL.md", None)
+        )
+        self.assertTrue(
+            adherence._is_red_forbidden_path(r"file:///\\?\C:\Users\Admin\.agents\skills\foo\SKILL.md", None)
+        )
+        self.assertEqual(adherence._unwrap_uri_or_ext_path(r"\\?\unc\server\share\foo.md"), r"\\server\share\foo.md")
+        self.assertEqual(adherence._unwrap_uri_or_ext_path("//?/unc/server/share/foo.md"), "//server/share/foo.md")
+
+        pdir = Path(r"C:\fake\plugins\myplug")
+        self.assertTrue(
+            verify._finding_targets_skill(
+                r"file:////?/C:/fake/plugins/myplug/skills/sub-a/SKILL.md",
+                "sub-a",
+                "myplug",
+                skill_name="sub-a",
+                skill_dir=pdir / "skills" / "sub-a",
+                plugin_dir=pdir,
+                sibling_dirs=[pdir / "skills" / "sub-b"],
+            )
+        )
+        self.assertTrue(
+            verify._finding_targets_skill(
+                r"file:///\\?\C:\fake\plugins\myplug\skills\sub-a\SKILL.md",
+                "sub-a",
+                "myplug",
+                skill_name="sub-a",
+                skill_dir=pdir / "skills" / "sub-a",
+                plugin_dir=pdir,
+                sibling_dirs=[pdir / "skills" / "sub-b"],
+            )
+        )
+
+        # 2. Relative `..` without skill: prefix on top-level skill & folder-name mismatch
+        self.assertFalse(
+            verify._finding_targets_skill(
+                "other-skill/../sub-b/SKILL.md",
+                "myplug-top",
+                "myplug",
+                skill_name="myplug-top",
+                skill_dir=pdir / "skills",
+                plugin_dir=pdir,
+                sibling_dirs=[pdir / "skills" / "sub-a", pdir / "skills" / "sub-b"],
+            )
+        )
+        self.assertFalse(
+            verify._finding_targets_skill(
+                "folder-a/../folder-b/SKILL.md",
+                "my-slug",
+                "myplug",
+                skill_name="diff-name",
+                skill_dir=pdir / "skills" / "folder-a",
+                plugin_dir=pdir,
+                sibling_dirs=[pdir / "skills" / "folder-b"],
+            )
+        )
+
+        # 3. SARIF forward-slash & lowercase unc prefixes
+        self.assertEqual(sarif._path_to_sarif_uri("//?/UNC/server/share/foo.md"), "file://server/share/foo.md")
+        self.assertEqual(sarif._path_to_sarif_uri("//./C:/Users/Admin/foo.md"), "file:///C:/Users/Admin/foo.md")
+        self.assertEqual(sarif._path_to_sarif_uri(r"\\?\unc\server\share\foo.md"), "file://server/share/foo.md")
+        self.assertEqual(sarif._path_to_sarif_uri(r"\\.\unc\server\share\foo.md"), "file://server/share/foo.md")
+
+        # 4. contaminated=true without contaminated_paths & non-string entries
+        d_omit = {
+            "pristine": False,
+            "adherence": {
+                "required_checks": 1,
+                "passed_checks": 0,
+                "violations": ["RED_CONTAMINATION: x"],
+                "references_read": [],
+                "scripts_invoked": [],
+                "contaminated": True,
+            },
+        }
+        self.assertTrue(any("contaminated_paths" in e for e in adherence._validate_adherence_block("s", d_omit, {})))
+        d_bad_item = dict(d_omit, adherence=dict(d_omit["adherence"], contaminated_paths=[123, ""]))
+        self.assertTrue(
+            any("non-empty strings" in e for e in adherence._validate_adherence_block("s", d_bad_item, {}))
+        )
+
+    def test_harden_r3_mixed_slash_unc_multi_slash_and_double_encoded(self) -> None:
+        import adherence
+        import sarif
+        import verify
+
+        # 1. Mixed-slash extended-length UNC prefixes
+        self.assertEqual(adherence._unwrap_uri_or_ext_path(r"\\?\unc/server/share/.agents/a.md"), r"\\server/share/.agents/a.md")
+        self.assertEqual(adherence._unwrap_uri_or_ext_path(r"//?/UNC\server\share\.agents\a.md"), r"//server\share\.agents\a.md")
+        self.assertEqual(sarif._path_to_sarif_uri(r"\\?\UNC/server/share/a.py"), "file://server/share/a.py")
+        self.assertEqual(sarif._path_to_sarif_uri(r"//?/UNC\server\share\a.py"), "file://server/share/a.py")
+
+        # 2. Multi-slash file://///C:/... URIs
+        self.assertEqual(
+            adherence._unwrap_uri_or_ext_path("file://///C:/plugin/skills/alpha/SKILL.md"),
+            "C:/plugin/skills/alpha/SKILL.md",
+        )
+        pdir = Path(r"C:\plugin")
+        self.assertTrue(
+            verify._finding_targets_skill(
+                "file://///C:/plugin/skills/alpha/SKILL.md",
+                "alpha",
+                "plugin",
+                skill_dir=pdir / "skills" / "alpha",
+                plugin_dir=pdir,
+            )
+        )
+
+        # 3. Double-encoded extended-length URI prefixes (%253F / %252e)
+        for uri in (
+            "file:////%253F/C:/plugin/skills/alpha/SKILL.md",
+            "file:////%252e/C:/plugin/skills/alpha/SKILL.md",
+        ):
+            self.assertTrue(
+                verify._finding_targets_skill(
+                    uri,
+                    "alpha",
+                    "plugin",
+                    skill_dir=pdir / "skills" / "alpha",
+                    plugin_dir=pdir,
+                ),
+                uri,
+            )
+
+    def test_harden_r4_double_encoded_traversal_6slash_and_mixed_non_unc(self) -> None:
+        import adherence
+        import sarif
+        import verify
+
+        pdir = Path(r"C:\fake\plugins\my-plugin")
+        sdir = pdir / "skills" / "my-skill"
+        sib = pdir / "skills" / "other-skill"
+        # 1. Double-encoded %252e%252e traversal in non-extended file:// URI
+        self.assertTrue(
+            verify._finding_targets_skill(
+                "file:///C:/fake/plugins/my-plugin/skills/other-skill/%252e%252e/my-skill/SKILL.md",
+                "my-skill",
+                "my-plugin",
+                skill_name="my-skill",
+                skill_dir=sdir,
+                plugin_dir=pdir,
+                sibling_dirs=[sib],
+            )
+        )
+        self.assertFalse(
+            verify._finding_targets_skill(
+                "file:///C:/fake/plugins/my-plugin/skills/my-skill/%252e%252e/other-skill/SKILL.md",
+                "my-skill",
+                "my-plugin",
+                skill_name="my-skill",
+                skill_dir=sdir,
+                plugin_dir=pdir,
+                sibling_dirs=[sib],
+            )
+        )
+
+        # 2. 6+ slashes extended-length file://////?/ URI
+        self.assertEqual(adherence._unwrap_uri_or_ext_path("file://////?/C:/Users/foo/x.md"), "C:/Users/foo/x.md")
+        self.assertTrue(adherence._is_red_forbidden_path("file://////?/C:/fake/skills/my-skill/SKILL.md", None))
+        self.assertTrue(
+            verify._finding_targets_skill(
+                "file://////?/C:/fake/plugins/my-plugin/skills/my-skill/SKILL.md",
+                "my-skill",
+                "my-plugin",
+                skill_name="my-skill",
+                skill_dir=sdir,
+                plugin_dir=pdir,
+                sibling_dirs=[sib],
+            )
+        )
+
+        # 3. Mixed-slash non-UNC extended-length/device prefixes in adherence and sarif
+        self.assertEqual(adherence._unwrap_uri_or_ext_path(r"\\?/C:/Users/foo/.agents/skills/x/SKILL.md"), "C:/Users/foo/.agents/skills/x/SKILL.md")
+        self.assertEqual(adherence._unwrap_uri_or_ext_path(r"//?\C:\Users\foo\.agents\skills\x\SKILL.md"), r"C:\Users\foo\.agents\skills\x\SKILL.md")
+        self.assertEqual(sarif._path_to_sarif_uri(r"\\?/C:/foo/bar.py"), "file:///C:/foo/bar.py")
+        self.assertEqual(sarif._path_to_sarif_uri(r"//?\C:\foo\bar.py"), "file:///C:/foo/bar.py")
+        self.assertEqual(sarif._path_to_sarif_uri(r"\/?/C:/foo/bar.py"), "file:///C:/foo/bar.py")
+        self.assertEqual(sarif._path_to_sarif_uri(r"\\./C:/foo/bar.py"), "file:///C:/foo/bar.py")
+
+    def test_harden_r5_percent_23_3f_and_pristine_cp_only(self) -> None:
+        import adherence
+
+        self.assertEqual(adherence._unwrap_uri_or_ext_path("file:///C:/tmp/a%23b/.agents/SKILL.md"), "C:/tmp/a#b/.agents/SKILL.md")
+        self.assertEqual(adherence._unwrap_uri_or_ext_path("file:///C:/tmp/a%3Fb/.agents/SKILL.md"), "C:/tmp/a?b/.agents/SKILL.md")
+        self.assertTrue(adherence._is_red_forbidden_path("file:///C:/tmp/a%23b/.agents/SKILL.md", None))
+        self.assertTrue(adherence._is_red_forbidden_path("file:///C:/tmp/a%3Fb/.agents/SKILL.md", None))
+
+        errs = adherence._validate_adherence_block(
+            "s",
+            {
+                "pristine": True,
+                "adherence": {
+                    "required_checks": 1,
+                    "passed_checks": 1,
+                    "violations": [],
+                    "references_read": [],
+                    "scripts_invoked": [],
+                    "skill_md_read": True,
+                    "contaminated_paths": ["/some/SKILL.md"],
+                },
+            },
+            {"references_used": False, "scripts_used": False},
+        )
+        self.assertTrue(any("contaminated_paths" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

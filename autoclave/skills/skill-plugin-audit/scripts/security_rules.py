@@ -63,6 +63,28 @@ _SHELL_FLAGS_OPT = (
     r"|[-+][a-zA-Z]*[oO][ \t]+[^-\s]\S*[ \t]+"
     r"|[-+](?![a-zA-Z]*[oO][ \t]+[^-\s])[a-zA-Z]+[ \t]+)*"
 )
+_SHELL_C_PREFIX_RE = re.compile(
+    r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
+    + _SHELL_FLAGS_OPT
+    + r"""-[a-z]*c[a-z]*(?:[ \t]+|(?=\$?["']))"""
+)
+_BASE64_EXEC_PREFIX_RE = re.compile(
+    r"""(?i)(?:(?:^|[\s/\\;|&"'])(?:eval(?:\s+(?:--\s+)?|(?=\$?["']))|(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
+    + _SHELL_FLAGS_OPT
+    + r"""-[a-z]*c[a-z]*(?:[ \t]+|(?=\$?["']))|(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
+    + _SHELL_FLAGS_OPT
+    + r"""(?:(?:<\s*)?<\(|<<<\s*["']?)))"""
+)
+_PROC_SUB_PREFIX_RE = re.compile(
+    r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
+    + _SHELL_FLAGS_OPT
+    + r"""(?:<\s*)?<\("""
+)
+_SUBSHELL_OPEN_RE = re.compile(r"\$\(|`|<\(")
+_CURL_WGET_RE = re.compile(r"(?i)\b(?:curl|wget)\b")
+_BASE64_WORD_RE = re.compile(r"(?i)\bbase64\b")
+_BASE64_DECODE_FLAG_RE = re.compile(r"(?i)(?:-[a-z]*d[a-z]*|--decode)\b")
+_EVAL_PREFIX_RE = re.compile(r"""(?i)(?:^|[\s/\\;|&"'])eval(?:\s+(?:--\s+)?|(?=\$?["']))""")
 _SHELL_RCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "process-sub-shell",
@@ -71,31 +93,6 @@ _SHELL_RCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             + _SHELL_FLAGS_OPT
             + r"""(?:(?:<\s*)?<\((?:[^()\n]|\([^()\n]*\))*(?:\([^)\n]*)?\b(?:curl|wget)\b|<<<\s*["']?(?:\$\(|`)(?:[^()\n`]|\([^()\n`]*\))*(?:\([^)\n`]*)?\b(?:curl|wget)\b)"""
         ),
-    ),
-    (
-        "cmd-sub-shell",
-        re.compile(
-            r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
-            + _SHELL_FLAGS_OPT
-            + r"""-[a-z]*c[a-z]*(?:[ \t]+|(?=\$?["']))[^\n]*(?:\$\(|`)(?:[^()\n`]|\([^()\n`]*\))*(?:\([^)\n`]*)?\b(?:curl|wget)\b"""
-        ),
-    ),
-    (
-        "base64-cmd-sub",
-        re.compile(
-            r"""(?i)(?:(?:^|[\s/\\;|&"'])(?:eval(?:\s+(?:--\s+)?|(?=\$?["']))|(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
-            + _SHELL_FLAGS_OPT
-            + r"""-[a-z]*c[a-z]*(?:[ \t]+|(?=\$?["']))|(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
-            + _SHELL_FLAGS_OPT
-            + r"""(?:(?:<\s*)?<\(|<<<\s*["']?))[^\n]*(?:\$\(|`|<\()[^\n]*\bbase64\b[^\n]*(?:-[a-z]*d[a-z]*|--decode)\b"""
-            r"""|(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
-            + _SHELL_FLAGS_OPT
-            + r"""(?:<\s*)?<\((?:[^()\n]|\([^()\n]*\))*(?:\([^)\n]*)?\bbase64\b(?:[^()\n]|\([^()\n]*\))*(?:-[a-z]*d[a-z]*|--decode)\b)"""
-        ),
-    ),
-    (
-        "eval-download",
-        re.compile(r"""(?i)\beval(?:\s+(?:--\s+)?|(?=\$?["']))["']?(?:\$\(|`)(?:[^()\n`]|\([^()\n`]*\))*(?:\([^)\n`]*)?\b(?:curl|wget)\b"""),
     ),
     (
         "powershell-iex-download",
@@ -126,7 +123,13 @@ _RUNNER_PY_VAL_FLAGS = {
     "--cache-dir", "-f", "--find-links", "-c", "--constraint", "--constraints",
 }
 _RUNNER_SEP_TOKENS = {";", "&&", "||", "|", "&"}
-_RUNNER_KEYWORDS = {"npx", "npx.cmd", "npx.exe", "pnpx", "pnpx.cmd", "bunx", "bunx.exe", "uvx", "uvx.exe", "pipx", "pipx.exe"}
+_RUNNER_KEYWORDS = {
+    "npx", "npx.cmd", "npx.exe", "npx.ps1", "npx.bat",
+    "pnpx", "pnpx.cmd", "pnpx.exe", "pnpx.ps1", "pnpx.bat",
+    "bunx", "bunx.cmd", "bunx.exe", "bunx.ps1", "bunx.bat",
+    "uvx", "uvx.cmd", "uvx.exe", "uvx.ps1", "uvx.bat",
+    "pipx", "pipx.cmd", "pipx.exe", "pipx.ps1", "pipx.bat",
+}
 
 
 
@@ -155,7 +158,15 @@ __all__ = [
     "_AUTH_SCHEME_PREFIX_RE",
     "_BASE64_CMD_RE",
     "_BASE64_DEC_RE",
+    "_BASE64_DECODE_FLAG_RE",
+    "_BASE64_EXEC_PREFIX_RE",
     "_BASE64_EXEC_TARGETS",
+    "_BASE64_WORD_RE",
+    "_CURL_WGET_RE",
+    "_EVAL_PREFIX_RE",
+    "_PROC_SUB_PREFIX_RE",
+    "_SHELL_C_PREFIX_RE",
+    "_SUBSHELL_OPEN_RE",
     "_ENV_VAR_REF_RE",
     "_HOOK_CMD_KEYS",
     "_PEM_HEADER_RE",

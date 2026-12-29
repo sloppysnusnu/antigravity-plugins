@@ -13,6 +13,7 @@ from .scalars import (
     _YAML_BLOCK_HEADER_RE,
     _YAML_KEY_LINE_RE,
     _advance_yaml_flow_and_quote_state,
+    _advance_yaml_flow_and_quote_state_ex,
     _advance_yaml_quote_state,
     _assemble_block_scalar,
     _extract_yaml_key_and_val,
@@ -39,9 +40,12 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
     fm_start = cur
     n = len(text)
     in_block_scalar = False
+    in_block_indent = -1
+    pending_key_indent = 0
     in_quote: str | None = None
     flow_depth = 0
     flow_can_quote = True
+    flow_prev_closed_q = False
     seen_block_key = False
     pending_empty_val = False
     while cur < n:
@@ -50,17 +54,21 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
 
         if in_quote is not None:
             if flow_depth > 0:
-                in_quote, flow_depth, flow_can_quote = _advance_yaml_flow_and_quote_state(line, in_quote, flow_depth, 0, flow_can_quote)
+                in_quote, flow_depth, flow_can_quote, flow_prev_closed_q = _advance_yaml_flow_and_quote_state_ex(
+                    line, in_quote, flow_depth, 0, flow_can_quote, flow_prev_closed_q
+                )
             else:
                 in_quote = _advance_yaml_quote_state(line, in_quote, 0)
             cur = end_pos
             continue
 
         if in_block_scalar:
-            if line == "" or line.startswith((" ", "\t")):
+            blk_indent = len(line) - len(line.lstrip(" "))
+            if line.strip() == "" or blk_indent > in_block_indent:
                 cur = end_pos
                 continue
             in_block_scalar = False
+            in_block_indent = -1
 
         if flow_depth == 0 and re.fullmatch(r"(?:---|\.\.\.)[ \t]*", line):
             fm_body = text[fm_start:cur]
@@ -71,7 +79,9 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
             return fm_body, end_pos, False
 
         if flow_depth > 0 or (not seen_block_key and line.lstrip().startswith("{")):
-            in_quote, flow_depth, flow_can_quote = _advance_yaml_flow_and_quote_state(line, None, flow_depth, 0, flow_can_quote)
+            in_quote, flow_depth, flow_can_quote, flow_prev_closed_q = _advance_yaml_flow_and_quote_state_ex(
+                line, None, flow_depth, 0, flow_can_quote, flow_prev_closed_q
+            )
             cur = end_pos
             continue
 
@@ -82,30 +92,48 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
                 continue
             sub_v = ""
             next_pending = False
-            if ls.startswith(("- ", "-\t")):
-                sub_v = ls[1:].lstrip(" \t")
-                m_sub_seq = _YAML_KEY_LINE_RE.match(sub_v)
-                if m_sub_seq:
-                    _, sub_v, _ = _extract_yaml_key_and_val(m_sub_seq)
-                if sub_v == "" or sub_v.startswith("#"):
+            sub_blk_ind = pending_key_indent
+            if ls.startswith(("- ", "-\t")) or ls == "-":
+                seq_cur = ls
+                last_dash_pos = len(line) - len(ls)
+                while seq_cur.startswith(("- ", "-\t")):
+                    last_dash_pos = len(line) - len(seq_cur)
+                    seq_cur = seq_cur[1:].lstrip(" \t")
+                if seq_cur == "" or seq_cur == "-" or seq_cur.startswith("#"):
                     next_pending = True
-            elif ls == "-":
-                next_pending = True
+                    pending_key_indent = (len(line) - len(seq_cur)) if seq_cur == "-" else last_dash_pos
+                else:
+                    sub_v = seq_cur
+                    m_sub_seq = _YAML_KEY_LINE_RE.match(sub_v)
+                    if m_sub_seq:
+                        _, sub_v, _ = _extract_yaml_key_and_val(m_sub_seq)
+                        sub_blk_ind = len(line) - len(seq_cur)
+                    else:
+                        sub_blk_ind = last_dash_pos
+                    if sub_v == "" or sub_v.startswith("#"):
+                        next_pending = True
+                        pending_key_indent = sub_blk_ind
             else:
                 m_sub = _YAML_KEY_LINE_RE.match(ls)
                 if m_sub:
                     _, sub_v, _ = _extract_yaml_key_and_val(m_sub)
+                    sub_blk_ind = len(line) - len(ls)
                     if sub_v == "" or sub_v.startswith("#"):
                         next_pending = True
+                        pending_key_indent = sub_blk_ind
                 elif pending_empty_val:
                     sub_v = ls
+                    sub_blk_ind = pending_key_indent
             pending_empty_val = next_pending
             if _YAML_BLOCK_HEADER_RE.match(sub_v):
                 in_block_scalar = True
+                in_block_indent = sub_blk_ind
             elif sub_v.startswith(('"', "'")):
                 in_quote = _advance_yaml_quote_state(sub_v, sub_v[0], 1)
             elif sub_v.startswith(("{", "[")):
-                in_quote, flow_depth, flow_can_quote = _advance_yaml_flow_and_quote_state(sub_v, None, 0, 0, True)
+                in_quote, flow_depth, flow_can_quote, flow_prev_closed_q = _advance_yaml_flow_and_quote_state_ex(
+                    sub_v, None, 0, 0, True, False
+                )
             cur = end_pos
             continue
 
@@ -114,23 +142,35 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
             continue
 
         pending_empty_val = False
-        if line == "-":
-            pending_empty_val = True
-            cur = end_pos
-            continue
-        if line.startswith(("- ", "-\t")):
-            sub_v0 = line[1:].lstrip(" \t")
-            m_sub0 = _YAML_KEY_LINE_RE.match(sub_v0)
-            if m_sub0:
-                _, sub_v0, _ = _extract_yaml_key_and_val(m_sub0)
-            if sub_v0 == "" or sub_v0.startswith("#"):
+        if line == "-" or line.startswith(("- ", "-\t")):
+            seq_cur0 = line
+            last_dash0 = 0
+            while seq_cur0.startswith(("- ", "-\t")):
+                last_dash0 = len(line) - len(seq_cur0)
+                seq_cur0 = seq_cur0[1:].lstrip(" \t")
+            if seq_cur0 == "" or seq_cur0 == "-" or seq_cur0.startswith("#"):
                 pending_empty_val = True
-            elif _YAML_BLOCK_HEADER_RE.match(sub_v0):
-                in_block_scalar = True
-            elif sub_v0.startswith(('"', "'")):
-                in_quote = _advance_yaml_quote_state(sub_v0, sub_v0[0], 1)
-            elif sub_v0.startswith(("{", "[")):
-                in_quote, flow_depth, flow_can_quote = _advance_yaml_flow_and_quote_state(sub_v0, None, 0, 0, True)
+                pending_key_indent = (len(line) - len(seq_cur0)) if seq_cur0 == "-" else last_dash0
+            else:
+                sub_v0 = seq_cur0
+                m_sub0 = _YAML_KEY_LINE_RE.match(sub_v0)
+                if m_sub0:
+                    _, sub_v0, _ = _extract_yaml_key_and_val(m_sub0)
+                    blk_ind0 = len(line) - len(seq_cur0)
+                else:
+                    blk_ind0 = last_dash0
+                if sub_v0 == "" or sub_v0.startswith("#"):
+                    pending_empty_val = True
+                    pending_key_indent = blk_ind0
+                elif _YAML_BLOCK_HEADER_RE.match(sub_v0):
+                    in_block_scalar = True
+                    in_block_indent = blk_ind0
+                elif sub_v0.startswith(('"', "'")):
+                    in_quote = _advance_yaml_quote_state(sub_v0, sub_v0[0], 1)
+                elif sub_v0.startswith(("{", "[")):
+                    in_quote, flow_depth, flow_can_quote, flow_prev_closed_q = _advance_yaml_flow_and_quote_state_ex(
+                        sub_v0, None, 0, 0, True, False
+                    )
             cur = end_pos
             continue
         km = _YAML_KEY_LINE_RE.match(line)
@@ -139,12 +179,16 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
             _, vr, _ = _extract_yaml_key_and_val(km)
             if vr == "" or vr.startswith("#"):
                 pending_empty_val = True
+                pending_key_indent = 0
             elif _YAML_BLOCK_HEADER_RE.match(vr):
                 in_block_scalar = True
+                in_block_indent = 0
             elif vr.startswith(('"', "'")):
                 in_quote = _advance_yaml_quote_state(vr, vr[0], 1)
             elif vr.startswith(("{", "[")):
-                in_quote, flow_depth, flow_can_quote = _advance_yaml_flow_and_quote_state(vr, None, 0, 0, True)
+                in_quote, flow_depth, flow_can_quote, flow_prev_closed_q = _advance_yaml_flow_and_quote_state_ex(
+                    vr, None, 0, 0, True, False
+                )
 
         cur = end_pos
 
@@ -220,9 +264,60 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                 j_peek += 1
             if j_peek < n and lines[j_peek].startswith(" "):
                 first_ls = lines[j_peek].lstrip(" ")
-                is_nested_key = bool(_YAML_KEY_LINE_RE.match(first_ls)) or bool(
-                    first_ls.startswith(("{", "[")) and re.search(r"[\]}][ \t]*:(?:[ \t]|$)", first_ls)
-                )
+                is_nested_key = bool(_YAML_KEY_LINE_RE.match(first_ls))
+                if not is_nested_key and first_ls.startswith(("{", "[")):
+                    # Only treat a leading flow collection as a nested mapping key if `:` follows its matching outer closer outside quotes
+                    fq_k: str | None = None
+                    fd_k = 0
+                    fk_prev_cq = False
+                    fk_colon_after_cq = False
+                    fk_i = 0
+                    while fk_i < len(first_ls):
+                        fc = first_ls[fk_i]
+                        if fq_k == '"':
+                            if fc == "\\" and fk_i + 1 < len(first_ls):
+                                fk_i += 2
+                                continue
+                            if fc == '"':
+                                fq_k = None
+                                fk_prev_cq = True
+                                fk_colon_after_cq = False
+                        elif fq_k == "'":
+                            if fc == "'" and fk_i + 1 < len(first_ls) and first_ls[fk_i + 1] == "'":
+                                fk_i += 2
+                                continue
+                            if fc == "'":
+                                fq_k = None
+                                fk_prev_cq = True
+                                fk_colon_after_cq = False
+                        else:
+                            if fc == "#" and (fk_i == 0 or first_ls[fk_i - 1] in (" ", "\t")):
+                                break
+                            if fc in ('"', "'"):
+                                if _is_flow_quote_start(first_ls, fk_i) or (fk_i > 0 and first_ls[fk_i - 1] == ":" and fk_colon_after_cq):
+                                    fq_k = fc
+                                    fk_i += 1
+                                    continue
+                                fk_prev_cq = False
+                                fk_colon_after_cq = False
+                            elif fc in ("{", "["):
+                                fd_k += 1
+                                fk_prev_cq = False
+                                fk_colon_after_cq = False
+                            elif fc in ("}", "]") and fd_k > 0:
+                                fd_k -= 1
+                                fk_prev_cq = False
+                                fk_colon_after_cq = False
+                                if fd_k == 0:
+                                    is_nested_key = bool(re.match(r"^[ \t]*:(?:[ \t]|$)", first_ls[fk_i + 1 :]))
+                                    break
+                            elif fc == ":":
+                                fk_colon_after_cq = fk_prev_cq
+                                fk_prev_cq = False
+                            elif fc not in (" ", "\t", "\r"):
+                                fk_prev_cq = False
+                                fk_colon_after_cq = False
+                        fk_i += 1
                 if not is_nested_key and (first_ls.startswith(('"', "'", "{", "[", "|", ">")) or _YAML_BLOCK_HEADER_RE.match(first_ls)):
                     val_raw = first_ls
                     i = j_peek
@@ -293,12 +388,12 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
 
         if val_raw.startswith(("{", "[")):
             f_parts = [val_raw]
-            fq, fd, f_can_q = _advance_yaml_flow_and_quote_state(val_raw, None, 0, 0, True)
+            fq, fd, f_can_q, f_prev_cq = _advance_yaml_flow_and_quote_state_ex(val_raw, None, 0, 0, True, False)
             i += 1
             while (fq is not None or fd > 0) and i < n:
                 nxt = lines[i]
                 f_parts.append(nxt)
-                fq, fd, f_can_q = _advance_yaml_flow_and_quote_state(nxt, fq, fd, 0, f_can_q)
+                fq, fd, f_can_q, f_prev_cq = _advance_yaml_flow_and_quote_state_ex(nxt, fq, fd, 0, f_can_q, f_prev_cq)
                 i += 1
             flow_text = "\n".join(f_parts).strip()
             if val_raw.startswith("{"):
@@ -313,6 +408,7 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                 clean_chars: list[str] = []
                 cq: str | None = None
                 cq_can_q = True
+                cq_closed_q = False
                 ci = 0
                 while ci < len(flow_text):
                     cc = flow_text[ci]
@@ -325,6 +421,7 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                         if cc == '"':
                             cq = None
                             cq_can_q = False
+                            cq_closed_q = True
                     elif cq == "'":
                         clean_chars.append(cc)
                         if cc == "'" and ci + 1 < len(flow_text) and flow_text[ci + 1] == "'":
@@ -334,6 +431,7 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                         if cc == "'":
                             cq = None
                             cq_can_q = False
+                            cq_closed_q = True
                     else:
                         if cc == "#" and (ci == 0 or flow_text[ci - 1] in (" ", "\t", "\n", "\r")):
                             nl_i = flow_text.find("\n", ci)
@@ -347,12 +445,20 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                                 cq = cc
                             else:
                                 cq_can_q = False
+                            cq_closed_q = False
                         elif cc in ("{", "[", ","):
                             cq_can_q = True
+                            cq_closed_q = False
                         elif cc == ":":
-                            cq_can_q = ci + 1 >= len(flow_text) or flow_text[ci + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
+                            cq_can_q = (
+                                cq_closed_q
+                                or ci + 1 >= len(flow_text)
+                                or flow_text[ci + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
+                            )
+                            cq_closed_q = False
                         elif cc not in (" ", "\t", "\n", "\r"):
                             cq_can_q = False
+                            cq_closed_q = False
                         clean_chars.append(cc)
                     ci += 1
                 mapping[key] = "".join(clean_chars).strip()
@@ -364,7 +470,10 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
             sub_q: str | None = None
             sub_flow_depth = 0
             sub_flow_can_q = True
+            sub_flow_prev_cq = False
             sub_block_scalar = False
+            sub_block_indent = -1
+            sub_pending_indent = 0
             sub_pending = False
             i += 1
             while i < n:
@@ -372,19 +481,21 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                 if sub_q is not None or sub_flow_depth > 0:
                     cont_lines.append(nxt.strip())
                     if sub_flow_depth > 0:
-                        sub_q, sub_flow_depth, sub_flow_can_q = _advance_yaml_flow_and_quote_state(
-                            nxt, sub_q, sub_flow_depth, 0, sub_flow_can_q
+                        sub_q, sub_flow_depth, sub_flow_can_q, sub_flow_prev_cq = _advance_yaml_flow_and_quote_state_ex(
+                            nxt, sub_q, sub_flow_depth, 0, sub_flow_can_q, sub_flow_prev_cq
                         )
                     else:
                         sub_q = _advance_yaml_quote_state(nxt, sub_q, 0)
                     i += 1
                     continue
                 if sub_block_scalar:
-                    if nxt == "" or nxt.startswith((" ", "\t")):
+                    nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                    if nxt.strip() == "" or nxt_indent > sub_block_indent:
                         cont_lines.append(nxt.strip())
                         i += 1
                         continue
                     sub_block_scalar = False
+                    sub_block_indent = -1
                 if not nxt.strip():
                     cont_lines.append("")
                     i += 1
@@ -401,30 +512,48 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                     ls_n = nxt.lstrip(" ")
                     sub_v = ""
                     next_sub_pending = False
-                    if ls_n.startswith(("- ", "-\t")):
-                        sub_v = ls_n[1:].lstrip(" \t")
-                        m_sn_seq = _YAML_KEY_LINE_RE.match(sub_v)
-                        if m_sn_seq:
-                            _, sub_v, _ = _extract_yaml_key_and_val(m_sn_seq)
-                        if sub_v == "" or sub_v.startswith("#"):
+                    sub_blk_ind_n = sub_pending_indent
+                    if ls_n.startswith(("- ", "-\t")) or ls_n == "-":
+                        seq_cur_n = ls_n
+                        last_dash_n = len(nxt) - len(ls_n)
+                        while seq_cur_n.startswith(("- ", "-\t")):
+                            last_dash_n = len(nxt) - len(seq_cur_n)
+                            seq_cur_n = seq_cur_n[1:].lstrip(" \t")
+                        if seq_cur_n == "" or seq_cur_n == "-" or seq_cur_n.startswith("#"):
                             next_sub_pending = True
-                    elif ls_n == "-":
-                        next_sub_pending = True
+                            sub_pending_indent = (len(nxt) - len(seq_cur_n)) if seq_cur_n == "-" else last_dash_n
+                        else:
+                            sub_v = seq_cur_n
+                            m_sn_seq = _YAML_KEY_LINE_RE.match(sub_v)
+                            if m_sn_seq:
+                                _, sub_v, _ = _extract_yaml_key_and_val(m_sn_seq)
+                                sub_blk_ind_n = len(nxt) - len(seq_cur_n)
+                            else:
+                                sub_blk_ind_n = last_dash_n
+                            if sub_v == "" or sub_v.startswith("#"):
+                                next_sub_pending = True
+                                sub_pending_indent = sub_blk_ind_n
                     else:
                         m_sn = _YAML_KEY_LINE_RE.match(ls_n)
                         if m_sn:
                             _, sub_v, _ = _extract_yaml_key_and_val(m_sn)
+                            sub_blk_ind_n = len(nxt) - len(ls_n)
                             if sub_v == "" or sub_v.startswith("#"):
                                 next_sub_pending = True
+                                sub_pending_indent = sub_blk_ind_n
                         elif sub_pending:
                             sub_v = ls_n
+                            sub_blk_ind_n = sub_pending_indent
                     sub_pending = next_sub_pending
                     if _YAML_BLOCK_HEADER_RE.match(sub_v):
                         sub_block_scalar = True
+                        sub_block_indent = sub_blk_ind_n
                     elif sub_v.startswith(('"', "'")):
                         sub_q = _advance_yaml_quote_state(sub_v, sub_v[0], 1)
                     elif sub_v.startswith(("{", "[")):
-                        sub_q, sub_flow_depth, sub_flow_can_q = _advance_yaml_flow_and_quote_state(sub_v, None, 0, 0, True)
+                        sub_q, sub_flow_depth, sub_flow_can_q, sub_flow_prev_cq = _advance_yaml_flow_and_quote_state_ex(
+                            sub_v, None, 0, 0, True, False
+                        )
                     cont_lines.append(nxt.strip())
                     i += 1
                     continue

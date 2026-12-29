@@ -560,6 +560,55 @@ class TestOptimizerYaml(unittest.TestCase):
         self.assertEqual(errs_dc, [])
         self.assertEqual(parsed_dc["description"], "Use when testing.")
 
+    def test_harden_r1_sub_block_indent_and_non_str_desc(self):
+        import optimizer_tools
+        import yaml_rewrite
+        from lib import yaml_frontmatter as yf
+
+        raw = (
+            '---\nname: demo\nnotes:\n  a: >-\n    line1\n  b: "line2\n'
+            'description: fake\n    line3"\ndescription: real\n---\n# Body\n'
+        )
+        upd = optimizer_tools.replace_frontmatter_description(raw, "Use when testing.")
+        parsed, _, errs = yf.parse_frontmatter_mapping(upd)
+        self.assertEqual(errs, [])
+        self.assertEqual(parsed["description"], "Use when testing.")
+
+        errs_none = yaml_rewrite.check_candidate_hard("demo", None)  # type: ignore[arg-type]
+        self.assertTrue(any(e["code"] == "DESC_EMPTY" for e in errs_none), errs_none)
+
+    def test_harden_r2_nested_and_toplevel_sequences(self):
+        import optimizer_tools
+        from lib import yaml_frontmatter as yf
+
+        raw_nested = '---\nname: test-skill\nextra:\n- - "hello\ndescription: fake"\ndescription: real description\n---\nbody\n'
+        upd = optimizer_tools.replace_frontmatter_description(raw_nested, "Use when testing.")
+        parsed, _, errs = yf.parse_frontmatter_mapping(upd)
+        self.assertEqual(errs, [], raw_nested)
+        self.assertEqual(parsed["description"], "Use when testing.", raw_nested)
+
+        # Top-level sequence followed by mapping key is invalid YAML mapping frontmatter,
+        # so rewriter must not misread `description: fake"` as a duplicate top-level key
+        raw_top = '---\n- "hello\ndescription: fake"\ndescription: real description\n---\nbody\n'
+        with self.assertRaises(ValueError) as ctx:
+            optimizer_tools.replace_frontmatter_description(raw_top, "Use when testing.")
+        self.assertNotIn("Duplicate top-level 'description:' key", str(ctx.exception))
+
+    def test_harden_r4_bare_sequence_block_scalars(self):
+        import optimizer_tools
+        from lib import yaml_frontmatter as yf
+
+        for raw in (
+            '---\nname: test-skill\nitems:\n  - |\n    key: "unclosed\ndescription: Use when testing old.\n---\nbody\n',
+            '---\nname: test-skill\nitems:\n  - |\n   key: "unclosed\ndescription: Use when testing old.\n---\nbody\n',
+            '---\nname: test-skill\nitems:\n  - - |\n      key: "unclosed\ndescription: Use when testing old.\n---\nbody\n',
+            '---\nname: test-skill\nitems:\n  - - |\n     key: "unclosed\ndescription: Use when testing old.\n---\nbody\n',
+        ):
+            upd = optimizer_tools.replace_frontmatter_description(raw, "Use when testing new.")
+            parsed, _, errs = yf.parse_frontmatter_mapping(upd)
+            self.assertEqual(errs, [], raw)
+            self.assertEqual(parsed["description"], "Use when testing new.", raw)
+
 
 if __name__ == "__main__":
     unittest.main()

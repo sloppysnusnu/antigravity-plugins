@@ -93,7 +93,7 @@ def scan_inventory(
     roots = get_candidate_roots(home, harnesses=parsed_harnesses, workspace=ws_path)
     cfg_plugins: dict[str, Any] = {}
     config_json_error: str | None = None
-    if "config_json" in roots and roots["config_json"].is_file():
+    if "config_json" in roots and roots["config_json"].is_file() and not is_link_or_junction(roots["config_json"]):
         try:
             cfg = read_json_object(roots["config_json"])
             if isinstance(cfg.get("plugins"), dict):
@@ -249,7 +249,7 @@ def scan_inventory(
             pmeta: dict[str, Any] = {}
             parse_err: str | None = None
             pj = pdir / "plugin.json"
-            if pj.is_file():
+            if pj.is_file() and not is_link_or_junction(pj):
                 try:
                     pmeta = read_jsonc_object(pj)
                 except Exception as exc:
@@ -682,6 +682,7 @@ def collect_hashes(
                     except OSError as exc:
                         files[str(fp)] = f"<read-error: {exc}>"
 
+    follow_skill_dir_links = target_label == "machine" or target_label.startswith("plugin:")
     for root in roots:
         if is_link_or_junction(root):
             symlinks[str(root)] = _read_link_target(root)
@@ -691,7 +692,7 @@ def collect_hashes(
                 except (OSError, RuntimeError):
                     continue
                 if resolved_root.is_dir():
-                    _walk_dir(resolved_root, follow_skill_dir_links=False)
+                    _walk_dir(resolved_root, follow_skill_dir_links=follow_skill_dir_links)
             continue
         if not root.exists():
             continue
@@ -704,7 +705,7 @@ def collect_hashes(
 
         _walk_dir(
             root,
-            follow_skill_dir_links=(target_label == "machine" or target_label.startswith("plugin:")),
+            follow_skill_dir_links=follow_skill_dir_links,
         )
 
     return {

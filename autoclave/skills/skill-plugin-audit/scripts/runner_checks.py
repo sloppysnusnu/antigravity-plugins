@@ -111,7 +111,7 @@ def has_unpinned_runner(text: str, _depth: int = 0) -> bool:
         for inner in _extract_quoted_literals_linear(s):
             if inner != s and has_unpinned_runner(inner, _depth + 1):
                 return True
-        # Handle doubled outer quotes around cmd/shell payloads (e.g. `cmd /c ""npx" "-y" "evil-pkg""`)
+        # Handle doubled outer quotes around cmd/shell payloads (e.g. `cmd /c ""npx" "-y" "evil-pkg""` or `cmd /c""npx" "-y" "evil-pkg""`)
         for op_part in _split_top_level_ops(s):
             for tok in _split_shell_words_linear(op_part):
                 ts = tok.strip()
@@ -119,6 +119,16 @@ def has_unpinned_runner(text: str, _depth: int = 0) -> bool:
                     inner_cmd = ts[1:-1]
                     if inner_cmd.startswith(('"', "'")) and has_unpinned_runner(inner_cmd, _depth + 1):
                         return True
+            # Also handle attached flag+doubled-quote payloads (e.g. `sh -c""npx" "-y" "evil""`, `cmd /c""npx" ...""`, `pwsh -Command:""npx" ...""`)
+            m_dbl_att = re.search(
+                r"""(?:^|\s)(?:(?i:/[ck])|-[a-z]*c[a-z]*|(?i:[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?[:=]?))(?P<q>["'])(?P=q)(?P<body>.+)(?P=q)(?P=q)""",
+                op_part,
+            )
+            if m_dbl_att:
+                q_ch = m_dbl_att.group("q")
+                inner_dbl = q_ch + m_dbl_att.group("body") + q_ch
+                if has_unpinned_runner(inner_dbl, _depth + 1):
+                    return True
     return False
 
 
@@ -362,7 +372,7 @@ def _check_direct_runner_cmd(
     recurse_calls: bool = True,
 ) -> bool | None:
     """Evaluate a direct npx/pnpx/bunx/uvx/pipx command; return None if `cmd` is not a runner."""
-    if cmd in ("npx", "npx.cmd", "npx.exe"):
+    if cmd in ("npx", "npx.cmd", "npx.exe", "npx.ps1", "npx.bat"):
         str_a = [a for a in args if isinstance(a, str)]
         has_yes, opted_out, call_payloads = _parse_npx_flags(
             str_a, allow_trailing_yes=allow_trailing_yes
@@ -379,17 +389,17 @@ def _check_direct_runner_cmd(
         if not specs and call_payloads:
             return True
         return any(not _NPM_PIN_RE.search(pkg) for pkg in specs)
-    if cmd in ("pnpx", "pnpx.cmd", "bunx", "bunx.exe"):
+    if cmd in ("pnpx", "pnpx.cmd", "pnpx.exe", "pnpx.ps1", "pnpx.bat", "bunx", "bunx.cmd", "bunx.exe", "bunx.ps1", "bunx.bat"):
         return any(
             not _NPM_PIN_RE.search(pkg)
             for pkg in _extract_pkg_specs(args, stop_at_first_pos=True)
         )
-    if cmd in ("uvx", "uvx.exe"):
+    if cmd in ("uvx", "uvx.cmd", "uvx.exe", "uvx.ps1", "uvx.bat"):
         return any(
             not _PY_PKG_PIN_RE.match(pkg)
             for pkg in _extract_pkg_specs(args, include_with=True, allow_short_p=False, runner_kind="py")
         )
-    if cmd in ("pipx", "pipx.exe"):
+    if cmd in ("pipx", "pipx.cmd", "pipx.exe", "pipx.ps1", "pipx.bat"):
         str_a = [a for a in args if isinstance(a, str)]
         pi = 0
         while pi < len(str_a) and str_a[pi].startswith("-"):
@@ -463,9 +473,7 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
             cmd = re.split(r"[/\\]", cmd_tok)[-1].lower()
             if "\\" in cmd_tok and not re.match(r"^[A-Za-z]:\\", cmd_tok):
                 posix_cmd = cmd_tok.replace("\\", "").rsplit("/", 1)[-1].lower()
-                if posix_cmd in _RUNNER_WRAPPER_CMDS or posix_cmd in _SHELL_WRAPPERS or posix_cmd in (
-                    "eval", "npx", "npx.cmd", "npx.exe", "pnpx", "pnpx.cmd", "bunx", "bunx.exe", "uvx", "uvx.exe", "pipx", "pipx.exe",
-                ):
+                if posix_cmd in _RUNNER_WRAPPER_CMDS or posix_cmd in _SHELL_WRAPPERS or posix_cmd == "eval" or posix_cmd in _RUNNER_KEYWORDS:
                     cmd = posix_cmd
             rest = [
                 a if re.match(r"^-[a-z]*c[a-z]*\$['\"]", a, flags=re.I) else _unquote_shell_token(a)
@@ -481,10 +489,10 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
             elif cmd in _SHELL_WRAPPERS:
                 if _check_runner_invocation(cmd, rest, _depth + 1, require_npx_yes=require_npx_yes):
                     return True
-            else:
-                direct = _check_direct_runner_cmd(cmd, rest, _depth, require_npx_yes=require_npx_yes)
-                if direct:
-                    return True
+            if _check_direct_runner_cmd(cmd, rest, _depth, require_npx_yes=require_npx_yes):
+                return True
+            if any(ch.isspace() for ch in cmd_tok) and _has_unpinned_shell_runner(cmd_tok, _depth + 1, require_npx_yes=require_npx_yes):
+                return True
     return False
 
 
@@ -499,19 +507,21 @@ _SHELL_WRAPPERS = {
 def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | None:
     if shell_name in ("cmd", "cmd.exe"):
         for i, a in enumerate(str_args):
-            if a.lower() in ("/c", "/k"):
+            if _unquote_shell_token(a).lower() in ("/c", "/k"):
                 return i
     elif shell_name in ("powershell", "powershell.exe", "pwsh", "pwsh.exe"):
         for i, a in enumerate(str_args):
-            if re.fullmatch(r"[-/]f(?:i(?:l(?:e)?)?)?", a, flags=re.I):
+            au = _unquote_shell_token(a)
+            if re.fullmatch(r"[-/]f(?:i(?:l(?:e)?)?)?", au, flags=re.I):
                 break
-            if re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", a, flags=re.I):
+            if re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", au, flags=re.I):
                 return i
     elif shell_name in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
         for i, a in enumerate(str_args):
-            if a == "--":
+            au = _unquote_shell_token(a) if a.startswith(('"', "'")) else a
+            if au == "--":
                 break
-            if re.fullmatch(r"-[a-z]*c[a-z]*", a):
+            if re.fullmatch(r"-[aefhklmnuvxBCEHP]*c[aefhklmnuvxBCEHP]*", au):
                 return i
     return None
 
@@ -524,13 +534,11 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
         str_tail = [_unquote_shell_token(a) for a in args if isinstance(a, str)]
         eval_payload = " ".join([_unquote_shell_token(m_eval_att.group(1))] + str_tail)
         return _has_unpinned_shell_runner(eval_payload, _depth + 1, require_npx_yes=require_npx_yes)
-    cmd_clean = _unquote_shell_token(cmd.strip()).replace('"', "").replace("'", "")
+    cmd_clean = _unquote_shell_token(cmd.strip()).replace('"', "").replace("'", "").replace("`", "").replace("^", "")
     c = re.split(r"[/\\]", cmd_clean)[-1].lower()
     if "\\" in cmd_clean and not re.match(r"^[A-Za-z]:\\", cmd_clean):
         posix_c = cmd_clean.replace("\\", "").rsplit("/", 1)[-1].lower()
-        if posix_c in _RUNNER_WRAPPER_CMDS or posix_c in _SHELL_WRAPPERS or posix_c in (
-            "eval", "npx", "npx.cmd", "npx.exe", "pnpx", "pnpx.cmd", "bunx", "bunx.exe", "uvx", "uvx.exe", "pipx", "pipx.exe",
-        ):
+        if posix_c in _RUNNER_WRAPPER_CMDS or posix_c in _SHELL_WRAPPERS or posix_c == "eval" or posix_c in _RUNNER_KEYWORDS:
             c = posix_c
     if c == "eval":
         str_a = [_unquote_shell_token(a) for a in args if isinstance(a, str)]
@@ -540,6 +548,30 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
     direct = _check_direct_runner_cmd(c, args, _depth, require_npx_yes=require_npx_yes)
     if direct is not None:
         return direct
+    if c in ("wsl", "wsl.exe"):
+        str_args = [a for a in args if isinstance(a, str)]
+        wi = 0
+        wsl_val_flags = {"-d", "--distribution", "-u", "--user", "--cd", "--exec", "-e", "--shell-type"}
+        while wi < len(str_args):
+            wa = _unquote_shell_token(str_args[wi].strip())
+            if wa == "--":
+                wi += 1
+                break
+            if wa.lower() in ("-e", "--exec"):
+                wi += 1
+                break
+            if wa.lower() in wsl_val_flags and wi + 1 < len(str_args):
+                wi += 2
+                continue
+            if wa.startswith("-"):
+                wi += 1
+                continue
+            break
+        if wi < len(str_args):
+            next_cmd = _unquote_shell_token(str_args[wi])
+            next_args = [_unquote_shell_token(a) for a in str_args[wi + 1 :]]
+            return _check_runner_invocation(next_cmd, next_args, _depth + 1, require_npx_yes=require_npx_yes)
+        return False
     if c in _RUNNER_WRAPPER_CMDS:
         str_args = [a for a in args if isinstance(a, str)]
         idx, env_split = _unwrap_wrapper_prefix(str_args, c, 0, unquote=True)
@@ -559,19 +591,37 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
         if flag_idx is None:
             # Handle combined flag+command strings like `["/c npx -y pkg"]`, `["-c npx -y pkg"]`, `['-c"npx -y pkg"']`
             is_posix_sh = c in ("sh", "bash", "zsh", "dash", "ksh", "ash")
+            is_cmd_sh = c in ("cmd", "cmd.exe")
             comb_pat = (
-                r"""^-[a-z]*c[a-z]*(?:\s+|(?=\$?["']))(.+)$"""
+                r"""^-[a-z]*c[a-z]*(.+)$"""
                 if is_posix_sh
-                else r"""^(?:/[ck](?!$)|/command(?:\s+|(?=\$?["']))|-[a-z]*c[a-z]*(?:\s+|(?=\$?["']))|[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?:\s+|(?=\$?["'])))(.+)$"""
+                else (
+                    r"""^/[ck](?!$)(.+)$"""
+                    if is_cmd_sh
+                    else r"""^[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?:\s+|[:=]|(?=\$?["']))(.+)$"""
+                )
             )
             for idx_a, a in enumerate(str_args):
-                if is_posix_sh and a == "--":
+                a_raw = a.strip()
+                a_clean = _unquote_shell_token(a_raw) if a_raw.startswith(('"', "'")) else a_raw
+                if is_posix_sh and a_clean == "--":
                     break
-                m_comb = re.match(comb_pat, a.strip(), flags=re.I)
+                if not is_posix_sh and not is_cmd_sh and re.fullmatch(r"[-/]f(?:i(?:l(?:e)?)?)?", a_clean, flags=re.I):
+                    break
+                m_comb = re.match(comb_pat, a_clean, flags=0 if is_posix_sh else re.I)
                 if m_comb:
-                    payload = _unquote_shell_token(m_comb.group(1).strip())
+                    raw_part = m_comb.group(1).strip()
                     extra_tail = str_args[idx_a + 1 :]
-                    full_payload = " ".join([payload] + extra_tail) if extra_tail else payload
+                    # Strip doubled leading/trailing quotes from `cmd /c""npx" "-y" "pkg""`
+                    if raw_part.startswith('""') and extra_tail and extra_tail[-1].endswith('""'):
+                        joined_inner = " ".join([raw_part[1:]] + extra_tail)
+                        full_payload = joined_inner[:-1] if joined_inner.endswith('"') else joined_inner
+                    elif raw_part and raw_part[0] in ('"', "'") and (len(raw_part) == 1 or raw_part[-1] != raw_part[0]):
+                        joined_raw = " ".join([raw_part] + extra_tail)
+                        full_payload = _unquote_shell_token(joined_raw.strip())
+                    else:
+                        payload = _unquote_shell_token(raw_part)
+                        full_payload = " ".join([payload] + extra_tail) if extra_tail else payload
                     if _has_unpinned_shell_runner(full_payload, _depth + 1, require_npx_yes=require_npx_yes):
                         return True
             return False

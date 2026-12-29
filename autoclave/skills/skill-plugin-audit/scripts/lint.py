@@ -602,12 +602,20 @@ def _lint_dir_files(
             rel_parts = ()
         is_test_file = any(part.lower() in TEST_DIRS for part in rel_parts)
         dir_in_test = exclude_tests and is_test_file
+        def _safe_excluded(cand_dir: Path) -> bool:
+            if not exclude_dirs:
+                return False
+            try:
+                return cand_dir.resolve() in exclude_dirs
+            except OSError:
+                return False
+
         dirnames[:] = [
             d
             for d in sorted(dirnames)
             if d not in SKIP_DIRS
             and not is_link_or_junction(dp / d)
-            and (not exclude_dirs or (dp / d).resolve() not in exclude_dirs)
+            and not _safe_excluded(dp / d)
         ]
         for fn in sorted(filenames):
             _lint_file(
@@ -732,7 +740,11 @@ def cmd_lint(args: argparse.Namespace) -> int:
             findings.append({"severity": "ERROR", "code": "MISSING_SKILL_MD", "path": str(skill_md), "message": "SKILL.md missing"})
             continue
 
-        raw = skill_md.read_text(encoding="utf-8-sig", errors="replace")
+        try:
+            raw = skill_md.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError as exc:
+            findings.append(_make_finding("ERROR", "READ_ERROR", str(skill_md), f"Failed to read file: {exc}"))
+            continue
         fm_map, fm_len, fm_errors = parse_frontmatter_mapping(raw)
         fm_name = fm_map.get("name", "")
         fm_desc = fm_map.get("description", "")
@@ -859,14 +871,22 @@ def cmd_lint(args: argparse.Namespace) -> int:
                 for fn in sorted(filenames):
                     rf = dp / fn
                     if rf.suffix.lower() == ".md" and rf.is_file() and not is_link_or_junction(rf):
-                        _check_md_links(rf, rf.read_text(encoding="utf-8-sig", errors="replace"))
+                        try:
+                            rf_text = rf.read_text(encoding="utf-8-sig", errors="replace")
+                        except OSError as exc:
+                            findings.append(_make_finding("ERROR", "READ_ERROR", str(rf), f"Failed to read file: {exc}"))
+                            continue
+                        _check_md_links(rf, rf_text)
 
         # Exclude sibling sub-skill directories when linting a top-level plugin skills/SKILL.md
         sibling_skill_dirs: set[Path] = set()
         if target_spec.startswith("skill:"):
             all_inv_skills = inv.get("skills", [])
             if isinstance(all_inv_skills, list):
-                cur_dir_res = lint_skill_dir.resolve()
+                try:
+                    cur_dir_res = lint_skill_dir.resolve()
+                except OSError:
+                    cur_dir_res = lint_skill_dir
                 for other_s in all_inv_skills:
                     if not isinstance(other_s, dict) or not isinstance(other_s.get("path"), str):
                         continue

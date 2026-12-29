@@ -115,9 +115,50 @@ _ACRONYM_RE = re.compile(
     r"(?<![A-Za-z0-9_])[A-Z]{2,}[A-Z0-9]*(?:[-.]\d+(?:\.\d+)*)*(?![A-Za-z0-9_])"
 )
 
+_PERM_OPT_TAIL = r"(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+|been\s+)?be\s+|been\s+)?(?:allowed|permitted)(?:\s+to)?)?"
+_REQ_REQ_TAIL = r"\s+(?:ever\s+)?(?:(?:going\s+to\s+|been\s+)?be\s+|been\s+)?required(?:\s+to)?"
+_NON_MODAL_IDIOM_RE = re.compile(
+    r"\bcannot\s+help\s+but\b|\bmay\s+or\s+may\s+not(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+)?be\s+)?(?:allowed|permitted|required)(?:\s+to)?)?\b|\bnot\s+only\s+required\b",
+    re.IGNORECASE,
+)
+_DOUBLE_NEG_PERM_RE = re.compile(
+    r"\bnever\s+not\s+(?:allowed|permitted)(?:\s+to)?\b",
+    re.IGNORECASE,
+)
+_NEG_REQ_RE = re.compile(
+    r"\b(?:(?:must|shall|may|might|will|should)\s+(?:not|never)(?:\s+ever)?|(?:won|shouldn|mustn)['’]t(?:\s+ever)?|(?:cannot|can\s+not|can['’]t)(?:\s+ever)?|(?:has|have|had)\s+(?:not|never)(?:\s+ever)?\s+been|(?:hasn|haven|hadn)['’]t(?:\s+ever)?\s+been|(?:(?:is|are|was|were)\s+)?(?:no\s+longer|not|never)|(?:isn|aren|wasn|weren)['’]t)"
+    + _REQ_REQ_TAIL,
+    re.IGNORECASE,
+)
 _MODAL_CLASSES: list[tuple[str, re.Pattern[str]]] = [
-    ("forbidden", re.compile(r"\b(?:must|shall)\s+never(?!\s+(?:have|need)\s+to\b)\b|\b(?:must|shall|may)\s+not(?!\s+(?:have|need)\s+to\b)\b|\bmustn['’]t\b|\bcannot\b|\bcan\s+not\b|\bcan['’]t\b|\b(?:(?:(?:is|are)\s+)?not|(?:isn|aren)['’]t)\s+(?:allowed|permitted)(?:\s+to)?\b", re.IGNORECASE)),
-    ("discouraged", re.compile(r"\b(?:must|shall|should)\s+never(?:\s+(?:have|need)\s+to)?\b|\b(?:must|shall|may)\s+not\s+(?:have|need)\s+to\b|\bshould\s+not(?:\s+(?:have|need)\s+to)?\b|\bshouldn['’]t(?:\s+(?:have|need)\s+to)?\b|\b(?:do|does)\s+not(?:\s+(?:have|need)\s+to)?\b|\b(?:don|doesn)['’]t(?:\s+(?:have|need)\s+to)?\b|\b(?:(?:(?:is|are)\s+)?not|(?:isn|aren)['’]t)\s+required(?:\s+to)?\b|\bnever(?:\s+(?:have|has|need|needs)\s+to)?\b", re.IGNORECASE)),
+    (
+        "forbidden",
+        re.compile(
+            r"\b(?:are|is|was|were|be)\s+(?:forbidden|prohibited)(?:\s+(?:to|from))?\b"
+            r"|\b(?:forbidden|prohibited)\s+(?:to|from)\b"
+            r"|\b(?:must|shall)\s+never(?:\s+ever)?(?!\s+(?:ever\s+)?(?:have|need)\s+to\b)" + _PERM_OPT_TAIL
+            + r"|\b(?:must|shall|may|might|will)\s+not(?:\s+ever)?(?!\s+(?:ever\s+)?(?:have|need)\s+to\b)" + _PERM_OPT_TAIL
+            + r"|\b(?:mustn|won)['’]t(?:\s+ever)?(?!\s+(?:ever\s+)?(?:have|need)\s+to\b)" + _PERM_OPT_TAIL
+            + r"|\b(?:cannot|can\s+not|can['’]t)(?:\s+ever)?" + _PERM_OPT_TAIL
+            + r"|\b(?:(?:(?:is|are|was|were)\s+(?:no\s+longer|not|never)|(?:isn|aren|wasn|weren)['’]t)|(?:has|have|had)\s+(?:not|never)(?:\s+ever)?\s+been|(?:hasn|haven|hadn)['’]t(?:\s+ever)?\s+been|(?:will|may|might)\s+never\s+be)(?:\s+ever)?\s+(?:going\s+to\s+be\s+)?(?:allowed|permitted)(?:\s+to)?"
+            + r"|\b(?:no\s+longer|not|never)(?:\s+ever)?\s+(?:going\s+to\s+be\s+)?(?:allowed|permitted)(?:\s+to)?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "discouraged",
+        re.compile(
+            r"\b(?:must|shall|should|may|might|will)\s+never(?:\s+ever)?(?:\s+(?:have|need)\s+to\b)?" + _PERM_OPT_TAIL
+            + r"|\b(?:must|shall|may|might|will)\s+not(?:\s+ever)?\s+(?:have|need)\s+to\b"
+            + r"|\b(?:mustn|will\s+not|won['’]t)(?:\s+ever)?\s+(?:have|need)\s+to\b"
+            + r"|\bshould\s+not(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
+            + r"|\bshouldn['’]t(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
+            + r"|\b(?:do|does)\s+not(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
+            + r"|\b(?:don|doesn)['’]t(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
+            + r"|\bnever(?:\s+(?:have|has|need|needs)\s+to)?" + _PERM_OPT_TAIL,
+            re.IGNORECASE,
+        ),
+    ),
     ("required", re.compile(r"\bmust\b|\bshall\b|\b(?:have|has)\s+to\b|\bneeds?\s+to\b|\brequired\s+to\b", re.IGNORECASE)),
     ("recommended", re.compile(r"\bshould\b|\bought\s+to\b", re.IGNORECASE)),
     ("permitted", re.compile(r"\bmay\b|\bcan\b|\b(?:allowed|permitted)\s+to\b", re.IGNORECASE)),
@@ -236,7 +277,13 @@ def _extract_facts(text: str) -> set[str]:
 
 def _modals_of(text: str) -> set[str]:
     found: set[str] = set()
-    masked = text
+    masked = _NON_MODAL_IDIOM_RE.sub(" ", text)
+    if _DOUBLE_NEG_PERM_RE.search(masked):
+        found.add("permitted")
+        masked = _DOUBLE_NEG_PERM_RE.sub(" ", masked)
+    if _NEG_REQ_RE.search(masked):
+        found.add("discouraged")
+        masked = _NEG_REQ_RE.sub(" ", masked)
     for cls_name, pat in _MODAL_CLASSES:
         if pat.search(masked):
             found.add(cls_name)
