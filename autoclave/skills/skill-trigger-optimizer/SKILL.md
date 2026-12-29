@@ -32,7 +32,7 @@ Read [references/eval-schema.md](references/eval-schema.md) before authoring `ev
    - Build a sanitized train-only brief: `<OPT> rewriter-brief --eval-set <OPT_DIR>/eval_set.json --attempts <OPT_DIR>/train_attempts.json --competitors <OPT_DIR>/competitors.json`.
    - Dispatch a fresh read-only **Rewriter subagent** (`EnableWriteTools: false`, "Do NOT call any tools or read any files") given **only** the `rewriter-brief` output—never `<OPT_DIR>` paths or `eval_set.json`. Run `<OPT> verify-transcript` on its transcript; discard if `read_file_count > 0`.
    - Pre-check each candidate: `<OPT> check-candidate --name <name> --desc "<cand>" --baseline-desc "<base>"`.
-   - Render via `render-catalog`, dispatch `<=12` fresh workers (`EnableWriteTools: false`), verify transcripts, and score (`score --split train`). On `100%` train, run `--rep 2` before early-stopping.
+   - Render via `render-catalog`, dispatch `<=12` fresh workers (`EnableWriteTools: false`), verify transcripts, and score (`score --split train`). On `100%` train, run `render-catalog --rep 2` and re-score before early-stopping.
    - Pick **1 finalist**: `<OPT> select --mode train --candidates <OPT_DIR>/train_candidates.json [--trajectory]`.
 4. **Held-Out Gate (`3` reps/query [`1` `--fast`], baseline vs. finalist)**:
    - Render Rep `1` (alpha) and Reps `2–3` (paired shuffle), score both (`--split test`), and gate:

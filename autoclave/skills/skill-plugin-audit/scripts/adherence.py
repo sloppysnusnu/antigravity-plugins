@@ -20,6 +20,16 @@ if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
 from lib.constants import _path_within, is_int
+from lib.transcript import (
+    TOOL_CALL_EVENT_TYPES as _TOOL_CALL_EVENT_TYPES,
+    TOOL_CALL_LIST_KEYS as _TOOL_CALL_LIST_KEYS,
+    TOOL_CALL_NESTED_KEYS as _TOOL_CALL_NESTED_KEYS,
+    _parse_tool_args,
+    _unquote_arg_str,
+    extract_single_tool_entry as _extract_single_tool_entry,
+    extract_tool_calls_from_record as _extract_tool_calls_from_record,
+    read_jsonl_records_strict,
+)
 
 
 VALID_ADHERENCE_ARMS = {"green", "red"}
@@ -35,13 +45,6 @@ _PATH_ARG_KEYS = {
     "target_file", "targetfile", "filename", "file", "uri",
 }
 _CMD_ARG_KEYS = {"commandline", "command_line", "command", "cmd", "script"}
-_TOOL_CALL_EVENT_TYPES = {
-    "tooluse", "toolcall", "toolinvocation", "toolrequest", "functioncall", "mcpcall", "mcptoolcall", "servertoolcall",
-}
-_TOOL_CALL_NESTED_KEYS = (
-    "tool_use", "toolUse", "tool_call", "toolCall", "function_call", "functionCall", "mcp_call", "mcpCall",
-)
-_TOOL_CALL_LIST_KEYS = ("tool_calls", "toolCalls", "function_calls", "functionCalls", "tool_uses", "toolUses")
 
 
 def _parse_csv_list(raw: str | None) -> list[str]:
@@ -58,98 +61,6 @@ def _parse_csv_list(raw: str | None) -> list[str]:
             seen.add(key)
             out.append(s)
     return out
-
-
-def _unquote_arg_str(val: str) -> str:
-    s = val.strip()
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        try:
-            decoded = json.loads(s)
-            if isinstance(decoded, str):
-                return decoded
-        except json.JSONDecodeError:
-            pass
-    return val
-
-
-def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
-    if isinstance(raw_args, dict):
-        return {str(k): (_unquote_arg_str(v) if isinstance(v, str) else v) for k, v in raw_args.items()}
-    if isinstance(raw_args, str):
-        s = raw_args.strip()
-        if not s:
-            return {}
-        try:
-            decoded = json.loads(s)
-            if isinstance(decoded, dict):
-                return {str(k): (_unquote_arg_str(v) if isinstance(v, str) else v) for k, v in decoded.items()}
-        except json.JSONDecodeError:
-            pass
-        return {"_raw": raw_args}
-    return {}
-
-
-def _extract_single_tool_entry(item: Any) -> tuple[str, dict[str, Any]] | None:
-    if not isinstance(item, dict):
-        return None
-    fn = item.get("function")
-    if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
-        return fn["name"].strip(), _parse_tool_args(fn.get("arguments", fn.get("args", fn.get("input"))))
-    for name_key in ("name", "tool", "tool_name", "toolName", "function_name", "functionName"):
-        raw_name = item.get(name_key)
-        if isinstance(raw_name, str) and raw_name.strip():
-            raw_args = None
-            for ak in ("args", "arguments", "input", "parameters", "params"):
-                if ak in item and item[ak] is not None:
-                    raw_args = item[ak]
-                    break
-            return raw_name.strip(), _parse_tool_args(raw_args)
-    return None
-
-
-def _extract_tool_calls_from_record(obj: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    calls: list[tuple[str, dict[str, Any]]] = []
-    for lk in _TOOL_CALL_LIST_KEYS:
-        seq = obj.get(lk)
-        if isinstance(seq, list):
-            for entry in seq:
-                parsed = _extract_single_tool_entry(entry)
-                if parsed is not None:
-                    calls.append(parsed)
-
-    content = obj.get("content")
-    if isinstance(content, list):
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            btype = str(block.get("type", "")).strip().lower().replace("_", "").replace("-", "")
-            if btype in _TOOL_CALL_EVENT_TYPES:
-                parsed = _extract_single_tool_entry(block)
-                if parsed is not None:
-                    calls.append(parsed)
-
-    for nk in _TOOL_CALL_NESTED_KEYS:
-        nested = obj.get(nk)
-        if isinstance(nested, dict):
-            parsed = _extract_single_tool_entry(nested)
-            if parsed is not None:
-                calls.append(parsed)
-
-    if not calls:
-        # Flat single-event record shapes
-        ev_type = str(obj.get("type") or obj.get("event") or obj.get("kind") or "").strip().lower().replace("_", "").replace("-", "")
-        if ev_type not in ("toolresult", "toolresponse", "functionresult", "functionresponse") and (
-            isinstance(obj.get("tool"), str)
-            or isinstance(obj.get("tool_name"), str)
-            or isinstance(obj.get("toolName"), str)
-            or isinstance(obj.get("function_name"), str)
-            or isinstance(obj.get("functionName"), str)
-            or (ev_type in _TOOL_CALL_EVENT_TYPES and isinstance(obj.get("name"), str))
-        ):
-            parsed = _extract_single_tool_entry(obj)
-            if parsed is not None:
-                calls.append(parsed)
-    return calls
 
 
 def _record_is_model_turn(obj: dict[str, Any], calls: list[tuple[str, dict[str, Any]]]) -> bool:
@@ -388,28 +299,7 @@ def analyze_transcript_adherence(
     if overlap:
         raise ValueError(f"Tools cannot be both required and forbidden: {overlap}")
 
-    try:
-        raw = tpath.read_bytes().decode("utf-8-sig")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ValueError(f"Failed to read UTF-8 transcript {tpath}: {exc}") from exc
-    if not raw.strip():
-        raise ValueError(f"Transcript file is empty: {tpath}")
-
-    records: list[dict[str, Any]] = []
-    for lineno, line in enumerate(re.split(r"\r\n|\n|\r", raw), start=1):
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Malformed JSON on line {lineno} of {tpath}: {exc}") from exc
-        if not isinstance(obj, dict):
-            raise ValueError(f"Expected JSON object on line {lineno} of {tpath}, got {type(obj).__name__}")
-        records.append(obj)
-
-    if not records:
-        raise ValueError(f"Transcript file contains no JSONL records: {tpath}")
+    records = read_jsonl_records_strict(tpath)
 
     req_tools_low = {t.lower() for t in req_tools}
     tool_sequence: list[str] = []

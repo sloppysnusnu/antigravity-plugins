@@ -13,6 +13,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -189,7 +190,11 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.reconfigure(errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "error": str(exc)}), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

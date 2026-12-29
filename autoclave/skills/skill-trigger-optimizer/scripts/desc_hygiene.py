@@ -122,7 +122,8 @@ _NON_MODAL_IDIOM_RE = re.compile(
     re.IGNORECASE,
 )
 _DOUBLE_NEG_PERM_RE = re.compile(
-    r"\bnever\s+not\s+(?:allowed|permitted)(?:\s+to)?\b",
+    r"\bnever\s+not\s+(?:(?:going\s+to\s+)?be\s+|been\s+)?(?:allowed|permitted)(?:\s+to)?\b"
+    r"|\b(?:(?:is|are|was|were)\s+(?:not|never|no\s+longer)|(?:isn|aren|wasn|weren)['’]t|(?:will|may|might)\s+(?:not|never)\s+be|never|not|no\s+longer)(?:\s+ever)?\s+(?:(?:going\s+to\s+)?be\s+|been\s+)?(?:forbidden|prohibited)(?:\s+(?:to|from))?\b",
     re.IGNORECASE,
 )
 _NEG_REQ_RE = re.compile(
@@ -141,7 +142,8 @@ _MODAL_CLASSES: list[tuple[str, re.Pattern[str]]] = [
             + r"|\b(?:mustn|won)['’]t(?:\s+ever)?(?!\s+(?:ever\s+)?(?:have|need)\s+to\b)" + _PERM_OPT_TAIL
             + r"|\b(?:cannot|can\s+not|can['’]t)(?:\s+ever)?" + _PERM_OPT_TAIL
             + r"|\b(?:(?:(?:is|are|was|were)\s+(?:no\s+longer|not|never)|(?:isn|aren|wasn|weren)['’]t)|(?:has|have|had)\s+(?:not|never)(?:\s+ever)?\s+been|(?:hasn|haven|hadn)['’]t(?:\s+ever)?\s+been|(?:will|may|might)\s+never\s+be)(?:\s+ever)?\s+(?:going\s+to\s+be\s+)?(?:allowed|permitted)(?:\s+to)?"
-            + r"|\b(?:no\s+longer|not|never)(?:\s+ever)?\s+(?:going\s+to\s+be\s+)?(?:allowed|permitted)(?:\s+to)?\b",
+            + r"|\b(?:no\s+longer|not|never)(?:\s+ever)?\s+(?:going\s+to\s+be\s+)?(?:allowed|permitted)(?:\s+to)?\b"
+            + r"|\bnever(?:\s+ever)?\s+be\s+(?:allowed|permitted)(?:\s+to)?\b",
             re.IGNORECASE,
         ),
     ),
@@ -155,6 +157,7 @@ _MODAL_CLASSES: list[tuple[str, re.Pattern[str]]] = [
             + r"|\bshouldn['’]t(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
             + r"|\b(?:do|does)\s+not(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
             + r"|\b(?:don|doesn)['’]t(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
+            + r"|\b(?:need\s+not|needn['’]t)" + _PERM_OPT_TAIL
             + r"|\bnever(?:\s+(?:have|has|need|needs)\s+to)?" + _PERM_OPT_TAIL,
             re.IGNORECASE,
         ),
@@ -166,7 +169,7 @@ _MODAL_CLASSES: list[tuple[str, re.Pattern[str]]] = [
 
 _OPPOSITE_PAIRS: list[tuple[set[str], set[str]]] = [
     ({"fail", "fails", "failed", "failing", "failure"}, {"succeed", "succeeds", "succeeded", "succeeding", "success", "successful"}),
-    ({"enable", "enables", "enabled", "enabling", "allow", "allows", "allowed", "allowing", "permit", "permitted", "permitting", "accept", "accepting", "approve", "approving"}, {"disable", "disables", "disabled", "disabling", "disallow", "forbid", "prohibit", "deny", "denying", "reject", "rejecting", "refuse", "refusing", "block", "blocking"}),
+    ({"enable", "enables", "enabled", "enabling", "allow", "allows", "allowed", "allowing", "permit", "permits", "permitted", "permitting", "accept", "accepts", "accepting", "approve", "approves", "approving"}, {"disable", "disables", "disabled", "disabling", "disallow", "disallows", "forbid", "forbids", "prohibit", "prohibits", "deny", "denies", "denying", "reject", "rejects", "rejecting", "refuse", "refuses", "refusing", "block", "blocks", "blocking"}),
     ({"increase", "increasing", "raise", "raising", "grow", "growing", "rise", "rising"}, {"decrease", "decreasing", "reduce", "reducing", "lower", "lowering", "shrink", "shrinking", "fall", "falling"}),
     ({"before", "prior", "earlier"}, {"after", "later"}),
     ({"start", "starting", "begin", "beginning"}, {"stop", "stopping", "halt", "halting", "end", "ending"}),
@@ -176,7 +179,7 @@ _OPPOSITE_PAIRS: list[tuple[set[str], set[str]]] = [
     ({"secure", "safe"}, {"insecure", "unsafe"}),
     ({"public"}, {"private"}),
     ({"internal", "local"}, {"external", "remote"}),
-    ({"read-only", "readonly"}, {"write", "writing", "mutate", "mutating", "edit", "editing", "modify", "modifying"}),
+    ({"read-only", "readonly"}, {"write", "writes", "writing", "mutate", "mutates", "mutating", "edit", "edits", "editing", "modify", "modifies", "modifying"}),
 ]
 _OPP_MAP: dict[str, tuple[int, int]] = {}
 for _idx, (_a, _b) in enumerate(_OPPOSITE_PAIRS):

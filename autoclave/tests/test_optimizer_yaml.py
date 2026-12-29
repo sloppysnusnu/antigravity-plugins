@@ -255,6 +255,10 @@ class TestOptimizerYaml(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertIn(str(pre_out), calls[0])
             self.assertIn(str(post_out), calls[1])
+            for call_argv in calls:
+                self.assertIn("--skip-external-syntax", call_argv)
+                self.assertIn("--skip-security-deep", call_argv)
+                self.assertIn("--skip-mcp-deep", call_argv)
             self.assertEqual(skill_path.read_bytes(), original_bytes)
 
             # Corrupt baseline lint fails without overwriting SKILL.md
@@ -608,6 +612,27 @@ class TestOptimizerYaml(unittest.TestCase):
             parsed, _, errs = yf.parse_frontmatter_mapping(upd)
             self.assertEqual(errs, [], raw)
             self.assertEqual(parsed["description"], "Use when testing new.", raw)
+
+    def test_harden_r6_flow_mapping_quoted_key_tight_colon(self):
+        import optimizer_tools
+        from lib import yaml_frontmatter as yf
+
+        for raw in (
+            '---\n{"name":"demo","description":"old desc"}\n---\n# Body\n',
+            "---\n{'name':'demo','description':'old desc'}\n---\n# Body\n",
+            '---\n{name: demo, "description":"old desc"}\n---\n# Body\n',
+        ):
+            upd = optimizer_tools.replace_frontmatter_description(raw, "Use when testing.")
+            parsed, _, errs = yf.parse_frontmatter_mapping(upd)
+            self.assertEqual(errs, [], raw)
+            self.assertEqual(parsed["description"], "Use when testing.", raw)
+
+        with self.assertRaises(ValueError) as ctx:
+            optimizer_tools.replace_frontmatter_description(
+                '---\n{"name":"demo","description":"a","description":"b"}\n---\n# Body\n',
+                "Use when testing.",
+            )
+        self.assertIn("Duplicate top-level 'description:' key", str(ctx.exception))
 
 
 if __name__ == "__main__":

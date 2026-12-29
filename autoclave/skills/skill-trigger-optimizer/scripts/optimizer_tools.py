@@ -415,7 +415,12 @@ def cmd_select(args: argparse.Namespace) -> int:
 
 def cmd_verify_transcript(args: argparse.Namespace) -> int:
     ok, count = verify_worker_transcript(Path(args.path))
-    print(json.dumps({"ok": ok, "read_file_count": count, "path": args.path}, indent=2))
+    print(
+        json.dumps(
+            {"ok": ok, "read_file_count": count, "tool_event_count": count, "path": args.path},
+            indent=2,
+        )
+    )
     return 0 if ok else 1
 
 
@@ -470,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--name", required=True, help="Skill name")
     p_chk.add_argument("--desc", required=True, help="Candidate description string")
     p_chk.add_argument("--baseline-desc", default="", help="Optional baseline description for unslop check")
-    p_chk.add_argument("--no-unslop", action="store_true", help="Disable built-in desc_hygiene advisory check")
+    p_chk.add_argument("--no-unslop", action="store_true", help="Disable built-in desc_hygiene advisory (flag name kept for backwards compatibility)")
     p_chk.set_defaults(func=cmd_check_candidate)
 
     p_rc = sub.add_parser("render-catalog", help="Render catalog for a (query_id, rep) pair.")
@@ -537,12 +542,12 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
+        except (AttributeError, OSError, ValueError):
             pass
     if hasattr(sys.stderr, "reconfigure"):
         try:
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
+        except (AttributeError, OSError, ValueError):
             pass
     parser = build_parser()
     args = parser.parse_args(argv)

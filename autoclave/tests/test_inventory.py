@@ -581,9 +581,13 @@ class TestInventoryAndSnapshots(unittest.TestCase):
 
             # Broken config.json records config_json_error
             (cfg_dir / "config.json").write_text("{not valid json", encoding="utf-8")
-            inv_err, _ = audit_tools.scan_inventory(home, [])
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                inv_err, _ = audit_tools.scan_inventory(home, [])
             self.assertIn("config_json_error", inv_err)
             self.assertTrue(inv_err["config_json_error"])
+            self.assertIn("WARN: failed to parse", err_buf.getvalue())
+            self.assertIn("config.json", err_buf.getvalue())
 
     def test_antigravity_workspace_roots_inventory_and_underscore_agents_lint(self):
         with tempfile.TemporaryDirectory() as tmp:

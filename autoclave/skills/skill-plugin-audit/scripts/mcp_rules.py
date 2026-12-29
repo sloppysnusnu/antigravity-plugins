@@ -18,7 +18,7 @@ _MCP_MARKER_KEYS = {"mcpservers", "mcp_servers", "serverurl", "server_url", "sse
 
 
 
-_MCP_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_MCP_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
 _MCP_SINGLE_TOOL_MAX_TOKENS = 2000
 _MCP_SHELL_INTERP_RE = re.compile(
     r"(?:\$\{[^}]+\}|\$[A-Za-z_@*0-9][A-Za-z0-9_]*|\$\(|`|%[A-Za-z_0-9*]+%|\{\{[^}]+\}\}|\{[A-Za-z_][A-Za-z0-9_.-]*\})"

@@ -12,21 +12,37 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
+_PLUGIN_ROOT = str(Path(__file__).resolve().parents[3])
+if _PLUGIN_ROOT not in sys.path:
+    sys.path.insert(0, _PLUGIN_ROOT)
 
-def _is_tool_event_label(val: str) -> bool:
-    v_flat = val.strip().lower().replace("_", "").replace("-", "")
-    if not v_flat:
-        return False
-    if v_flat in ("tool", "function"):
-        return True
-    return any(
-        tok in v_flat
-        for tok in (
-            "tooluse", "toolcall", "toolresult", "tooloutput", "toolinvocation",
-            "toolrequest", "toolresponse", "functioncall", "functionresponse",
-            "functionresult", "mcpcall", "mcpresult",
-        )
-    )
+from lib.transcript import (
+    TOOL_CALL_LIST_KEYS,
+    TOOL_CALL_NESTED_KEYS,
+    extract_tool_calls_from_record,
+    is_tool_event_label as _is_tool_event_label,
+    read_jsonl_records,
+)
+
+_NON_TOOL_CONTAINER_KEYS = frozenset({"metadata"})
+_TOOL_SCALAR_KEYS_LOWER = frozenset({
+    "tool_name", "toolname", "tool_use_id", "tooluseid",
+    "tool_output", "tooloutput", "tool_response", "toolresponse",
+    "call_id", "callid", "tool_call_id", "toolcallid",
+    "function_name", "functionname",
+})
+_TOOL_LIST_KEYS_LOWER = frozenset(k.lower() for k in TOOL_CALL_LIST_KEYS) | frozenset({
+    "tool_results", "toolresults", "tool_outputs", "tooloutputs",
+    "function_responses", "functionresponses",
+    "tool_invocations", "toolinvocations", "mcp_calls", "mcpcalls",
+    "mcp_results", "mcpresults",
+})
+_TOOL_NESTED_KEYS_LOWER = frozenset(k.lower() for k in TOOL_CALL_NESTED_KEYS) | frozenset({
+    "tool_result", "toolresult", "tool_request", "toolrequest",
+    "tool_invocation", "toolinvocation",
+    "functionresponse", "function_response", "function_result", "functionresult",
+    "mcp_result", "mcpresult",
+})
 
 
 def _count_transcript_tool_events(node: Any) -> int:
@@ -41,34 +57,19 @@ def _count_transcript_tool_events(node: Any) -> int:
             count += 1
         for k, v in node.items():
             kl = str(k).lower()
+            if kl in _NON_TOOL_CONTAINER_KEYS:
+                continue
             if kl == "tool":
                 if isinstance(v, list) and v:
                     count += len(v)
                 elif v is True or (isinstance(v, str) and v.strip()) or (isinstance(v, dict) and bool(v)):
                     count += 1
-            elif kl in (
-                "tool_name", "toolname", "tool_use_id", "tooluseid",
-                "tool_output", "tooloutput", "tool_response", "toolresponse",
-                "call_id", "callid", "tool_call_id", "toolcallid",
-                "function_name", "functionname",
-            ):
+            elif kl in _TOOL_SCALAR_KEYS_LOWER:
                 if (isinstance(v, str) and v.strip()) or (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, (dict, list)) and bool(v)):
                     count += 1
-            elif kl in (
-                "tool_calls", "toolcalls", "function_calls", "functioncalls",
-                "tool_results", "toolresults", "tool_outputs", "tooloutputs",
-                "function_responses", "functionresponses", "tool_uses", "tooluses",
-                "tool_invocations", "toolinvocations", "mcp_calls", "mcpcalls",
-                "mcp_results", "mcpresults",
-            ) and v:
+            elif kl in _TOOL_LIST_KEYS_LOWER and v:
                 count += len(v) if isinstance(v, list) else 1
-            elif kl in (
-                "tool_call", "toolcall", "tool_use", "tooluse", "tool_result", "toolresult",
-                "tool_request", "toolrequest", "tool_invocation", "toolinvocation",
-                "functioncall", "function_call",
-                "functionresponse", "function_response", "function_result", "functionresult",
-                "mcp_call", "mcpcall", "mcp_result", "mcpresult",
-            ) and v:
+            elif kl in _TOOL_NESTED_KEYS_LOWER and v:
                 count += 1
             elif isinstance(v, (dict, list)):
                 count += _count_transcript_tool_events(v)
@@ -81,27 +82,15 @@ def _count_transcript_tool_events(node: Any) -> int:
 
 def verify_worker_transcript(transcript_path: Path) -> tuple[bool, int]:
     """Verify worker transcript exists, is valid non-empty UTF-8 JSONL, and has zero tool calls."""
-    p = Path(transcript_path)
-    if not p.is_file():
-        return False, 0
-    try:
-        raw = p.read_bytes().decode("utf-8-sig")
-    except (OSError, UnicodeDecodeError):
-        return False, 0
-    if not raw.strip():
+    ok, records = read_jsonl_records(transcript_path)
+    if not ok:
         return False, 0
     read_file_count = 0
-    for line in re.split(r"\r\n|\n|\r", raw):
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError:
-            return False, read_file_count
-        if not isinstance(obj, dict):
-            return False, read_file_count
-        read_file_count += _count_transcript_tool_events(obj)
+    for obj in records:
+        events = _count_transcript_tool_events(obj)
+        if events == 0:
+            events = len(extract_tool_calls_from_record(obj))
+        read_file_count += events
     return (read_file_count == 0), read_file_count
 
 

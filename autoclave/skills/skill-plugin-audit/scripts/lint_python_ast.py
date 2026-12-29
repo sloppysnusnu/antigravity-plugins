@@ -761,6 +761,74 @@ def _unwrap_globals_sym(state: _ScopeState, key: str) -> tuple[str, str, str | N
     return None
 
 
+class _BoundSym(ast.AST):
+    """Synthetic AST leaf holding a snapshotted `(module, attr)` symbol binding."""
+
+    _fields = ()
+
+    def __init__(self, sym: tuple[str, str]) -> None:
+        super().__init__()
+        self.sym = sym
+
+
+def _shadow_names(state: _ScopeState, names: list[str]) -> None:
+    """Clear enclosing bindings and mark `names` as shadowed in `state`."""
+    for name in names:
+        state.consts.pop(name, None)
+        state.dicts.pop(name, None)
+        state.syms.pop(name, None)
+        state.mods.pop(name, None)
+        state.shadowed.add(name)
+
+
+def _iter_target_names(node: ast.AST) -> list[str]:
+    """Collect bound variable names from an assignment/comprehension target AST."""
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in node.elts:
+            out.extend(_iter_target_names(elt))
+        return out
+    if isinstance(node, ast.Starred):
+        return _iter_target_names(node.value)
+    return []
+
+
+def _snapshot_dict_value_node(state: _ScopeState, val_node: ast.AST) -> ast.AST:
+    """Snapshot a Name/Attribute/Call RHS so later rebinding cannot erase tracked dict entries."""
+    v = val_node
+    while isinstance(v, ast.NamedExpr):
+        v = v.value
+    if isinstance(v, (ast.Name, ast.Attribute)):
+        _, _, rhs_sym, _ = _compute_name_binding(state, "", v)
+        if rhs_sym is not None:
+            return _BoundSym(rhs_sym)
+    elif isinstance(v, ast.Call):
+        rm, ra, bare = _resolve_call_target(state, v)
+        if bare:
+            return _BoundSym(("builtins", bare))
+        if rm and ra:
+            return _BoundSym((rm, ra))
+    if isinstance(v, ast.Name) and v.id in state.consts and len(state.consts[v.id]) == 1:
+        return ast.Constant(value=state.consts[v.id][0])
+    return val_node
+
+
+def _collect_comp_walrus_targets(node: ast.AST) -> set[str]:
+    """Collect PEP 572 NamedExpr target names that leak out of a comprehension scope."""
+    out: set[str] = set()
+    stack = list(ast.iter_child_nodes(node))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(cur, ast.NamedExpr) and isinstance(cur.target, ast.Name):
+            out.add(cur.target.id)
+        stack.extend(ast.iter_child_nodes(cur))
+    return out
+
+
 def _resolve_dict_callable_sym(state: _ScopeState, dict_node: ast.AST, key: str) -> tuple[str, str] | None:
     """Resolve `d[key]` or `d.get(key)` when `d` is a tracked dict storing function/method references."""
     if not (isinstance(dict_node, ast.Name) and dict_node.id in state.dicts):
@@ -770,7 +838,9 @@ def _resolve_dict_callable_sym(state: _ScopeState, dict_node: ast.AST, key: str)
         while isinstance(val, ast.NamedExpr):
             val = val.value
         cand: tuple[str, str] | None = None
-        if isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
+        if isinstance(val, _BoundSym):
+            cand = val.sym
+        elif isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
             m_name = state.mods.get(val.value.id, val.value.id)
             if m_name == "__builtins__":
                 m_name = "builtins"
@@ -1047,6 +1117,8 @@ def _compute_name_binding(state: _ScopeState, tgt_id: str, val_node: ast.AST) ->
             and "__builtins__" in _eval_str_exprs(state, val_node.args[0])
         ):
             new_mod = "builtins"
+    if isinstance(val_node, _BoundSym):
+        return None, None, val_node.sym, None
     if isinstance(val_node, ast.Attribute) and _is_sys_modules_attr(state, val_node):
         new_mod = "__sys_modules__"
     if isinstance(val_node, ast.Subscript):
@@ -1122,15 +1194,29 @@ def _assign_single(state: _ScopeState, tgt: ast.AST, val_node: ast.AST) -> None:
         and isinstance(val_node, (ast.Tuple, ast.List))
         and len(tgt.elts) == len(val_node.elts)
     ):
-        pending: list[tuple[ast.AST, ast.AST, _Binding | None]] = []
+        pending: list[tuple[ast.AST, ast.AST, _Binding | None, tuple[str, list[str], ast.AST] | None]] = []
         for sub_t, sub_v in zip(tgt.elts, val_node.elts):
             if isinstance(sub_t, ast.Name):
-                pending.append((sub_t, sub_v, _compute_name_binding(state, sub_t.id, sub_v)))
+                pending.append((sub_t, sub_v, _compute_name_binding(state, sub_t.id, sub_v), None))
+            elif (
+                isinstance(sub_t, ast.Subscript)
+                and isinstance(sub_t.value, ast.Name)
+                and sub_t.value.id in state.dicts
+            ):
+                k_cands = _eval_str_exprs(state, sub_t.slice)
+                snap_v = _snapshot_dict_value_node(state, sub_v) if k_cands else sub_v
+                pending.append((sub_t, sub_v, None, (sub_t.value.id, k_cands, snap_v)))
             else:
-                pending.append((sub_t, sub_v, None))
-        for sub_t, sub_v, bnd in pending:
+                pending.append((sub_t, sub_v, None, None))
+        for sub_t, sub_v, bnd, sub_snap in pending:
             if isinstance(sub_t, ast.Name) and bnd is not None:
                 _apply_name_binding(state, sub_t.id, bnd)
+            elif sub_snap is not None:
+                dict_id, k_cands, snap_v = sub_snap
+                if k_cands:
+                    state.dicts[dict_id] = state.dicts[dict_id] + [
+                        ast.Dict(keys=[ast.Constant(value=kc) for kc in k_cands], values=[snap_v for _ in k_cands])
+                    ]
             else:
                 _assign_single(state, sub_t, sub_v)
         return
@@ -1140,8 +1226,9 @@ def _assign_single(state: _ScopeState, tgt: ast.AST, val_node: ast.AST) -> None:
         if isinstance(tgt.value, ast.Name) and tgt.value.id in state.dicts:
             k_cands = _eval_str_exprs(state, tgt.slice)
             if k_cands:
+                snap_val = _snapshot_dict_value_node(state, val_node)
                 state.dicts[tgt.value.id] = state.dicts[tgt.value.id] + [
-                    ast.Dict(keys=[ast.Constant(value=kc) for kc in k_cands], values=[val_node for _ in k_cands])
+                    ast.Dict(keys=[ast.Constant(value=kc) for kc in k_cands], values=[snap_val for _ in k_cands])
                 ]
         elif _resolve_dict_container_mod(state, tgt.value) == "__globals__" or _is_sys_modules_attr(state, tgt.value):
             k_cands = _eval_str_exprs(state, tgt.slice)
@@ -1212,7 +1299,10 @@ def _apply_dict_method_mutation(state: _ScopeState, node: ast.Call, fn: ast.AST)
         extra_dicts: list[ast.AST] = []
         if node.args:
             a0 = node.args[0]
-            if isinstance(a0, (ast.Dict, ast.Call, ast.Name)) or (
+            if isinstance(a0, ast.Dict):
+                snap_vs = [_snapshot_dict_value_node(state, v) for v in a0.values]
+                extra_dicts.append(ast.Dict(keys=list(a0.keys), values=snap_vs))
+            elif isinstance(a0, (ast.Call, ast.Name)) or (
                 isinstance(a0, ast.BinOp) and isinstance(a0.op, ast.BitOr)
             ):
                 extra_dicts.append(a0)
@@ -1221,22 +1311,28 @@ def _apply_dict_method_mutation(state: _ScopeState, node: ast.Call, fn: ast.AST)
                 vs: list[ast.expr] = []
                 for elt in a0.elts:
                     if isinstance(elt, (ast.Tuple, ast.List)) and len(elt.elts) == 2:
+                        snap_v = _snapshot_dict_value_node(state, elt.elts[1])
                         for kc in _eval_str_exprs(state, elt.elts[0]):
                             ks.append(ast.Constant(value=kc))
-                            vs.append(elt.elts[1])
+                            vs.append(snap_v)
                 if ks:
                     extra_dicts.append(ast.Dict(keys=ks, values=vs))
         if node.keywords:
+            snapped_kws = [
+                ast.keyword(arg=kw.arg, value=_snapshot_dict_value_node(state, kw.value))
+                for kw in node.keywords
+            ]
             extra_dicts.append(
-                ast.Call(func=ast.Name(id="dict", ctx=ast.Load()), args=[], keywords=list(node.keywords))
+                ast.Call(func=ast.Name(id="dict", ctx=ast.Load()), args=[], keywords=snapped_kws)
             )
         if extra_dicts:
             state.dicts[fn.value.id] = state.dicts[fn.value.id] + extra_dicts
     elif fn.attr == "setdefault" and len(node.args) >= 2:
         sd_ks = _eval_str_exprs(state, node.args[0])
         if sd_ks:
+            snap_val = _snapshot_dict_value_node(state, node.args[1])
             state.dicts[fn.value.id] = state.dicts[fn.value.id] + [
-                ast.Dict(keys=[ast.Constant(value=kc) for kc in sd_ks], values=[node.args[1] for _ in sd_ks])
+                ast.Dict(keys=[ast.Constant(value=kc) for kc in sd_ks], values=[snap_val for _ in sd_ks])
             ]
 
 
@@ -1390,13 +1486,7 @@ class _PythonSinkAnalyzer:
             param_names.append(node.args.vararg.arg)
         if node.args.kwarg:
             param_names.append(node.args.kwarg.arg)
-        for pname in param_names:
-            fn_state.consts.pop(pname, None)
-            fn_state.dicts.pop(pname, None)
-            fn_state.syms.pop(pname, None)
-            fn_state.mods.pop(pname, None)
-            if pname in _BUILTIN_SINK_NAMES or pname in _KNOWN_MOD_NAMES:
-                fn_state.shadowed.add(pname)
+        _shadow_names(fn_state, param_names)
         deferred_fns.append((node.body, fn_state))
 
     def _scan_class_def(
@@ -1482,6 +1572,48 @@ class _PythonSinkAnalyzer:
         if isinstance(node, ast.ClassDef):
             self._scan_class_def(node, state, deferred_fns)
             return
+        if isinstance(node, ast.Lambda):
+            for d in node.args.defaults:
+                self._scan_node(d, state, deferred_fns)
+            for kd in node.args.kw_defaults:
+                if kd is not None:
+                    self._scan_node(kd, state, deferred_fns)
+            lam_state = state.copy()
+            param_names = [a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
+            if node.args.vararg:
+                param_names.append(node.args.vararg.arg)
+            if node.args.kwarg:
+                param_names.append(node.args.kwarg.arg)
+            _shadow_names(lam_state, param_names)
+            self._scan_node(node.body, lam_state, deferred_fns)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_state = state.copy()
+            target_names: list[str] = []
+            for gi, gen in enumerate(node.generators):
+                iter_state = state if gi == 0 else comp_state
+                self._scan_node(gen.iter, iter_state, deferred_fns)
+                target_names.extend(_iter_target_names(gen.target))
+                _shadow_names(comp_state, target_names)
+                for if_expr in gen.ifs:
+                    self._scan_node(if_expr, comp_state, deferred_fns)
+            if isinstance(node, ast.DictComp):
+                self._scan_node(node.key, comp_state, deferred_fns)
+                self._scan_node(node.value, comp_state, deferred_fns)
+            else:
+                self._scan_node(node.elt, comp_state, deferred_fns)
+            for wt in _collect_comp_walrus_targets(node):
+                _apply_name_binding(
+                    state,
+                    wt,
+                    (
+                        list(comp_state.consts[wt]) if wt in comp_state.consts else None,
+                        list(comp_state.dicts[wt]) if wt in comp_state.dicts else None,
+                        comp_state.syms.get(wt),
+                        comp_state.mods.get(wt),
+                    ),
+                )
+            return
         if isinstance(node, ast.Call):
             fn = node.func
             while isinstance(fn, ast.NamedExpr):
@@ -1543,9 +1675,23 @@ class _PythonSinkAnalyzer:
         # clear stale entries on non-literal reassignment so old values don't leak.
         if isinstance(node, ast.Assign):
             lineno = getattr(node, "lineno", 0)
-            for tgt in node.targets:
-                _check_ssl_attr_assign(state, tgt, node.value, lineno, self.sinks)
-                _assign_single(state, tgt, node.value)
+            if len(node.targets) > 1:
+                pending: list[tuple[ast.AST, _Binding | None]] = []
+                for tgt in node.targets:
+                    _check_ssl_attr_assign(state, tgt, node.value, lineno, self.sinks)
+                    if isinstance(tgt, ast.Name):
+                        pending.append((tgt, _compute_name_binding(state, tgt.id, node.value)))
+                    else:
+                        pending.append((tgt, None))
+                for tgt, bnd in pending:
+                    if isinstance(tgt, ast.Name) and bnd is not None:
+                        _apply_name_binding(state, tgt.id, bnd)
+                    else:
+                        _assign_single(state, tgt, node.value)
+            else:
+                for tgt in node.targets:
+                    _check_ssl_attr_assign(state, tgt, node.value, lineno, self.sinks)
+                    _assign_single(state, tgt, node.value)
         elif isinstance(node, ast.AugAssign):
             self._scan_aug_assign(node, state)
         elif isinstance(node, ast.AnnAssign) and node.value is not None:

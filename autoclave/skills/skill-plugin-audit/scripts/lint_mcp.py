@@ -514,7 +514,7 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                     is_shell_exec = True
                     payload = " ".join(rest[i + 1 :])
                     break
-                m_att = re.match(r"^-[a-z]*c(.+)$", tu)
+                m_att = re.match(r"^-[a-z]*c(.+)$", tu, flags=re.S)
                 if m_att:
                     is_shell_exec = True
                     att_p = _unquote_shell_token(m_att.group(1).strip())
@@ -533,7 +533,7 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                     is_shell_exec = True
                     payload = " ".join(rest[i + 1 :])
                     break
-                m_ps = re.match(r"""^[-/](?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)(?:\s+|[:=]|(?=["']))(.+)$""", tu, flags=re.I)
+                m_ps = re.match(r"""^[-/](?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)(?:\s+|[:=]|(?=["']))(.+)$""", tu, flags=re.I | re.S)
                 if m_ps:
                     is_shell_exec = True
                     ps_p = _unquote_shell_token(m_ps.group(1).strip())

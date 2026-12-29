@@ -1672,6 +1672,48 @@ class TestVerifyAndAdherence(unittest.TestCase):
         )
         self.assertTrue(any("contaminated_paths" in e for e in errs), errs)
 
+    def test_harden_r6_transcript_output_exclusions_and_null_args_fallthrough(self) -> None:
+        from lib import transcript
+
+        for ev in ("tool_output", "function_output", "mcp_result", "mcp_response"):
+            self.assertEqual(
+                transcript.extract_tool_calls_from_record({"type": ev, "tool_name": "bash", "output": "ok"}),
+                [],
+                ev,
+            )
+        self.assertEqual(
+            transcript.extract_single_tool_entry(
+                {"function": {"name": "Read", "arguments": None, "args": {"path": "a.txt"}}}
+            ),
+            ("Read", {"path": "a.txt"}),
+        )
+        for lbl in ("function_output", "functionOutput", "mcp_response", "mcpResponse"):
+            self.assertTrue(transcript.is_tool_event_label(lbl), lbl)
+
+    def test_harden_r7_verify_ext_paths_adherence_skill_read_and_sarif_newline(self) -> None:
+        from pathlib import Path
+        import adherence
+        import sarif
+        import verify
+
+        sdir = Path(r"C:\Users\Admin\.agents\skills\demo-skill")
+        pdir = Path(r"C:\Users\Admin\.gemini\config\plugins\my-plug")
+        sib = pdir / "skills" / "other"
+        for target in (
+            r"\\?\C:\Users\Admin\.agents\skills\demo-skill\SKILL.md",
+            "//?/C:/Users/Admin/.agents/skills/demo-skill/SKILL.md",
+            r"path:\\?\C:\Users\Admin\.agents\skills\demo-skill\SKILL.md",
+            r"file:\\?\C:\Users\Admin\.agents\skills\demo-skill\SKILL.md",
+        ):
+            self.assertTrue(
+                verify._finding_targets_skill(
+                    target, "demo-skill", "my-plug", skill_name="demo-skill", skill_dir=sdir, plugin_dir=pdir, sibling_dirs=[sib]
+                ),
+                target,
+            )
+
+        self.assertEqual(sarif._path_to_sarif_uri("C:\\Users\\Admin\\a\nb.py"), "file:///C:/Users/Admin/a%0Ab.py")
+
 
 if __name__ == "__main__":
     unittest.main()

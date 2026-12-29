@@ -79,6 +79,394 @@ def _author_text(author: Any) -> str:
     return ""
 
 
+def _scan_skills_root(
+    root: Path,
+    ownership: str,
+    enabled: bool,
+    plugin_name: str | None,
+    skills: list[dict[str, Any]],
+    budget_entries: list[dict[str, Any]],
+    stray_items: list[str],
+    seen_slugs: set[str],
+    seen_skill_dirs: set[str],
+    token_mode: str,
+    harness: str = "antigravity",
+) -> int:
+    if is_link_or_junction(root) or not root.is_dir():
+        return 0
+
+    def make_slug(base: str, prefix: str | None) -> str:
+        cand = f"{prefix}--{base}" if prefix else base
+        if cand not in seen_slugs:
+            seen_slugs.add(cand)
+            return cand
+        idx = 2
+        while f"{cand}-{idx}" in seen_slugs:
+            idx += 1
+        seen_slugs.add(f"{cand}-{idx}")
+        return f"{cand}-{idx}"
+
+    count = 0
+    top_skill_md = root / "SKILL.md"
+    has_top_level = (
+        plugin_name is not None
+        and not is_link_or_junction(top_skill_md)
+        and top_skill_md.is_file()
+    )
+    if has_top_level:
+        raw = top_skill_md.read_text(encoding="utf-8-sig", errors="replace")
+        fm_name, fm_desc, fm_len = parse_frontmatter(raw)
+        body_text = raw[fm_len:]
+        slug = make_slug(fm_name or plugin_name, plugin_name)
+        skills.append(
+            {
+                "slug": slug,
+                "name": fm_name or plugin_name,
+                "folder": "skills",
+                "path": str(top_skill_md),
+                "ownership": ownership,
+                "enabled": enabled,
+                "plugin": plugin_name,
+                "harness": harness,
+                "top_level": True,
+            }
+        )
+        fm_text = f"{fm_name or plugin_name}: {fm_desc}"
+        budget_entries.append(
+            {
+                "slug": slug,
+                "kind": "skill",
+                "ownership": ownership,
+                "enabled": enabled,
+                "harness": harness,
+                "frontmatter": text_metrics(fm_text, token_mode=token_mode),
+                "body": text_metrics(body_text, token_mode=token_mode),
+            }
+        )
+        count += 1
+
+    for item in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if has_top_level and item == top_skill_md:
+            continue
+        if item.is_file():
+            stray_items.append(str(item))
+            continue
+        if is_link_or_junction(item):
+            try:
+                resolved_item = item.resolve(strict=True)
+            except (OSError, RuntimeError):
+                stray_items.append(str(item))
+                continue
+            if not resolved_item.is_dir():
+                stray_items.append(str(item))
+                continue
+        else:
+            if not item.is_dir():
+                continue
+            try:
+                resolved_item = item.resolve(strict=True)
+            except (OSError, RuntimeError):
+                stray_items.append(str(item))
+                continue
+        dir_key = os.path.normcase(str(resolved_item))
+        if dir_key in seen_skill_dirs:
+            continue
+        resolved_skill_md = resolved_item / "SKILL.md"
+        if is_link_or_junction(resolved_skill_md) or not resolved_skill_md.is_file():
+            if has_top_level and not is_link_or_junction(item) and item.name.lower() in SKILL_COMPANION_DIRS:
+                continue
+            stray_items.append(str(item))
+            continue
+        seen_skill_dirs.add(dir_key)
+        skill_md = item / "SKILL.md"
+        raw = resolved_skill_md.read_text(encoding="utf-8-sig", errors="replace")
+        fm_name, fm_desc, fm_len = parse_frontmatter(raw)
+        body_text = raw[fm_len:]
+        slug = make_slug(item.name, plugin_name)
+        skills.append(
+            {
+                "slug": slug,
+                "name": fm_name or item.name,
+                "folder": item.name,
+                "path": str(skill_md),
+                "ownership": ownership,
+                "enabled": enabled,
+                "plugin": plugin_name,
+                "harness": harness,
+            }
+        )
+        fm_text = f"{fm_name or item.name}: {fm_desc}"
+        budget_entries.append(
+            {
+                "slug": slug,
+                "kind": "skill",
+                "ownership": ownership,
+                "enabled": enabled,
+                "harness": harness,
+                "frontmatter": text_metrics(fm_text, token_mode=token_mode),
+                "body": text_metrics(body_text, token_mode=token_mode),
+            }
+        )
+        count += 1
+    return count
+
+
+def _scan_plugins_root(
+    root: Path,
+    harness: str,
+    cfg_plugins: dict[str, Any],
+    owners: list[str],
+    skills: list[dict[str, Any]],
+    plugins: list[dict[str, Any]],
+    plugin_errors: list[dict[str, str]],
+    stray_items: list[str],
+    budget_entries: list[dict[str, Any]],
+    seen_slugs: set[str],
+    seen_skill_dirs: set[str],
+    token_mode: str,
+    use_cfg_plugins: bool = False,
+) -> set[str]:
+    found_names: set[str] = set()
+    if not root.is_dir() or is_link_or_junction(root):
+        return found_names
+    for pdir in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if is_link_or_junction(pdir) or not pdir.is_dir():
+            stray_items.append(str(pdir))
+            continue
+        pname = pdir.name
+        found_names.add(pname)
+        p_cfg = cfg_plugins.get(pname, {}) if (use_cfg_plugins and isinstance(cfg_plugins.get(pname), dict)) else {}
+
+        pmeta: dict[str, Any] = {}
+        parse_err: str | None = None
+        pj = pdir / "plugin.json"
+        if pj.is_file() and not is_link_or_junction(pj):
+            try:
+                pmeta = read_jsonc_object(pj)
+            except Exception as exc:
+                parse_err = str(exc)
+                print(f"ERROR: malformed plugin.json in {pj}: {exc}", file=sys.stderr)
+                plugin_errors.append({"plugin": pname, "path": str(pj), "error": parse_err})
+
+        if isinstance(p_cfg.get("enabled"), bool):
+            enabled = p_cfg["enabled"]
+        else:
+            enabled = not bool(pmeta.get("disabled", False))
+
+        if "installedFrom" in p_cfg:
+            ownership = "MARKETPLACE"
+        elif parse_err is not None:
+            ownership = "UNKNOWN"
+        else:
+            ownership = "OWNED"
+            atext = _author_text(pmeta.get("author"))
+            if atext:
+                alower = atext.lower()
+                if not any(re.search(rf"(?<![a-z0-9_]){re.escape(o)}(?![a-z0-9_])", alower) for o in owners):
+                    ownership = "THIRD_PARTY_LOCAL"
+
+        scount = _scan_skills_root(
+            pdir / "skills",
+            ownership,
+            enabled,
+            pname,
+            skills,
+            budget_entries,
+            stray_items,
+            seen_slugs,
+            seen_skill_dirs,
+            token_mode,
+            harness=harness,
+        )
+        rules_dir = pdir / "rules"
+        if rules_dir.is_dir() and not is_link_or_junction(rules_dir):
+            for rf in sorted(
+                [p for p in rules_dir.iterdir() if p.suffix.lower() in (".md", ".mdc")],
+                key=lambda p: p.name.lower(),
+            ):
+                if is_link_or_junction(rf) or not rf.is_file():
+                    continue
+                raw = rf.read_text(encoding="utf-8-sig", errors="replace")
+                m = text_metrics(raw, token_mode=token_mode)
+                rf_map, _, _ = parse_frontmatter_mapping(raw)
+                is_always_on = (
+                    rf.name.upper() in ("AGENTS.MD", "GEMINI.MD", "CLAUDE.MD")
+                    or rf_map.get("trigger") == "always_on"
+                    or str(rf_map.get("alwaysApply", "")).strip().lower() == "true"
+                )
+                rkind = "always_on_rule" if is_always_on else "conditional_rule"
+                budget_entries.append(
+                    {
+                        "slug": f"rule--{pname}--{rf.stem}",
+                        "kind": rkind,
+                        "ownership": ownership,
+                        "enabled": enabled,
+                        "harness": harness,
+                        "frontmatter": m,
+                        "body": m,
+                    }
+                )
+        p_entry: dict[str, Any] = {
+            "name": pname,
+            "path": str(pdir),
+            "ownership": ownership,
+            "enabled": enabled,
+            "skill_count": scount,
+            "harness": harness,
+        }
+        m_name = pmeta.get("name")
+        if isinstance(m_name, str) and m_name.strip() and m_name.strip() != pname:
+            p_entry["manifest_name"] = m_name.strip()
+        if parse_err:
+            p_entry["parse_error"] = parse_err
+        plugins.append(p_entry)
+    return found_names
+
+
+def _scan_rules_dir(
+    rules_root: Path,
+    slug_prefix: str,
+    harness: str,
+    budget_entries: list[dict[str, Any]],
+    token_mode: str,
+    extensions: tuple[str, ...] = (".md",),
+) -> None:
+    if not rules_root.is_dir() or is_link_or_junction(rules_root):
+        return
+    for rf in sorted(
+        [p for p in rules_root.iterdir() if p.suffix.lower() in extensions],
+        key=lambda p: p.name.lower(),
+    ):
+        if is_link_or_junction(rf) or not rf.is_file():
+            continue
+        raw = rf.read_text(encoding="utf-8-sig", errors="replace")
+        m = text_metrics(raw, token_mode=token_mode)
+        rf_map, _, _ = parse_frontmatter_mapping(raw)
+        is_always_on = (
+            rf_map.get("trigger") == "always_on"
+            or str(rf_map.get("alwaysApply", "")).strip().lower() == "true"
+        )
+        rkind = "always_on_rule" if is_always_on else "conditional_rule"
+        budget_entries.append(
+            {
+                "slug": f"{slug_prefix}--{rf.stem}",
+                "kind": rkind,
+                "ownership": "OWNED",
+                "enabled": True,
+                "harness": harness,
+                "frontmatter": m,
+                "body": m,
+            }
+        )
+
+
+def _scan_always_on_files(
+    roots: dict[str, Path],
+    keys: tuple[str, ...],
+    harness: str,
+    budget_entries: list[dict[str, Any]],
+    token_mode: str,
+) -> None:
+    for key in keys:
+        if key in roots and roots[key].is_file() and not is_link_or_junction(roots[key]):
+            raw = roots[key].read_text(encoding="utf-8-sig", errors="replace")
+            m = text_metrics(raw, token_mode=token_mode)
+            budget_entries.append(
+                {
+                    "slug": key,
+                    "kind": "always_on_rule",
+                    "ownership": "OWNED",
+                    "enabled": True,
+                    "harness": harness,
+                    "frontmatter": m,
+                    "body": m,
+                }
+            )
+
+
+def _scan_mcp_json_file(
+    mcp_path: Path,
+    slug: str,
+    harness: str,
+    budget_entries: list[dict[str, Any]],
+    token_mode: str,
+) -> None:
+    if not mcp_path.is_file() or is_link_or_junction(mcp_path):
+        return
+    raw = mcp_path.read_text(encoding="utf-8-sig", errors="replace")
+    metrics = text_metrics(raw, token_mode=token_mode)
+    tool_count = 0
+    try:
+        parsed_mcp = json.loads(raw)
+        if isinstance(parsed_mcp, dict) and isinstance(parsed_mcp.get("mcpServers"), dict):
+            tool_count = len(parsed_mcp["mcpServers"])
+    except Exception:
+        tool_count = 0
+    budget_entries.append(
+        {
+            "slug": slug,
+            "kind": "mcp_schema",
+            "ownership": "OWNED",
+            "enabled": True,
+            "harness": harness,
+            "tool_count": tool_count,
+            "frontmatter": metrics,
+            "body": metrics,
+        }
+    )
+
+
+def _scan_agy_mcp_dir(
+    mcp_dir: Path,
+    plugins: list[dict[str, Any]],
+    budget_entries: list[dict[str, Any]],
+    token_mode: str,
+) -> None:
+    prefix_pairs: list[tuple[str, dict[str, Any]]] = []
+    for p in plugins:
+        prefix_pairs.append((p["name"], p))
+        m_name = p.get("manifest_name")
+        if isinstance(m_name, str) and m_name:
+            prefix_pairs.append((m_name, p))
+    prefix_pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
+    if not mcp_dir.is_dir() or is_link_or_junction(mcp_dir):
+        return
+    for sdir in sorted(mcp_dir.iterdir(), key=lambda p: p.name.lower()):
+        if is_link_or_junction(sdir) or not sdir.is_dir():
+            continue
+        mcp_ownership = "OWNED"
+        mcp_enabled = True
+        for prefix, p in prefix_pairs:
+            if sdir.name.startswith(f"{prefix}_"):
+                mcp_ownership = p["ownership"]
+                mcp_enabled = p["enabled"]
+                break
+        parts: list[str] = []
+        tool_count = 0
+        for tf in sorted(sdir.glob("*.json"), key=lambda p: p.name.lower()):
+            if is_link_or_junction(tf) or not tf.is_file():
+                continue
+            parts.append(tf.read_text(encoding="utf-8-sig", errors="replace"))
+            tool_count += 1
+        inst = sdir / "instructions.md"
+        if inst.is_file() and not is_link_or_junction(inst):
+            parts.append(inst.read_text(encoding="utf-8-sig", errors="replace"))
+        combined = "\n".join(parts)
+        metrics = text_metrics(combined, token_mode=token_mode)
+        budget_entries.append(
+            {
+                "slug": f"mcp--{sdir.name}",
+                "kind": "mcp_schema",
+                "ownership": mcp_ownership,
+                "enabled": mcp_enabled,
+                "harness": "antigravity",
+                "tool_count": tool_count,
+                "frontmatter": metrics,
+                "body": metrics,
+            }
+        )
+
+
 def scan_inventory(
     home: Path,
     owners: list[str],
@@ -110,435 +498,91 @@ def scan_inventory(
     seen_slugs: set[str] = set()
     seen_skill_dirs: set[str] = set()
 
-    def make_slug(base: str, prefix: str | None) -> str:
-        cand = f"{prefix}--{base}" if prefix else base
-        if cand not in seen_slugs:
-            seen_slugs.add(cand)
-            return cand
-        idx = 2
-        while f"{cand}-{idx}" in seen_slugs:
-            idx += 1
-        seen_slugs.add(f"{cand}-{idx}")
-        return f"{cand}-{idx}"
-
-    def scan_skills_root(
-        root: Path,
-        ownership: str,
-        enabled: bool,
-        plugin_name: str | None,
-        harness: str = "antigravity",
-    ) -> int:
-        if is_link_or_junction(root) or not root.is_dir():
-            return 0
-        count = 0
-        top_skill_md = root / "SKILL.md"
-        has_top_level = (
-            plugin_name is not None
-            and not is_link_or_junction(top_skill_md)
-            and top_skill_md.is_file()
-        )
-        if has_top_level:
-            raw = top_skill_md.read_text(encoding="utf-8-sig", errors="replace")
-            fm_name, fm_desc, fm_len = parse_frontmatter(raw)
-            body_text = raw[fm_len:]
-            slug = make_slug(fm_name or plugin_name, plugin_name)
-            skills.append(
-                {
-                    "slug": slug,
-                    "name": fm_name or plugin_name,
-                    "folder": "skills",
-                    "path": str(top_skill_md),
-                    "ownership": ownership,
-                    "enabled": enabled,
-                    "plugin": plugin_name,
-                    "harness": harness,
-                    "top_level": True,
-                }
-            )
-            fm_text = f"{fm_name or plugin_name}: {fm_desc}"
-            budget_entries.append(
-                {
-                    "slug": slug,
-                    "kind": "skill",
-                    "ownership": ownership,
-                    "enabled": enabled,
-                    "harness": harness,
-                    "frontmatter": text_metrics(fm_text, token_mode=token_mode),
-                    "body": text_metrics(body_text, token_mode=token_mode),
-                }
-            )
-            count += 1
-
-        for item in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-            if has_top_level and item == top_skill_md:
-                continue
-            if item.is_file():
-                stray_items.append(str(item))
-                continue
-            if is_link_or_junction(item):
-                try:
-                    resolved_item = item.resolve(strict=True)
-                except (OSError, RuntimeError):
-                    stray_items.append(str(item))
-                    continue
-                if not resolved_item.is_dir():
-                    stray_items.append(str(item))
-                    continue
-            else:
-                if not item.is_dir():
-                    continue
-                try:
-                    resolved_item = item.resolve(strict=True)
-                except (OSError, RuntimeError):
-                    stray_items.append(str(item))
-                    continue
-            dir_key = os.path.normcase(str(resolved_item))
-            if dir_key in seen_skill_dirs:
-                continue
-            resolved_skill_md = resolved_item / "SKILL.md"
-            if is_link_or_junction(resolved_skill_md) or not resolved_skill_md.is_file():
-                if has_top_level and not is_link_or_junction(item) and item.name.lower() in SKILL_COMPANION_DIRS:
-                    continue
-                stray_items.append(str(item))
-                continue
-            seen_skill_dirs.add(dir_key)
-            skill_md = item / "SKILL.md"
-            raw = resolved_skill_md.read_text(encoding="utf-8-sig", errors="replace")
-            fm_name, fm_desc, fm_len = parse_frontmatter(raw)
-            body_text = raw[fm_len:]
-            slug = make_slug(item.name, plugin_name)
-            skills.append(
-                {
-                    "slug": slug,
-                    "name": fm_name or item.name,
-                    "folder": item.name,
-                    "path": str(skill_md),
-                    "ownership": ownership,
-                    "enabled": enabled,
-                    "plugin": plugin_name,
-                    "harness": harness,
-                }
-            )
-            fm_text = f"{fm_name or item.name}: {fm_desc}"
-            budget_entries.append(
-                {
-                    "slug": slug,
-                    "kind": "skill",
-                    "ownership": ownership,
-                    "enabled": enabled,
-                    "harness": harness,
-                    "frontmatter": text_metrics(fm_text, token_mode=token_mode),
-                    "body": text_metrics(body_text, token_mode=token_mode),
-                }
-            )
-            count += 1
-        return count
-
-    def scan_plugins_root(root: Path, harness: str, use_cfg_plugins: bool = False) -> set[str]:
-        found_names: set[str] = set()
-        if not root.is_dir() or is_link_or_junction(root):
-            return found_names
-        for pdir in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-            if is_link_or_junction(pdir) or not pdir.is_dir():
-                stray_items.append(str(pdir))
-                continue
-            pname = pdir.name
-            found_names.add(pname)
-            p_cfg = cfg_plugins.get(pname, {}) if (use_cfg_plugins and isinstance(cfg_plugins.get(pname), dict)) else {}
-
-            pmeta: dict[str, Any] = {}
-            parse_err: str | None = None
-            pj = pdir / "plugin.json"
-            if pj.is_file() and not is_link_or_junction(pj):
-                try:
-                    pmeta = read_jsonc_object(pj)
-                except Exception as exc:
-                    parse_err = str(exc)
-                    print(f"ERROR: malformed plugin.json in {pj}: {exc}", file=sys.stderr)
-                    plugin_errors.append({"plugin": pname, "path": str(pj), "error": parse_err})
-
-            if isinstance(p_cfg.get("enabled"), bool):
-                enabled = p_cfg["enabled"]
-            else:
-                enabled = not bool(pmeta.get("disabled", False))
-
-            if "installedFrom" in p_cfg:
-                ownership = "MARKETPLACE"
-            elif parse_err is not None:
-                ownership = "UNKNOWN"
-            else:
-                ownership = "OWNED"
-                atext = _author_text(pmeta.get("author"))
-                if atext:
-                    alower = atext.lower()
-                    if not any(re.search(rf"(?<![a-z0-9_]){re.escape(o)}(?![a-z0-9_])", alower) for o in owners):
-                        ownership = "THIRD_PARTY_LOCAL"
-
-            scount = scan_skills_root(pdir / "skills", ownership, enabled, pname, harness=harness)
-            rules_dir = pdir / "rules"
-            if rules_dir.is_dir() and not is_link_or_junction(rules_dir):
-                for rf in sorted(
-                    [p for p in rules_dir.iterdir() if p.suffix.lower() in (".md", ".mdc")],
-                    key=lambda p: p.name.lower(),
-                ):
-                    if is_link_or_junction(rf) or not rf.is_file():
-                        continue
-                    raw = rf.read_text(encoding="utf-8-sig", errors="replace")
-                    m = text_metrics(raw, token_mode=token_mode)
-                    rf_map, _, _ = parse_frontmatter_mapping(raw)
-                    is_always_on = (
-                        rf.name.upper() in ("AGENTS.MD", "GEMINI.MD", "CLAUDE.MD")
-                        or rf_map.get("trigger") == "always_on"
-                        or str(rf_map.get("alwaysApply", "")).strip().lower() == "true"
-                    )
-                    rkind = "always_on_rule" if is_always_on else "conditional_rule"
-                    budget_entries.append(
-                        {
-                            "slug": f"rule--{pname}--{rf.stem}",
-                            "kind": rkind,
-                            "ownership": ownership,
-                            "enabled": enabled,
-                            "harness": harness,
-                            "frontmatter": m,
-                            "body": m,
-                        }
-                    )
-            p_entry: dict[str, Any] = {
-                "name": pname,
-                "path": str(pdir),
-                "ownership": ownership,
-                "enabled": enabled,
-                "skill_count": scount,
-                "harness": harness,
-            }
-            m_name = pmeta.get("name")
-            if isinstance(m_name, str) and m_name.strip() and m_name.strip() != pname:
-                p_entry["manifest_name"] = m_name.strip()
-            if parse_err:
-                p_entry["parse_error"] = parse_err
-            plugins.append(p_entry)
-        return found_names
-
-    def scan_rules_dir(rules_root: Path, slug_prefix: str, harness: str, extensions: tuple[str, ...] = (".md",)) -> None:
-        if not rules_root.is_dir() or is_link_or_junction(rules_root):
-            return
-        for rf in sorted(
-            [p for p in rules_root.iterdir() if p.suffix.lower() in extensions],
-            key=lambda p: p.name.lower(),
-        ):
-            if is_link_or_junction(rf) or not rf.is_file():
-                continue
-            raw = rf.read_text(encoding="utf-8-sig", errors="replace")
-            m = text_metrics(raw, token_mode=token_mode)
-            rf_map, _, _ = parse_frontmatter_mapping(raw)
-            is_always_on = (
-                rf_map.get("trigger") == "always_on"
-                or str(rf_map.get("alwaysApply", "")).strip().lower() == "true"
-            )
-            rkind = "always_on_rule" if is_always_on else "conditional_rule"
-            budget_entries.append(
-                {
-                    "slug": f"{slug_prefix}--{rf.stem}",
-                    "kind": rkind,
-                    "ownership": "OWNED",
-                    "enabled": True,
-                    "harness": harness,
-                    "frontmatter": m,
-                    "body": m,
-                }
-            )
-
-    def scan_mcp_json_file(mcp_path: Path, slug: str, harness: str) -> None:
-        if not mcp_path.is_file() or is_link_or_junction(mcp_path):
-            return
-        raw = mcp_path.read_text(encoding="utf-8-sig", errors="replace")
-        metrics = text_metrics(raw, token_mode=token_mode)
-        tool_count = 0
-        try:
-            parsed_mcp = json.loads(raw)
-            if isinstance(parsed_mcp, dict) and isinstance(parsed_mcp.get("mcpServers"), dict):
-                tool_count = len(parsed_mcp["mcpServers"])
-        except Exception:
-            tool_count = 0
-        budget_entries.append(
-            {
-                "slug": slug,
-                "kind": "mcp_schema",
-                "ownership": "OWNED",
-                "enabled": True,
-                "harness": harness,
-                "tool_count": tool_count,
-                "frontmatter": metrics,
-                "body": metrics,
-            }
-        )
-
     # Antigravity roots
-    if "agents_skills" in roots:
-        scan_skills_root(roots["agents_skills"], "OWNED", True, None, harness="antigravity")
-    if "ws_agents_skills" in roots:
-        scan_skills_root(roots["ws_agents_skills"], "OWNED", True, None, harness="antigravity")
-    if "config_skills" in roots:
-        scan_skills_root(roots["config_skills"], "OWNED", True, None, harness="antigravity")
-    if "builtin_skills" in roots:
-        scan_skills_root(roots["builtin_skills"], "BUILTIN", True, None, harness="antigravity")
+    for key, ownership in (
+        ("agents_skills", "OWNED"),
+        ("ws_agents_skills", "OWNED"),
+        ("config_skills", "OWNED"),
+        ("builtin_skills", "BUILTIN"),
+    ):
+        if key in roots:
+            _scan_skills_root(
+                roots[key], ownership, True, None, skills, budget_entries,
+                stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="antigravity",
+            )
 
     plugin_dirs_on_disk: set[str] = set()
     if "config_plugins" in roots:
-        plugin_dirs_on_disk = scan_plugins_root(roots["config_plugins"], harness="antigravity", use_cfg_plugins=True)
-    if "agents_plugins" in roots:
-        scan_plugins_root(roots["agents_plugins"], harness="antigravity", use_cfg_plugins=False)
-    if "ws_agents_plugins" in roots:
-        scan_plugins_root(roots["ws_agents_plugins"], harness="antigravity", use_cfg_plugins=False)
-    if "ws_underscore_agents_plugins" in roots:
-        scan_plugins_root(roots["ws_underscore_agents_plugins"], harness="antigravity", use_cfg_plugins=False)
+        plugin_dirs_on_disk = _scan_plugins_root(
+            roots["config_plugins"], "antigravity", cfg_plugins, owners, skills, plugins,
+            plugin_errors, stray_items, budget_entries, seen_slugs, seen_skill_dirs,
+            token_mode, use_cfg_plugins=True,
+        )
+    for key in ("agents_plugins", "ws_agents_plugins", "ws_underscore_agents_plugins"):
+        if key in roots:
+            _scan_plugins_root(
+                roots[key], "antigravity", cfg_plugins, owners, skills, plugins,
+                plugin_errors, stray_items, budget_entries, seen_slugs, seen_skill_dirs,
+                token_mode, use_cfg_plugins=False,
+            )
 
     orphaned_keys = sorted(k for k in cfg_plugins.keys() if k not in plugin_dirs_on_disk) if "config_plugins" in roots else []
 
-    for key in ("gemini_md", "agents_md"):
-        if key in roots and roots[key].is_file() and not is_link_or_junction(roots[key]):
-            raw = roots[key].read_text(encoding="utf-8-sig", errors="replace")
-            m = text_metrics(raw, token_mode=token_mode)
-            budget_entries.append(
-                {
-                    "slug": key,
-                    "kind": "always_on_rule",
-                    "ownership": "OWNED",
-                    "enabled": True,
-                    "harness": "antigravity",
-                    "frontmatter": m,
-                    "body": m,
-                }
-            )
-    if "config_rules" in roots:
-        scan_rules_dir(roots["config_rules"], "rule", harness="antigravity", extensions=(".md",))
-    if "agents_rules" in roots:
-        scan_rules_dir(roots["agents_rules"], "rule", harness="antigravity", extensions=(".md",))
-    if "ws_agents_rules" in roots:
-        scan_rules_dir(roots["ws_agents_rules"], "rule--ws", harness="antigravity", extensions=(".md",))
-
-    prefix_pairs: list[tuple[str, dict[str, Any]]] = []
-    for p in plugins:
-        prefix_pairs.append((p["name"], p))
-        m_name = p.get("manifest_name")
-        if isinstance(m_name, str) and m_name:
-            prefix_pairs.append((m_name, p))
-    prefix_pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
-    if "agy_mcp_dir" in roots and roots["agy_mcp_dir"].is_dir() and not is_link_or_junction(roots["agy_mcp_dir"]):
-        for sdir in sorted(roots["agy_mcp_dir"].iterdir(), key=lambda p: p.name.lower()):
-            if is_link_or_junction(sdir) or not sdir.is_dir():
-                continue
-            mcp_ownership = "OWNED"
-            mcp_enabled = True
-            for prefix, p in prefix_pairs:
-                if sdir.name.startswith(f"{prefix}_"):
-                    mcp_ownership = p["ownership"]
-                    mcp_enabled = p["enabled"]
-                    break
-            parts: list[str] = []
-            tool_count = 0
-            for tf in sorted(sdir.glob("*.json"), key=lambda p: p.name.lower()):
-                if is_link_or_junction(tf) or not tf.is_file():
-                    continue
-                parts.append(tf.read_text(encoding="utf-8-sig", errors="replace"))
-                tool_count += 1
-            inst = sdir / "instructions.md"
-            if inst.is_file() and not is_link_or_junction(inst):
-                parts.append(inst.read_text(encoding="utf-8-sig", errors="replace"))
-            combined = "\n".join(parts)
-            metrics = text_metrics(combined, token_mode=token_mode)
-            budget_entries.append(
-                {
-                    "slug": f"mcp--{sdir.name}",
-                    "kind": "mcp_schema",
-                    "ownership": mcp_ownership,
-                    "enabled": mcp_enabled,
-                    "harness": "antigravity",
-                    "tool_count": tool_count,
-                    "frontmatter": metrics,
-                    "body": metrics,
-                }
-            )
+    _scan_always_on_files(roots, ("gemini_md", "agents_md"), "antigravity", budget_entries, token_mode)
+    for key, prefix in (("config_rules", "rule"), ("agents_rules", "rule"), ("ws_agents_rules", "rule--ws")):
+        if key in roots:
+            _scan_rules_dir(roots[key], prefix, "antigravity", budget_entries, token_mode, extensions=(".md",))
+    if "agy_mcp_dir" in roots:
+        _scan_agy_mcp_dir(roots["agy_mcp_dir"], plugins, budget_entries, token_mode)
 
     # Claude Code roots
-    if "claude_skills" in roots:
-        scan_skills_root(roots["claude_skills"], "OWNED", True, None, harness="claude-code")
-    if "ws_claude_skills" in roots:
-        scan_skills_root(roots["ws_claude_skills"], "OWNED", True, None, harness="claude-code")
-    if "claude_plugins" in roots:
-        scan_plugins_root(roots["claude_plugins"], harness="claude-code")
-    for key in ("claude_md", "ws_claude_md"):
-        if key in roots and roots[key].is_file() and not is_link_or_junction(roots[key]):
-            raw = roots[key].read_text(encoding="utf-8-sig", errors="replace")
-            m = text_metrics(raw, token_mode=token_mode)
-            budget_entries.append(
-                {
-                    "slug": key,
-                    "kind": "always_on_rule",
-                    "ownership": "OWNED",
-                    "enabled": True,
-                    "harness": "claude-code",
-                    "frontmatter": m,
-                    "body": m,
-                }
+    for key in ("claude_skills", "ws_claude_skills"):
+        if key in roots:
+            _scan_skills_root(
+                roots[key], "OWNED", True, None, skills, budget_entries,
+                stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="claude-code",
             )
+    if "claude_plugins" in roots:
+        _scan_plugins_root(
+            roots["claude_plugins"], "claude-code", cfg_plugins, owners, skills, plugins,
+            plugin_errors, stray_items, budget_entries, seen_slugs, seen_skill_dirs, token_mode,
+        )
+    _scan_always_on_files(roots, ("claude_md", "ws_claude_md"), "claude-code", budget_entries, token_mode)
     if "ws_claude_commands" in roots:
-        scan_rules_dir(roots["ws_claude_commands"], "cmd--claude-code", harness="claude-code", extensions=(".md",))
+        _scan_rules_dir(roots["ws_claude_commands"], "cmd--claude-code", "claude-code", budget_entries, token_mode, extensions=(".md",))
     if "ws_claude_mcp_json" in roots:
-        scan_mcp_json_file(roots["ws_claude_mcp_json"], "mcp--ws-claude", harness="claude-code")
+        _scan_mcp_json_file(roots["ws_claude_mcp_json"], "mcp--ws-claude", "claude-code", budget_entries, token_mode)
 
     # Cursor roots
-    if "cursor_skills" in roots:
-        scan_skills_root(roots["cursor_skills"], "OWNED", True, None, harness="cursor")
-    if "ws_cursor_skills" in roots:
-        scan_skills_root(roots["ws_cursor_skills"], "OWNED", True, None, harness="cursor")
-    if "cursor_rules" in roots:
-        scan_rules_dir(roots["cursor_rules"], "rule--cursor", harness="cursor", extensions=(".md", ".mdc"))
-    if "ws_cursor_rules" in roots:
-        scan_rules_dir(roots["ws_cursor_rules"], "rule--ws-cursor", harness="cursor", extensions=(".md", ".mdc"))
-    if "ws_cursorrules" in roots and roots["ws_cursorrules"].is_file() and not is_link_or_junction(roots["ws_cursorrules"]):
-        raw = roots["ws_cursorrules"].read_text(encoding="utf-8-sig", errors="replace")
-        m = text_metrics(raw, token_mode=token_mode)
-        budget_entries.append(
-            {
-                "slug": "ws_cursorrules",
-                "kind": "always_on_rule",
-                "ownership": "OWNED",
-                "enabled": True,
-                "harness": "cursor",
-                "frontmatter": m,
-                "body": m,
-            }
-        )
-    if "cursor_mcp_json" in roots:
-        scan_mcp_json_file(roots["cursor_mcp_json"], "mcp--cursor", harness="cursor")
-    if "ws_cursor_mcp_json" in roots:
-        scan_mcp_json_file(roots["ws_cursor_mcp_json"], "mcp--ws-cursor", harness="cursor")
+    for key in ("cursor_skills", "ws_cursor_skills"):
+        if key in roots:
+            _scan_skills_root(
+                roots[key], "OWNED", True, None, skills, budget_entries,
+                stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="cursor",
+            )
+    for key, prefix in (("cursor_rules", "rule--cursor"), ("ws_cursor_rules", "rule--ws-cursor")):
+        if key in roots:
+            _scan_rules_dir(roots[key], prefix, "cursor", budget_entries, token_mode, extensions=(".md", ".mdc"))
+    _scan_always_on_files(roots, ("ws_cursorrules",), "cursor", budget_entries, token_mode)
+    for key, slug in (("cursor_mcp_json", "mcp--cursor"), ("ws_cursor_mcp_json", "mcp--ws-cursor")):
+        if key in roots:
+            _scan_mcp_json_file(roots[key], slug, "cursor", budget_entries, token_mode)
 
     # Codex roots
-    if "codex_skills" in roots:
-        scan_skills_root(roots["codex_skills"], "OWNED", True, None, harness="codex")
-    if "ws_codex_skills" in roots:
-        scan_skills_root(roots["ws_codex_skills"], "OWNED", True, None, harness="codex")
-    for key in ("codex_agents_md", "ws_codex_agents_md"):
-        if key in roots and roots[key].is_file() and not is_link_or_junction(roots[key]):
-            raw = roots[key].read_text(encoding="utf-8-sig", errors="replace")
-            m = text_metrics(raw, token_mode=token_mode)
-            budget_entries.append(
-                {
-                    "slug": key,
-                    "kind": "always_on_rule",
-                    "ownership": "OWNED",
-                    "enabled": True,
-                    "harness": "codex",
-                    "frontmatter": m,
-                    "body": m,
-                }
+    for key in ("codex_skills", "ws_codex_skills"):
+        if key in roots:
+            _scan_skills_root(
+                roots[key], "OWNED", True, None, skills, budget_entries,
+                stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="codex",
             )
+    _scan_always_on_files(roots, ("codex_agents_md", "ws_codex_agents_md"), "codex", budget_entries, token_mode)
 
     # Gemini CLI roots
     if "gemini_extensions" in roots:
-        scan_plugins_root(roots["gemini_extensions"], harness="gemini-cli")
+        _scan_plugins_root(
+            roots["gemini_extensions"], "gemini-cli", cfg_plugins, owners, skills, plugins,
+            plugin_errors, stray_items, budget_entries, seen_slugs, seen_skill_dirs, token_mode,
+        )
 
     inv = {
         "os": platform.system(),

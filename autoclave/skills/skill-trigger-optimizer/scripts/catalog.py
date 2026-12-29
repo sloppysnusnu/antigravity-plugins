@@ -34,7 +34,7 @@ _NEG_TAIL_RE = re.compile(
     re.IGNORECASE,
 )
 _INSTEAD_TAIL_RE = re.compile(
-    r"(?:^|,|;|—|--|\.(?=\s|$))\s*use\s+(?:[^\s,;—.)-]|-(?!-)|\.(?!\s|$))+(?:\s+(?:[^\s,;—.)-]|-(?!-)|\.(?!\s|$))+){0,4}\s+instead\b(?:[^;—.)-]|-(?!-)|\.(?!\s|$))*(?=;|—|--|\.\s|\.$|\)|$)",
+    r"(?:^|,|;|—|--|\.(?=\s|$))\s*use\s+(?:[^\s,;—.)-]|-(?!-)|\.(?!\s|$))+(?:\s+(?:[^\s,;—.)-]|-(?!-)|\.(?!\s|$))+){0,4}\s+instead\b(?:[^;—.()-]|-(?!-)|\.(?!\s|$))*(?=;|—|--|\.\s|\.$|\(|\)|$)",
     re.IGNORECASE,
 )
 _LINE_BREAK_CHARS = ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
@@ -49,7 +49,11 @@ _AUDIT_TOOLS_CACHE: dict[tuple[str, int, int], ModuleType] = {}
 
 
 def load_audit_tools(audit_tools_path: Path | None = None) -> ModuleType:
-    """Dynamically import skill-plugin-audit's audit_tools.py without writing bytecode."""
+    """Dynamically import skill-plugin-audit's audit_tools.py without writing bytecode.
+
+    `lib/*` is the primary shared import path; this loader exists specifically to
+    support explicit `--audit-tools <path>` runtime overrides.
+    """
     sys.dont_write_bytecode = True
     target = Path(audit_tools_path) if audit_tools_path is not None else DEFAULT_AUDIT_TOOLS
     if not target.is_file():

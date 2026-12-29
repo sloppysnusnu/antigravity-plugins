@@ -145,7 +145,7 @@ def run_unslop_advisory(
     unslop_path: Path | None = None,
     disabled: bool = False,
 ) -> dict[str, Any]:
-    """Built-in portable Python slop & fact-drift advisory (--no-unslop off-switch)."""
+    """Run built-in portable desc_hygiene checker; name retained for backwards compatibility (--no-unslop off-switch)."""
     _ = unslop_path  # retained for backwards-compatible signature
     if disabled:
         return {"skipped": True, "reason": "disabled via --no-unslop"}
@@ -264,6 +264,7 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
         # Parse key token up to ':' outside quotes
         k_start = j
         k_quote: str | None = None
+        k_was_quoted = False
         colon_rel = -1
         while j < sn:
             c = seg[j]
@@ -276,6 +277,7 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
                     continue
                 if c == k_quote:
                     k_quote = None
+                    k_was_quoted = True
                 j += 1
                 continue
             if c in ('"', "'"):
@@ -284,7 +286,7 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
                 j += 1
                 continue
             elif c == ":":
-                if j + 1 >= sn or seg[j + 1] in " \t\r\n,}]":
+                if k_was_quoted or j + 1 >= sn or seg[j + 1] in " \t\r\n,}]":
                     colon_rel = j
                     break
             j += 1
@@ -682,6 +684,7 @@ def apply_description_and_lint(
             f"skill:{safe_slug}",
             "--skip-external-syntax",
             "--skip-security-deep",
+            "--skip-mcp-deep",
             "--out",
             str(target_out),
         ]

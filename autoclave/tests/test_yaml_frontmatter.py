@@ -434,6 +434,24 @@ class TestYamlFrontmatter(unittest.TestCase):
         _, _, e2 = audit_tools.parse_frontmatter_mapping('---\ntags:\n  ["[foo]: bar"] junk\n---\nbody\n')
         self.assertTrue(e2)
 
+    def test_harden_r6_quoted_scalar_tail_validation(self):
+        from lib.yaml_frontmatter import scalars
+
+        self.assertEqual(scalars._parse_yaml_double_quoted('"a"\n'), ("a", None))
+        self.assertEqual(scalars._parse_yaml_single_quoted("'a'\n"), ("a", None))
+        self.assertEqual(scalars._parse_yaml_double_quoted('"a" # ok\n  # ok2\n'), ("a", None))
+        self.assertIsNotNone(scalars._parse_yaml_double_quoted('"a" # comment\njunk')[1])
+        self.assertIsNotNone(scalars._parse_yaml_single_quoted("'a' # comment\njunk")[1])
+        # R2: `#` immediately after closing quote without whitespace is invalid YAML 1.2
+        for raw in (
+            '---\nname: "foo"#notcomment\n---\n',
+            "---\nname: 'foo'#notcomment\n---\n",
+            '---\ntags: ["a"#notcomment]\n---\n',
+            '---\nmeta: {"a": "b"#notcomment}\n---\n',
+        ):
+            _, _, errs = audit_tools.parse_frontmatter_mapping(raw)
+            self.assertTrue(errs, raw)
+
 
 if __name__ == "__main__":
     unittest.main()

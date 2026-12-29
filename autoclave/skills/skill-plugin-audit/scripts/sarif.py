@@ -62,7 +62,7 @@ def _read_autoclave_version() -> str:
         ver = data.get("version")
         if isinstance(ver, str) and ver.strip():
             return ver.strip()
-    except Exception:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
         pass
     return "0.0.0"
 
@@ -76,7 +76,7 @@ def _path_to_sarif_uri(path_str: str, base_dir: Path | None = None) -> str:
         try:
             rel = Path(raw).resolve().relative_to(base_dir.resolve())
             return urllib.parse.quote(rel.as_posix(), safe="/")
-        except Exception:
+        except (OSError, ValueError):
             pass
     # Windows extended-length / device prefix: \\?\UNC\server\share, //?/UNC/..., mixed slashes, or \\?\C:\...
     m_unc_s = re.match(r"(?i)^[/\\]{2}[?.][/\\]unc[/\\](.*)$", raw)
@@ -85,7 +85,7 @@ def _path_to_sarif_uri(path_str: str, base_dir: Path | None = None) -> str:
     elif re.match(r"^[/\\]{2}[?.][/\\]", raw):
         raw = raw[4:]
     # Windows drive path: C:\foo\bar or C:/foo/bar
-    m_drive = re.match(r"^([A-Za-z]):[\\/](.*)$", raw)
+    m_drive = re.match(r"^([A-Za-z]):[\\/](.*)$", raw, re.S)
     if m_drive:
         drive = m_drive.group(1).upper()
         rest = m_drive.group(2).replace("\\", "/")

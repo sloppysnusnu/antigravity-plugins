@@ -665,16 +665,36 @@ def _extract_embedded_subshells(text: str, _depth: int = 0) -> list[str]:
 def _strip_inline_shell_comment(line: str) -> str:
     """Strip unquoted inline `# ...` shell comment preceded by whitespace."""
     in_q: str | None = None
+    in_bt = False
+    q_start = 0
     i = 0
     n = len(line)
     while i < n:
         ch = line[i]
         if in_q == '"':
-            if ch in ("\\", "`") and i + 1 < n:
+            if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(line, i, q_start):
+                    in_q = None
+                    in_bt = False
+                    i += 2
+                    continue
                 i += 2
+                continue
+            if ch == "`":
+                if in_bt:
+                    in_bt = False
+                    i += 1
+                    continue
+                if i + 1 < n and line[i + 1] == '"':
+                    # PowerShell escaped quote `` `" `` inside double-quoted string
+                    i += 2
+                    continue
+                in_bt = True
+                i += 1
                 continue
             if ch == '"':
                 in_q = None
+                in_bt = False
         elif in_q == "$'":
             if ch == "\\" and i + 1 < n:
                 i += 2
@@ -690,6 +710,7 @@ def _strip_inline_shell_comment(line: str) -> str:
                 continue
             if ch in ('"', "'"):
                 in_q = "$'" if (ch == "'" and i > 0 and line[i - 1] == "$") else ch
+                q_start = i
             elif ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
                 return line[:i]
         i += 1
@@ -796,6 +817,27 @@ def _norm_wrapper_cmd_base(
     return base_low
 
 
+def _join_bs_space_tokens(
+    tokens: list[str],
+    start_idx: int,
+    *,
+    initial: str | None = None,
+) -> tuple[str, int]:
+    """Rejoin unquoted POSIX backslash-escaped-space continuation tokens (e.g. `env -S npx\\ -y\\ pkg`)."""
+    cur = initial.strip() if initial is not None else tokens[start_idx].strip()
+    extra_consumed = 0
+    next_idx = start_idx + (0 if initial is not None else 1)
+    while (
+        next_idx + extra_consumed < len(tokens)
+        and cur.endswith("\\")
+        and not re.match(r"^[A-Za-z]:\\", cur)
+        and (len(cur) - len(cur.rstrip("\\"))) % 2 == 1
+    ):
+        cur = cur[:-1] + " " + tokens[next_idx + extra_consumed].strip()
+        extra_consumed += 1
+    return cur, (extra_consumed if initial is not None else 1 + extra_consumed)
+
+
 def _extract_env_split_with_consumed(
     tokens: list[str],
     idx: int,
@@ -806,23 +848,28 @@ def _extract_env_split_with_consumed(
     """Parse `env -S/--split-string` payload and return `(payload, tokens_consumed)` or None."""
     low_arg = stripped_lead.lower()
     if low_arg.startswith("--split-string="):
-        return _unquote_shell_token(stripped_lead.split("=", 1)[1].strip()), 1
+        joined, extra = _join_bs_space_tokens(tokens, idx + 1, initial=stripped_lead.split("=", 1)[1])
+        return _unquote_shell_token(joined), 1 + extra
     if case_sensitive_short:
         if stripped_lead in ("-S", "--split-string") or re.fullmatch(r"-[i0v]*S", stripped_lead):
             if idx + 1 < len(tokens):
-                return _unquote_shell_token(tokens[idx + 1].strip()), 2
+                joined, used = _join_bs_space_tokens(tokens, idx + 1)
+                return _unquote_shell_token(joined), 1 + used
             return "", 1
         m_cs = re.match(r"^-[i0v]*S(.+)$", stripped_lead)
         if m_cs:
-            return _unquote_shell_token(m_cs.group(1).lstrip("=").strip()), 1
+            joined, extra = _join_bs_space_tokens(tokens, idx + 1, initial=m_cs.group(1).lstrip("="))
+            return _unquote_shell_token(joined), 1 + extra
         return None
     if low_arg in ("-s", "--split-string") or re.fullmatch(r"-[i0v]*s", low_arg):
         if idx + 1 < len(tokens):
-            return _unquote_shell_token(tokens[idx + 1].strip()), 2
+            joined, used = _join_bs_space_tokens(tokens, idx + 1)
+            return _unquote_shell_token(joined), 1 + used
         return "", 1
     m_inline = re.match(r"^-[i0v]*s(.+)$", stripped_lead, flags=re.I)
     if m_inline:
-        return _unquote_shell_token(m_inline.group(1).lstrip("=").strip()), 1
+        joined, extra = _join_bs_space_tokens(tokens, idx + 1, initial=m_inline.group(1).lstrip("="))
+        return _unquote_shell_token(joined), 1 + extra
     return None
 
 

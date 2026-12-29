@@ -23,8 +23,10 @@ from shell_lexer import (
     _PIPE_WRAPPERS,
     _REDIR_TOKEN_RE,
     _extract_embedded_subshells,
+    _extract_env_split_with_consumed,
     _extract_quoted_literals_linear,
     _find_matching_group_end,
+    _is_wrapper_value_flag,
     _split_shell_words_linear,
     _split_top_level_amps,
     _split_top_level_ops,
@@ -32,6 +34,39 @@ from shell_lexer import (
     _unquote_shell_token,
     _unwrap_wrapper_prefix,
 )
+
+def _strip_attached_redir(tok: str) -> str:
+    """Strip an unquoted attached redirection suffix (e.g. `>/dev/null`) without eating version digits or quoted payloads."""
+    in_q: str | None = None
+    i = 0
+    n = len(tok)
+    while i < n:
+        ch = tok[i]
+        if in_q == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_q = None
+        elif in_q == "'":
+            if ch == "'":
+                in_q = None
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_q = "$'" if (ch == "'" and i > 0 and tok[i - 1] == "$") else ch
+            elif ch in (">", "<") or (ch == "&" and i + 1 < n and tok[i + 1] == ">"):
+                return tok[:i]
+        i += 1
+    return tok
 
 def _deobfuscate_runner_cmd(tok: str) -> str:
     """Strip inline quote/escape obfuscation from a command token while preserving Windows drive paths."""
@@ -46,27 +81,61 @@ def _deobfuscate_runner_cmd(tok: str) -> str:
     return cmd
 
 
-def _check_runner_tokens(tokens: list[str]) -> bool:
+def _check_runner_tokens(tokens: list[str], _depth: int = 0) -> bool:
     """Linear-time check for unpinned npx/pnpx/bunx/uvx/pipx run in a flat token list.
 
     Note: `recurse_calls=False` because `has_unpinned_runner` separately scans embedded
     subshells and quoted string literals across the full input line.
     """
+    if _depth > 6:
+        return False
     n = len(tokens)
     i = 0
     while i < n:
         raw = tokens[i]
         cleaned = raw.rstrip(",}])").lstrip("{[(&")
         cmd = _deobfuscate_runner_cmd(cleaned)
+        if cmd == "env":
+            ei = i + 1
+            while ei < n and tokens[ei] not in _RUNNER_SEP_TOKENS:
+                etok = _unquote_shell_token(tokens[ei].rstrip(",}])"))
+                env_split = _extract_env_split_with_consumed(tokens, ei, etok)
+                if env_split is not None:
+                    payload, consumed = env_split
+                    payload_toks = _split_shell_words_linear(payload)
+                    tail_end = ei + consumed
+                    while tail_end < n and tokens[tail_end] not in _RUNNER_SEP_TOKENS:
+                        payload_toks.append(tokens[tail_end])
+                        tail_end += 1
+                    if payload_toks and _check_runner_tokens(payload_toks, _depth + 1):
+                        return True
+                    ei = tail_end
+                    continue
+                if etok.startswith("-"):
+                    ei += 2 if _is_wrapper_value_flag("env", etok) else 1
+                    continue
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", etok):
+                    ei += 1
+                    continue
+                break
         if cmd not in _RUNNER_KEYWORDS:
             i += 1
             continue
 
-        # Collect args until next shell separator
+        # Collect args until next shell separator, skipping standalone/attached redirections
         j = i + 1
         cmd_args: list[str] = []
         while j < n and tokens[j] not in _RUNNER_SEP_TOKENS:
-            cmd_args.append(_unquote_shell_token(tokens[j].rstrip(",}])")))
+            arg_raw = tokens[j].rstrip(",}])")
+            if _BARE_REDIR_OP_RE.match(arg_raw):
+                j += 2
+                continue
+            if _REDIR_TOKEN_RE.match(arg_raw):
+                j += 1
+                continue
+            arg_clean = _unquote_shell_token(_strip_attached_redir(arg_raw))
+            if arg_clean:
+                cmd_args.append(arg_clean)
             j += 1
 
         res = _check_direct_runner_cmd(
@@ -475,10 +544,26 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
                 posix_cmd = cmd_tok.replace("\\", "").rsplit("/", 1)[-1].lower()
                 if posix_cmd in _RUNNER_WRAPPER_CMDS or posix_cmd in _SHELL_WRAPPERS or posix_cmd == "eval" or posix_cmd in _RUNNER_KEYWORDS:
                     cmd = posix_cmd
-            rest = [
-                a if re.match(r"^-[a-z]*c[a-z]*\$['\"]", a, flags=re.I) else _unquote_shell_token(a)
-                for a in seg[idx + 1 :]
-            ]
+            rest: list[str] = []
+            ri = idx + 1
+            while ri < len(seg):
+                seg_r = seg[ri]
+                if cmd in _RUNNER_KEYWORDS:
+                    if _BARE_REDIR_OP_RE.match(seg_r):
+                        ri += 2
+                        continue
+                    if _REDIR_TOKEN_RE.match(seg_r):
+                        ri += 1
+                        continue
+                    seg_r_clean = _unquote_shell_token(_strip_attached_redir(seg_r))
+                    if seg_r_clean:
+                        rest.append(seg_r_clean)
+                    ri += 1
+                    continue
+                rest.append(
+                    seg_r if re.match(r"^-[a-z]*c[a-z]*\$['\"]", seg_r, flags=re.I) else _unquote_shell_token(seg_r)
+                )
+                ri += 1
             if cmd == "eval":
                 eval_rest = rest[1:] if rest and rest[0] == "--" else rest
                 if eval_rest and _has_unpinned_shell_runner(" ".join(eval_rest), _depth + 1, require_npx_yes=require_npx_yes):

@@ -714,6 +714,38 @@ class TestOptimizerCatalog(unittest.TestCase):
         ):
             self.assertEqual(desc_hygiene._modals_of(sent), expected, sent)
 
+    def test_harden_r6_modals_opposites_and_instead_paren(self):
+        import catalog
+        import desc_hygiene
+
+        self.assertEqual(desc_hygiene._modals_of("Never be allowed to write."), {"forbidden"})
+        self.assertEqual(desc_hygiene._modals_of("Users need not restart."), {"discouraged"})
+        self.assertEqual(desc_hygiene._modals_of("Users needn't restart."), {"discouraged"})
+        self.assertEqual(
+            catalog.strip_negative_clauses("Use when editing Rust, use py-skill instead (for Python)."),
+            "Use when editing Rust (for Python).",
+        )
+        drift = desc_hygiene.check_description_drift("Audits without modifying files.", "Audits and modifies files.")
+        self.assertTrue(any(w["code"] == "OPPOSITE_WORD" for w in drift["check_warnings"]), drift)
+        drift2 = desc_hygiene.check_description_drift("Do not write files.", "Writes files.")
+        self.assertTrue(any(w["code"] == "OPPOSITE_WORD" for w in drift2["check_warnings"]), drift2)
+
+        # R2 modal & opposite-pair coverage
+        self.assertEqual(desc_hygiene._modals_of("Users need not be allowed to edit."), {"discouraged"})
+        self.assertEqual(desc_hygiene._modals_of("Users needn't be permitted to edit."), {"discouraged"})
+        self.assertEqual(desc_hygiene._modals_of("Is not prohibited from writing."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("Is not forbidden to write."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("Will never not be allowed."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("Is never not be allowed."), {"permitted"})
+        for b, c in (
+            ("Permits edits.", "Forbids edits."),
+            ("Allows edits.", "Denies edits."),
+            ("Approves PRs.", "Rejects PRs."),
+            ("Accepts PRs.", "Refuses PRs."),
+        ):
+            d = desc_hygiene.check_description_drift(b, c)
+            self.assertTrue(any(w["code"] == "OPPOSITE_WORD" for w in d["check_warnings"]), (b, c, d))
+
 
 if __name__ == "__main__":
     unittest.main()

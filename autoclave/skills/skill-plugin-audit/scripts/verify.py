@@ -186,7 +186,7 @@ def _load_lint_findings(
         else:
             return [], f"INVALID raw/lint.json ({lint_path}): findings[{idx}] invalid severity {sev!r} (expected 'ERROR' or 'WARNING')"
         try:
-            paths.append(Path(lp).resolve())
+            paths.append(Path(_strip_ext_path_prefix(lp)).resolve())
         except OSError as exc:
             return [], f"INVALID raw/lint.json ({lint_path}): findings[{idx}] invalid 'path' {lp!r}: {exc}"
     if lint_data.get("status") == "PASS" and actual_err > 0:
@@ -218,6 +218,16 @@ def _skill_has_lint_findings(
         if pdir and _path_within(lp, pdir) and not any(_path_within(lp, sib) for sib in sibling_dirs):
             return True
     return False
+
+
+def _strip_ext_path_prefix(raw: str) -> str:
+    """Strip Windows extended-length device prefixes (`\\\\?\\`, `//?/`, `\\\\?\\UNC\\`)."""
+    m_unc = re.match(r"(?i)^[/\\]{2}[?.][/\\]unc[/\\](.*)$", raw)
+    if m_unc:
+        return "\\\\" + m_unc.group(1)
+    if re.match(r"^[/\\]{2}[?.][/\\]", raw):
+        return raw[4:]
+    return raw
 
 
 def _finding_targets_skill(
@@ -355,6 +365,7 @@ def _finding_targets_skill(
                 return True
         else:
             return True
+    raw_path_candidate = _strip_ext_path_prefix(raw_path_candidate)
     if "/" in raw_path_candidate or "\\" in raw_path_candidate:
         while raw_path_candidate.startswith(("./", ".\\")):
             raw_path_candidate = raw_path_candidate[2:]
@@ -384,7 +395,7 @@ def _finding_targets_skill(
                 base_parent = (plugin_dir / "skills") if (is_top_level_dir and plugin_dir is not None) else skill_dir.parent
                 raw_path_candidate = str(base_parent / rel_parts[0].strip() / rel_parts[1])
         try:
-            rp = Path(raw_path_candidate).resolve()
+            rp = Path(_strip_ext_path_prefix(raw_path_candidate)).resolve()
             sibs = sibling_dirs or []
             if skill_dir is not None and _path_within(rp, skill_dir):
                 if not (is_top_level_dir and any(_path_within(rp, sib) for sib in sibs)):
@@ -552,7 +563,7 @@ def _verify_lite(
         if inv_path.is_file() and inv_path.stat().st_size > 0:
             try:
                 inv_maps = _build_inventory_maps(read_json_object(inv_path))
-            except Exception:
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError, TypeError):
                 inv_maps = ({}, {}, {}, {})
         else:
             inv_maps = ({}, {}, {}, {})
@@ -568,7 +579,7 @@ def _verify_lite(
                     for s in inv_obj_s.get("skills", [])
                     if isinstance(s, dict) and s.get("slug") and s.get("name")
                 }
-            except Exception:
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError, TypeError):
                 pass
 
     lint_path = audit_dir / "raw" / "lint.json"
@@ -832,7 +843,15 @@ def _verify_standard_deliverables(
     return errors
 
 
-def cmd_verify(args: argparse.Namespace) -> int:
+def _load_and_validate_inventory(
+    args: argparse.Namespace,
+) -> tuple[
+    dict[str, Any],
+    tuple[dict[str, Path], dict[str, str | None], dict[str, Path], dict[str, list[Path]]],
+    str,
+    str,
+    bool,
+] | None:
     raw_harness_arg = getattr(args, "harness", None)
     req_harnesses: tuple[str, ...] | None = None
     if raw_harness_arg is not None:
@@ -840,18 +859,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
             req_harnesses = parse_harnesses(raw_harness_arg)
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
+            return None
     audit_dir = Path(args.audit_dir)
     inv_path = audit_dir / "raw" / "inventory.json"
     if not inv_path.is_file():
         print(f"ERROR: missing inventory.json at {inv_path}", file=sys.stderr)
-        return 2
+        return None
 
     try:
         inv = read_json_object(inv_path)
     except Exception as exc:
         print(f"ERROR: failed to parse inventory.json at {inv_path}: {exc}", file=sys.stderr)
-        return 2
+        return None
 
     if req_harnesses is not None:
         raw_inv_harnesses = inv.get("harnesses")
@@ -860,18 +879,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 f"ERROR: malformed or missing inventory.json harnesses: {raw_inv_harnesses!r}",
                 file=sys.stderr,
             )
-            return 2
+            return None
         try:
             inv_harnesses = parse_harnesses(raw_inv_harnesses)
         except ValueError as exc:
             print(f"ERROR: malformed inventory.json harnesses: {exc}", file=sys.stderr)
-            return 2
+            return None
         if set(req_harnesses) != set(inv_harnesses):
             print(
                 f"ERROR: --harness mismatch: requested {list(req_harnesses)} vs inventory.json {list(inv_harnesses)}",
                 file=sys.stderr,
             )
-            return 2
+            return None
 
     raw_ws_arg = getattr(args, "workspace", None)
     if raw_ws_arg is not None:
@@ -881,10 +900,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 f"ERROR: --workspace mismatch: requested {raw_ws_arg!r} vs inventory.json None",
                 file=sys.stderr,
             )
-            return 2
+            return None
         if not isinstance(inv_ws, str):
             print(f"ERROR: malformed inventory.json workspace: {inv_ws!r}", file=sys.stderr)
-            return 2
+            return None
         req_ws_norm = _norm_resolved_path(Path(raw_ws_arg).expanduser())
         inv_ws_norm = _norm_resolved_path(Path(inv_ws))
         if req_ws_norm != inv_ws_norm:
@@ -893,7 +912,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 f"vs inventory.json {inv_ws!r}",
                 file=sys.stderr,
             )
-            return 2
+            return None
+
     depth = args.depth
     include_disabled = bool(getattr(args, "include_disabled", False))
     target_spec = args.target if args.target is not None else (inv.get("target") or "machine")
@@ -904,39 +924,294 @@ def cmd_verify(args: argparse.Namespace) -> int:
         inv_maps = _build_inventory_maps(inv)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        return None
+
+    return inv, inv_maps, target_spec, depth, include_disabled
+
+
+def _resolve_expected_slugs(
+    inv: dict[str, Any],
+    target_spec: str,
+    depth: str,
+    include_disabled: bool,
+) -> tuple[str, list[str]] | None:
+    if target_spec != "machine":
+        try:
+            resolved = resolve_target(inv, target_spec)
+        except (ValueError, LookupError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return None
+        target_spec = resolved["spec"]
+        if depth != "lite" and resolved["kind"] == "skill" and resolved["skills"][0].get("ownership") == "BUILTIN":
+            print(f"ERROR: standard TDD verify does not apply to built-in skill {target_spec!r}", file=sys.stderr)
+            return None
+        if any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in resolved["skills"]):
+            print("ERROR: malformed inventory.json: skill entry missing non-empty 'slug'", file=sys.stderr)
+            return None
+        if depth == "lite":
+            return target_spec, [s["slug"] for s in resolved["skills"]]
+        return target_spec, [s["slug"] for s in resolved["skills"] if s.get("ownership") != "BUILTIN"]
+
+    raw_skills = inv.get("skills", [])
+    if not isinstance(raw_skills, list) or any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in raw_skills):
+        print("ERROR: malformed inventory.json: 'skills' entries must be objects with non-empty 'slug'", file=sys.stderr)
+        return None
+    if any("enabled" in s and not isinstance(s["enabled"], bool) for s in raw_skills):
+        print("ERROR: malformed inventory.json: skill 'enabled' must be boolean", file=sys.stderr)
+        return None
+    expected = [
+        s["slug"]
+        for s in raw_skills
+        if s.get("ownership") != "BUILTIN" and (include_disabled or s.get("enabled", True))
+    ]
+    return target_spec, expected
+
+
+def _validate_tdd_arms_and_ids(
+    slug: str,
+    red: dict[str, Any],
+    green: dict[str, Any],
+    trig: dict[str, Any],
+    min_reps: int,
+    global_ids: dict[str, str],
+) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    skill_ids: list[str] = []
+    trig_ids = trig.get("conversation_ids")
+    if not isinstance(trig_ids, list) or len(trig_ids) != 4:
+        errors.append(f"{slug}: trigger_eval.conversation_ids must have exactly 4 items")
+    else:
+        for cid in trig_ids:
+            if not isinstance(cid, str) or not _is_valid_cid(cid):
+                errors.append(f"{slug}: trigger_eval.conversation_ids contains invalid ID: {cid!r}")
+            else:
+                skill_ids.append(cid)
+
+    for arm_name, arm in (("red", red), ("green", green)):
+        reps = arm.get("reps")
+        passed = arm.get("passed")
+        ids = arm.get("conversation_ids")
+        if not is_int(reps) or reps < min_reps:
+            errors.append(f"{slug}: {arm_name}.reps must be int >= {min_reps} (got {reps!r})")
+        if not is_int(passed) or (is_int(reps) and not (0 <= passed <= reps)):
+            errors.append(f"{slug}: {arm_name}.passed must be int in 0..reps (got {passed!r})")
+        elif (reps == 3 and passed in (1, 2)) or (reps == 4 and passed == 2):
+            errors.append(f"{slug}: {arm_name} split result ({passed}/{reps}) must escalate to >= 5 reps")
+        if not isinstance(ids, list) or not ids:
+            errors.append(f"{slug}: {arm_name}.conversation_ids must be a non-empty list")
+        else:
+            if is_int(reps) and len(ids) != reps:
+                errors.append(f"{slug}: {arm_name}.conversation_ids length ({len(ids)}) != reps ({reps})")
+            for cid in ids:
+                if not isinstance(cid, str) or not _is_valid_cid(cid):
+                    errors.append(f"{slug}: {arm_name}.conversation_ids contains invalid ID: {cid!r}")
+                else:
+                    skill_ids.append(cid)
+
+    if is_int(red.get("reps")) and is_int(green.get("reps")) and red["reps"] != green["reps"]:
+        errors.append(f"{slug}: red.reps ({red['reps']}) != green.reps ({green['reps']})")
+
+    if len(skill_ids) != len({c.lower() for c in skill_ids}):
+        errors.append(f"{slug}: duplicate conversation_ids detected within skill (case-insensitive)")
+    seen_lower_skill: set[str] = set()
+    for cid in skill_ids:
+        cid_key = cid.lower()
+        if cid_key in seen_lower_skill:
+            continue
+        seen_lower_skill.add(cid_key)
+        if cid_key in global_ids:
+            errors.append(f"{slug}: conversation_id {cid!r} reused from skill {global_ids[cid_key]!r}")
+        else:
+            global_ids[cid_key] = slug
+
+    return skill_ids, errors
+
+
+def _validate_tdd_pristine(
+    slug: str,
+    d: dict[str, Any],
+    red: dict[str, Any],
+    green: dict[str, Any],
+    tp: Any,
+    fp_val: Any,
+    has_high_crit: Any,
+    has_medium_or_low: Any,
+    lint_error_msg: str | None,
+    lint_finding_paths: list[Path],
+    inv_maps: tuple[dict[str, Path], dict[str, str | None], dict[str, Path], dict[str, list[Path]]],
+) -> list[str]:
+    skill_dir_map, skill_plugin_map, plugin_dir_map, plugin_skill_dirs = inv_maps
+    errors: list[str] = []
+    g_reps = green.get("reps")
+    g_passed = green.get("passed")
+    r_passed = red.get("passed")
+    loopholes = green.get("loopholes")
+    if has_high_crit is True:
+        errors.append(f"{slug}: pristine=true requires has_high_or_critical_finding=false")
+    if has_medium_or_low is True:
+        errors.append(f"{slug}: pristine=true requires has_medium_or_low_finding=false")
+    if lint_error_msg:
+        errors.append(f"{slug}: cannot verify pristine=true ({lint_error_msg})")
+    elif _skill_has_lint_findings(
+        slug,
+        lint_finding_paths,
+        skill_dir_map,
+        skill_plugin_map,
+        plugin_dir_map,
+        plugin_skill_dirs,
+    ):
+        errors.append(f"{slug}: pristine=true requires 0 lint errors/warnings for this skill or its parent plugin in raw/lint.json")
+    if d.get("verdict") != "PASS_STRONG":
+        errors.append(f"{slug}: pristine=true requires verdict='PASS_STRONG' (got {d.get('verdict')!r})")
+    if tp != 2 or fp_val != 0:
+        errors.append(f"{slug}: pristine=true requires trigger_eval tp=2, fp=0 (got tp={tp!r}, fp={fp_val!r})")
+    trig_ev = d.get("trigger_eval")
+    misrouted_val = trig_ev.get("misrouted") if isinstance(trig_ev, dict) else None
+    if not isinstance(misrouted_val, list) or len(misrouted_val) != 0:
+        errors.append(f"{slug}: pristine=true requires trigger_eval.misrouted=[] (got {misrouted_val!r})")
+    if not isinstance(loopholes, list) or len(loopholes) != 0:
+        errors.append(f"{slug}: pristine=true requires green.loopholes=[]")
+    if is_int(g_reps) and is_int(g_passed):
+        req_pass = math.ceil(0.8 * g_reps) if g_reps >= 5 else g_reps
+        if g_passed < req_pass:
+            errors.append(f"{slug}: pristine=true requires green.passed >= {req_pass} for {g_reps} reps (got {g_passed})")
+    if is_int(r_passed) and is_int(g_passed) and g_passed <= r_passed:
+        errors.append(f"{slug}: pristine=true requires green.passed ({g_passed}) > red.passed ({r_passed})")
+    return errors
+
+
+def _validate_tdd_checkpoint(
+    slug: str,
+    tdd_dir: Path,
+    global_ids: dict[str, str],
+    lint_error_msg: str | None,
+    lint_finding_paths: list[Path],
+    inv_maps: tuple[dict[str, Path], dict[str, str | None], dict[str, Path], dict[str, list[Path]]],
+    check_adherence: bool,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    fp = tdd_dir / f"{slug}.json"
+    if not fp.is_file():
+        return None, [f"MISSING TDD checkpoint: {fp}"]
+    try:
+        d = read_json_object(fp)
+    except Exception as exc:
+        return None, [f"INVALID JSON in {fp}: {exc}"]
+
+    errors: list[str] = []
+    if d.get("slug") != slug:
+        errors.append(f"{slug}: slug field ({d.get('slug')!r}) != filename stem ({slug!r})")
+    if d.get("skill_type") not in VALID_SKILL_TYPES:
+        errors.append(f"{slug}: invalid skill_type={d.get('skill_type')!r}")
+    if d.get("exec_mode") not in VALID_EXEC_MODES:
+        errors.append(f"{slug}: invalid exec_mode={d.get('exec_mode')!r}")
+
+    assertions = d.get("assertions")
+    if (
+        not isinstance(assertions, list)
+        or not (3 <= len(assertions) <= 6)
+        or any(not isinstance(a, str) or not a.strip() for a in assertions)
+    ):
+        errors.append(f"{slug}: assertions must be a list of 3..6 non-empty strings")
+
+    if d.get("verdict") not in VALID_VERDICTS:
+        errors.append(f"{slug}: invalid verdict={d.get('verdict')!r}")
+    if not isinstance(d.get("pristine"), bool):
+        errors.append(f"{slug}: pristine must be boolean")
+    if d.get("disposition") not in VALID_DISPOSITIONS:
+        errors.append(f"{slug}: invalid disposition={d.get('disposition')!r}")
+
+    has_high_crit = d.get("has_high_or_critical_finding")
+    if not isinstance(has_high_crit, bool):
+        errors.append(f"{slug}: has_high_or_critical_finding must be boolean")
+    has_medium_or_low = d.get("has_medium_or_low_finding")
+    if not isinstance(has_medium_or_low, bool):
+        errors.append(f"{slug}: has_medium_or_low_finding must be boolean")
+    min_reps = 5 if (d.get("skill_type") == "DISCIPLINE" or has_high_crit is True) else 3
+
+    trig = d.get("trigger_eval") if isinstance(d.get("trigger_eval"), dict) else {}
+    red = d.get("red") if isinstance(d.get("red"), dict) else {}
+    green = d.get("green") if isinstance(d.get("green"), dict) else {}
+
+    contam = red.get("contaminated_count")
+    if not is_int(contam) or contam != 0:
+        errors.append(f"{slug}: red.contaminated_count must be int 0 (got {contam!r})")
+    if red.get("attribution") not in VALID_ATTRIBUTIONS:
+        errors.append(f"{slug}: invalid red.attribution={red.get('attribution')!r}")
+
+    tp = trig.get("tp")
+    fp_val = trig.get("fp")
+    if not is_int(tp) or not (0 <= tp <= 2):
+        errors.append(f"{slug}: trigger_eval.tp must be int in 0..2 (got {tp!r})")
+    if not is_int(fp_val) or not (0 <= fp_val <= 2):
+        errors.append(f"{slug}: trigger_eval.fp must be int in 0..2 (got {fp_val!r})")
+    if not isinstance(trig.get("misrouted"), list):
+        errors.append(f"{slug}: trigger_eval.misrouted must be a list")
+
+    if not isinstance(green.get("references_used"), bool):
+        errors.append(f"{slug}: green.references_used must be boolean")
+    if not isinstance(green.get("scripts_used"), bool):
+        errors.append(f"{slug}: green.scripts_used must be boolean")
+    if not isinstance(green.get("loopholes"), list):
+        errors.append(f"{slug}: green.loopholes must be a list")
+
+    skill_ids, arm_errors = _validate_tdd_arms_and_ids(slug, red, green, trig, min_reps, global_ids)
+    errors.extend(arm_errors)
+
+    if d.get("pristine") is True:
+        errors.extend(
+            _validate_tdd_pristine(
+                slug,
+                d,
+                red,
+                green,
+                tp,
+                fp_val,
+                has_high_crit,
+                has_medium_or_low,
+                lint_error_msg,
+                lint_finding_paths,
+                inv_maps,
+            )
+        )
+
+    if check_adherence:
+        errors.extend(_validate_adherence_block(slug, d, green))
+
+    # Exact per-conversation_id transcript presence check
+    tr_dir = tdd_dir / slug
+    if not tr_dir.is_dir():
+        errors.append(f"{slug}: missing raw transcript directory {tr_dir}")
+    else:
+        for cid in sorted(set(skill_ids)):
+            tf = tr_dir / f"{cid}.jsonl"
+            if not tf.is_file():
+                errors.append(f"{slug}: missing transcript file {tf.name}")
+            elif tf.stat().st_size == 0:
+                errors.append(f"{slug}: empty transcript file {tf.name}")
+
+    return d, errors
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    audit_dir = Path(args.audit_dir)
+    loaded = _load_and_validate_inventory(args)
+    if loaded is None:
         return 2
+    inv, inv_maps, target_spec, depth, include_disabled = loaded
+
+    resolved_scope = _resolve_expected_slugs(inv, target_spec, depth, include_disabled)
+    if resolved_scope is None:
+        return 2
+    target_spec, expected = resolved_scope
+
+    skill_name_map = {
+        s["slug"]: s["name"]
+        for s in inv.get("skills", [])
+        if isinstance(s, dict) and isinstance(s.get("slug"), str) and s["slug"] and isinstance(s.get("name"), str) and s["name"]
+    }
 
     if depth == "lite":
-        if target_spec != "machine":
-            try:
-                resolved = resolve_target(inv, target_spec)
-            except (ValueError, LookupError) as exc:
-                print(f"ERROR: {exc}", file=sys.stderr)
-                return 2
-            target_spec = resolved["spec"]
-            if any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in resolved["skills"]):
-                print("ERROR: malformed inventory.json: skill entry missing non-empty 'slug'", file=sys.stderr)
-                return 2
-            lite_expected = {s["slug"] for s in resolved["skills"]}
-        else:
-            raw_skills = inv.get("skills", [])
-            if not isinstance(raw_skills, list) or any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in raw_skills):
-                print("ERROR: malformed inventory.json: 'skills' entries must be objects with non-empty 'slug'", file=sys.stderr)
-                return 2
-            if any("enabled" in s and not isinstance(s["enabled"], bool) for s in raw_skills):
-                print("ERROR: malformed inventory.json: skill 'enabled' must be boolean", file=sys.stderr)
-                return 2
-            lite_expected = {
-                s["slug"]
-                for s in raw_skills
-                if s.get("ownership") != "BUILTIN" and (include_disabled or s.get("enabled", True))
-            }
-        skill_name_map_lite = {
-            s["slug"]: s["name"]
-            for s in inv.get("skills", [])
-            if isinstance(s, dict) and isinstance(s.get("slug"), str) and s["slug"] and isinstance(s.get("name"), str) and s["name"]
-        }
-        errors = _verify_lite(audit_dir, target_spec, lite_expected, inv_maps=inv_maps, skill_name_map=skill_name_map_lite)
+        errors = _verify_lite(audit_dir, target_spec, set(expected), inv_maps=inv_maps, skill_name_map=skill_name_map)
         result = {
             "status": "PASS" if not errors else "FAIL",
             "depth": "lite",
@@ -949,36 +1224,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return 0 if not errors else 1
 
     # Standard depth
-    if target_spec != "machine":
-        try:
-            resolved = resolve_target(inv, target_spec)
-        except (ValueError, LookupError) as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
-        target_spec = resolved["spec"]
-        if resolved["kind"] == "skill" and resolved["skills"][0].get("ownership") == "BUILTIN":
-            print(f"ERROR: standard TDD verify does not apply to built-in skill {target_spec!r}", file=sys.stderr)
-            return 2
-        if any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in resolved["skills"]):
-            print("ERROR: malformed inventory.json: skill entry missing non-empty 'slug'", file=sys.stderr)
-            return 2
-        expected = [s["slug"] for s in resolved["skills"] if s.get("ownership") != "BUILTIN"]
-    else:
-        raw_skills = inv.get("skills", [])
-        if not isinstance(raw_skills, list) or any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in raw_skills):
-            print("ERROR: malformed inventory.json: 'skills' entries must be objects with non-empty 'slug'", file=sys.stderr)
-            return 2
-        if any("enabled" in s and not isinstance(s["enabled"], bool) for s in raw_skills):
-            print("ERROR: malformed inventory.json: skill 'enabled' must be boolean", file=sys.stderr)
-            return 2
-        expected = [
-            s["slug"]
-            for s in raw_skills
-            if s.get("ownership") != "BUILTIN" and (include_disabled or s.get("enabled", True))
-        ]
-
     skill_dir_map, skill_plugin_map, plugin_dir_map, plugin_skill_dirs = inv_maps
-
     errors: list[str] = []
     lint_path = audit_dir / "raw" / "lint.json"
     lint_finding_paths, lint_error_msg = _load_lint_findings(lint_path, expected_target=target_spec)
@@ -995,183 +1241,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
             if tf.stem not in expected_set:
                 errors.append(f"ORPHAN TDD checkpoint not in target scope: {tf.name}")
 
+    check_adherence = bool(getattr(args, "adherence", True))
     for slug in expected:
-        fp = tdd_dir / f"{slug}.json"
-        if not fp.is_file():
-            errors.append(f"MISSING TDD checkpoint: {fp}")
-            continue
-        try:
-            d = read_json_object(fp)
-        except Exception as exc:
-            errors.append(f"INVALID JSON in {fp}: {exc}")
-            continue
-        tdd_results[slug] = d
-
-        if d.get("slug") != slug:
-            errors.append(f"{slug}: slug field ({d.get('slug')!r}) != filename stem ({slug!r})")
-        if d.get("skill_type") not in VALID_SKILL_TYPES:
-            errors.append(f"{slug}: invalid skill_type={d.get('skill_type')!r}")
-        if d.get("exec_mode") not in VALID_EXEC_MODES:
-            errors.append(f"{slug}: invalid exec_mode={d.get('exec_mode')!r}")
-
-        assertions = d.get("assertions")
-        if (
-            not isinstance(assertions, list)
-            or not (3 <= len(assertions) <= 6)
-            or any(not isinstance(a, str) or not a.strip() for a in assertions)
-        ):
-            errors.append(f"{slug}: assertions must be a list of 3..6 non-empty strings")
-
-        if d.get("verdict") not in VALID_VERDICTS:
-            errors.append(f"{slug}: invalid verdict={d.get('verdict')!r}")
-        if not isinstance(d.get("pristine"), bool):
-            errors.append(f"{slug}: pristine must be boolean")
-        if d.get("disposition") not in VALID_DISPOSITIONS:
-            errors.append(f"{slug}: invalid disposition={d.get('disposition')!r}")
-
-        has_high_crit = d.get("has_high_or_critical_finding")
-        if not isinstance(has_high_crit, bool):
-            errors.append(f"{slug}: has_high_or_critical_finding must be boolean")
-        has_medium_or_low = d.get("has_medium_or_low_finding")
-        if not isinstance(has_medium_or_low, bool):
-            errors.append(f"{slug}: has_medium_or_low_finding must be boolean")
-        min_reps = 5 if (d.get("skill_type") == "DISCIPLINE" or has_high_crit is True) else 3
-
-        trig = d.get("trigger_eval") if isinstance(d.get("trigger_eval"), dict) else {}
-        red = d.get("red") if isinstance(d.get("red"), dict) else {}
-        green = d.get("green") if isinstance(d.get("green"), dict) else {}
-
-        contam = red.get("contaminated_count")
-        if not is_int(contam) or contam != 0:
-            errors.append(f"{slug}: red.contaminated_count must be int 0 (got {contam!r})")
-        if red.get("attribution") not in VALID_ATTRIBUTIONS:
-            errors.append(f"{slug}: invalid red.attribution={red.get('attribution')!r}")
-
-        tp = trig.get("tp")
-        fp_val = trig.get("fp")
-        if not is_int(tp) or not (0 <= tp <= 2):
-            errors.append(f"{slug}: trigger_eval.tp must be int in 0..2 (got {tp!r})")
-        if not is_int(fp_val) or not (0 <= fp_val <= 2):
-            errors.append(f"{slug}: trigger_eval.fp must be int in 0..2 (got {fp_val!r})")
-        if not isinstance(trig.get("misrouted"), list):
-            errors.append(f"{slug}: trigger_eval.misrouted must be a list")
-
-        if not isinstance(green.get("references_used"), bool):
-            errors.append(f"{slug}: green.references_used must be boolean")
-        if not isinstance(green.get("scripts_used"), bool):
-            errors.append(f"{slug}: green.scripts_used must be boolean")
-        if not isinstance(green.get("loopholes"), list):
-            errors.append(f"{slug}: green.loopholes must be a list")
-
-        skill_ids: list[str] = []
-        trig_ids = trig.get("conversation_ids")
-        if not isinstance(trig_ids, list) or len(trig_ids) != 4:
-            errors.append(f"{slug}: trigger_eval.conversation_ids must have exactly 4 items")
-        else:
-            for cid in trig_ids:
-                if not isinstance(cid, str) or not _is_valid_cid(cid):
-                    errors.append(f"{slug}: trigger_eval.conversation_ids contains invalid ID: {cid!r}")
-                else:
-                    skill_ids.append(cid)
-
-        for arm_name, arm in (("red", red), ("green", green)):
-            reps = arm.get("reps")
-            passed = arm.get("passed")
-            ids = arm.get("conversation_ids")
-            if not is_int(reps) or reps < min_reps:
-                errors.append(f"{slug}: {arm_name}.reps must be int >= {min_reps} (got {reps!r})")
-            if not is_int(passed) or (is_int(reps) and not (0 <= passed <= reps)):
-                errors.append(f"{slug}: {arm_name}.passed must be int in 0..reps (got {passed!r})")
-            elif (reps == 3 and passed in (1, 2)) or (reps == 4 and passed == 2):
-                errors.append(f"{slug}: {arm_name} split result ({passed}/{reps}) must escalate to >= 5 reps")
-            if not isinstance(ids, list) or not ids:
-                errors.append(f"{slug}: {arm_name}.conversation_ids must be a non-empty list")
-            else:
-                if is_int(reps) and len(ids) != reps:
-                    errors.append(f"{slug}: {arm_name}.conversation_ids length ({len(ids)}) != reps ({reps})")
-                for cid in ids:
-                    if not isinstance(cid, str) or not _is_valid_cid(cid):
-                        errors.append(f"{slug}: {arm_name}.conversation_ids contains invalid ID: {cid!r}")
-                    else:
-                        skill_ids.append(cid)
-
-        if is_int(red.get("reps")) and is_int(green.get("reps")) and red["reps"] != green["reps"]:
-            errors.append(f"{slug}: red.reps ({red['reps']}) != green.reps ({green['reps']})")
-
-        if len(skill_ids) != len({c.lower() for c in skill_ids}):
-            errors.append(f"{slug}: duplicate conversation_ids detected within skill (case-insensitive)")
-        seen_lower_skill: set[str] = set()
-        for cid in skill_ids:
-            cid_key = cid.lower()
-            if cid_key in seen_lower_skill:
-                continue
-            seen_lower_skill.add(cid_key)
-            if cid_key in global_ids:
-                errors.append(f"{slug}: conversation_id {cid!r} reused from skill {global_ids[cid_key]!r}")
-            else:
-                global_ids[cid_key] = slug
-
-        if d.get("pristine") is True:
-            g_reps = green.get("reps")
-            g_passed = green.get("passed")
-            r_passed = red.get("passed")
-            loopholes = green.get("loopholes")
-            if has_high_crit is True:
-                errors.append(f"{slug}: pristine=true requires has_high_or_critical_finding=false")
-            if has_medium_or_low is True:
-                errors.append(f"{slug}: pristine=true requires has_medium_or_low_finding=false")
-            if lint_error_msg:
-                errors.append(f"{slug}: cannot verify pristine=true ({lint_error_msg})")
-            elif _skill_has_lint_findings(
-                slug,
-                lint_finding_paths,
-                skill_dir_map,
-                skill_plugin_map,
-                plugin_dir_map,
-                plugin_skill_dirs,
-            ):
-                errors.append(f"{slug}: pristine=true requires 0 lint errors/warnings for this skill or its parent plugin in raw/lint.json")
-            if d.get("verdict") != "PASS_STRONG":
-                errors.append(f"{slug}: pristine=true requires verdict='PASS_STRONG' (got {d.get('verdict')!r})")
-            if tp != 2 or fp_val != 0:
-                errors.append(f"{slug}: pristine=true requires trigger_eval tp=2, fp=0 (got tp={tp!r}, fp={fp_val!r})")
-            trig_ev = d.get("trigger_eval")
-            misrouted_val = trig_ev.get("misrouted") if isinstance(trig_ev, dict) else None
-            if not isinstance(misrouted_val, list) or len(misrouted_val) != 0:
-                errors.append(f"{slug}: pristine=true requires trigger_eval.misrouted=[] (got {misrouted_val!r})")
-            if not isinstance(loopholes, list) or len(loopholes) != 0:
-                errors.append(f"{slug}: pristine=true requires green.loopholes=[]")
-            if is_int(g_reps) and is_int(g_passed):
-                req_pass = math.ceil(0.8 * g_reps) if g_reps >= 5 else g_reps
-                if g_passed < req_pass:
-                    errors.append(f"{slug}: pristine=true requires green.passed >= {req_pass} for {g_reps} reps (got {g_passed})")
-            if is_int(r_passed) and is_int(g_passed) and g_passed <= r_passed:
-                errors.append(f"{slug}: pristine=true requires green.passed ({g_passed}) > red.passed ({r_passed})")
-
-        if getattr(args, "adherence", True):
-            errors.extend(_validate_adherence_block(slug, d, green))
-
-        # Exact per-conversation_id transcript presence check
-        tr_dir = tdd_dir / slug
-        if not tr_dir.is_dir():
-            errors.append(f"{slug}: missing raw transcript directory {tr_dir}")
-        else:
-            for cid in sorted(set(skill_ids)):
-                tf = tr_dir / f"{cid}.jsonl"
-                if not tf.is_file():
-                    errors.append(f"{slug}: missing transcript file {tf.name}")
-                elif tf.stat().st_size == 0:
-                    errors.append(f"{slug}: empty transcript file {tf.name}")
+        d, skill_errors = _validate_tdd_checkpoint(
+            slug,
+            tdd_dir,
+            global_ids,
+            lint_error_msg,
+            lint_finding_paths,
+            inv_maps,
+            check_adherence,
+        )
+        if d is not None:
+            tdd_results[slug] = d
+        errors.extend(skill_errors)
 
     if target_spec == "machine" and expected:
         errors.extend(_verify_checkpoints(audit_dir, set(expected)))
 
     if args.check_deliverables:
-        skill_name_map = {
-            s["slug"]: s["name"]
-            for s in inv.get("skills", [])
-            if isinstance(s, dict) and isinstance(s.get("slug"), str) and s["slug"] and isinstance(s.get("name"), str) and s["name"]
-        }
         errors.extend(
             _verify_standard_deliverables(
                 audit_dir,

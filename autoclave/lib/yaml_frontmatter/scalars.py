@@ -51,6 +51,23 @@ def _extract_yaml_key_and_val(km: re.Match[str]) -> tuple[str, str, str | None]:
     return key, val_part, key_err
 
 
+def _validate_quoted_scalar_tail(rest_raw: str) -> str | None:
+    """Validate text after a closing scalar quote; allow only whitespace and `#` comments."""
+    j = 0
+    rn = len(rest_raw)
+    while j < rn:
+        rc = rest_raw[j]
+        if rc in (" ", "\t", "\r", "\n"):
+            j += 1
+            continue
+        if rc == "#" and j > 0 and rest_raw[j - 1] in (" ", "\t", "\r", "\n"):
+            while j < rn and rest_raw[j] not in ("\r", "\n"):
+                j += 1
+            continue
+        return f"Trailing characters after closing quote: {rest_raw[j:].strip()!r}"
+    return None
+
+
 def _parse_yaml_double_quoted(raw: str) -> tuple[str, str | None]:
     """Parse a double-quoted YAML 1.2 scalar; returns (value, error_or_none)."""
     out: list[str] = []
@@ -107,12 +124,9 @@ def _parse_yaml_double_quoted(raw: str) -> tuple[str, str | None]:
         if ch == '"':
             rest_raw = raw[i + 1 :]
             if rest_raw:
-                if rest_raw[0] in (" ", "\t"):
-                    rest = rest_raw.strip()
-                    if rest and not rest.startswith("#"):
-                        return "".join(out), f"Trailing characters after closing quote: {rest!r}"
-                else:
-                    return "".join(out), f"Trailing characters after closing quote: {rest_raw.strip()!r}"
+                tail_err = _validate_quoted_scalar_tail(rest_raw)
+                if tail_err is not None:
+                    return "".join(out), tail_err
             return "".join(out), None
         if ch in ("\r", "\n"):
             # YAML 1.2 §7.3.1: discard unescaped trailing s-white before folded line break
@@ -149,12 +163,9 @@ def _parse_yaml_single_quoted(raw: str) -> tuple[str, str | None]:
                 continue
             rest_raw = raw[i + 1 :]
             if rest_raw:
-                if rest_raw[0] in (" ", "\t"):
-                    rest = rest_raw.strip()
-                    if rest and not rest.startswith("#"):
-                        return "".join(out), f"Trailing characters after closing quote: {rest!r}"
-                else:
-                    return "".join(out), f"Trailing characters after closing quote: {rest_raw.strip()!r}"
+                tail_err = _validate_quoted_scalar_tail(rest_raw)
+                if tail_err is not None:
+                    return "".join(out), tail_err
             return "".join(out), None
         if ch in ("\r", "\n"):
             # YAML 1.2 §7.3.2: discard trailing s-white before folded line break

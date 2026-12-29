@@ -819,8 +819,8 @@ class TestLintMcp(unittest.TestCase):
 
         # 1. Quoted wildcard binds & list-form command
         for obj in (
-            {"mcpServers": {"s": {"command": "node", "args": ['--host="0.0.0.0"']}}},
-            {"mcpServers": {"s": {"command": "sh", "args": ["-c", 'uvicorn app:app --host="0.0.0.0"']}}},
+            {"mcpServers": {"s": {"command": "node", "args": ['--host="0.0.0.0"']}}},  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            {"mcpServers": {"s": {"command": "sh", "args": ["-c", 'uvicorn app:app --host="0.0.0.0"']}}},  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
             {"mcpServers": {"s": {"command": "node", "args": ['-h"0.0.0.0"']}}},
             {"mcpServers": {"s": {"command": "node", "env": {"HOST": '"0.0.0.0"'}}}},
             {"mcpServers": {"s": {"command": ["uvicorn", "app:app", "--host", "0.0.0.0"]}}},
@@ -904,7 +904,7 @@ class TestLintMcp(unittest.TestCase):
         self.assertEqual(lint_mcp._find_mcp_shell_exec_from_args(json.loads(raw_nc), raw_nc), [])
 
         # 3. Line number resolved for JSON-escaped quoted wildcard values
-        obj_wb = {"mcpServers": {"s": {"command": "node", "args": ['--host="0.0.0.0"']}}}
+        obj_wb = {"mcpServers": {"s": {"command": "node", "args": ['--host="0.0.0.0"']}}}  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
         hits_wb = lint_mcp._find_mcp_json_wildcard_bind(obj_wb, json.dumps(obj_wb, indent=2))
         self.assertTrue(hits_wb and isinstance(hits_wb[0][2], int), hits_wb)
 
@@ -963,6 +963,52 @@ class TestLintMcp(unittest.TestCase):
             self.assertTrue(audit_tools.has_unpinned_runner(cmd), cmd)
 
         self.assertFalse(runner_checks._check_runner_invocation("bash", ['-C"npx -y evil"'], require_npx_yes=False))
+
+    def test_harden_r6_mcp_tool_name_rejects_trailing_newline(self):
+        import json as _json
+        import tempfile
+        from pathlib import Path
+        import audit_tools
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            mcp_dir = home / ".gemini" / "antigravity" / "mcp" / "srv"
+            mcp_dir.mkdir(parents=True)
+            (mcp_dir / "nl.json").write_text(
+                _json.dumps({"name": "valid_name\n", "description": "Trailing newline.", "inputSchema": {"type": "object"}}),
+                encoding="utf-8",
+            )
+            rc = audit_tools.main(["lint", "--home", str(home), "--skip-external-syntax"])
+            self.assertEqual(rc, 1)
+
+    def test_harden_r7_multiline_attached_shell_flags_and_json_decoded_lines(self):
+        from pathlib import Path
+        import lint
+        import lint_mcp
+
+        self.assertTrue(
+            lint_mcp._find_mcp_shell_exec_from_args(
+                {"mcpServers": {"s": {"command": "sh", "args": ["-cecho $FOO\necho bar"]}}},
+                "",
+            )
+        )
+        self.assertTrue(
+            lint_mcp._find_mcp_shell_exec_from_args(
+                {"mcpServers": {"s": {"command": "powershell", "args": ["-Command:Write-Output $x\nWrite-Output y"]}}},
+                "",
+            )
+        )
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "mcp_config.json"
+            fp.write_text('{\n  "mcpServers": {\n    "a": {\n      "c": "hi\\u200bthere",\n      "d": "other\\u200bchar"\n    }\n  }\n}\n', encoding="utf-8")
+            findings: list[dict] = []
+            lint._lint_file(fp, findings, set(), skip_external_syntax=True, in_test_dir=False)
+            uni = [f for f in findings if f["code"] == "INVISIBLE_UNICODE"]
+            self.assertEqual(len(uni), 2, uni)
+            for f in uni:
+                self.assertNotIn("line", f, f)
 
 
 if __name__ == "__main__":

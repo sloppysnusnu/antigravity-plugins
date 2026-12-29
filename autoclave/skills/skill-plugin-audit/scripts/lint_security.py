@@ -64,6 +64,7 @@ from shell_lexer import (
     _REDIR_TOKEN_RE,
     _extract_embedded_subshells,
     _extract_env_split_payload,
+    _extract_env_split_with_consumed,
     _find_matching_group_end,
     _is_wrapper_positional_arg,
     _is_wrapper_value_flag,
@@ -504,11 +505,15 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
             if skip_env_val:
                 skip_env_val = False
                 continue
-            env_payload = _extract_env_split_payload(words, wi, w_unq)
-            if env_payload is not None and "|" in env_payload:
-                ps, b64 = _scan_pipeline_text(env_payload, _depth + 1)
-                has_ps = has_ps or ps
-                has_b64 = has_b64 or b64
+            env_split = _extract_env_split_with_consumed(words, wi, w_unq)
+            if env_split is not None:
+                raw_env_payload, consumed = env_split
+                extra_tail = words[wi + consumed :]
+                env_payload = " ".join([raw_env_payload] + extra_tail) if extra_tail else raw_env_payload
+                if "|" in env_payload:
+                    ps, b64 = _scan_pipeline_text(env_payload, _depth + 1)
+                    has_ps = has_ps or ps
+                    has_b64 = has_b64 or b64
             if _is_wrapper_value_flag("env", w_unq):
                 skip_env_val = True
                 continue

@@ -1336,6 +1336,37 @@ class TestOptimizerScoring(unittest.TestCase):
             self.assertFalse(res_fp["accepted"])
             self.assertEqual(res_fp["margin"], {"delta_query_passed": 1, "delta_run_correct": 3, "delta_fp": 1, "delta_run_fp": 2})
 
+    def test_verify_worker_transcript_ignores_benign_metadata_and_catches_nested_tool_calls(self) -> None:
+        import optimizer_tools
+
+        benign = {
+            "type": "message",
+            "role": "assistant",
+            "content": "Here is a summary.",
+            "metadata": {
+                "tool": "not-a-call",
+                "call_id": "abc-123",
+                "tool_name": "docs_note",
+            },
+        }
+        self.assertEqual(optimizer_tools._count_transcript_tool_events(benign), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            clean = Path(td) / "benign_metadata.jsonl"
+            clean.write_text(json.dumps(benign) + "\n", encoding="utf-8")
+            self.assertEqual(optimizer_tools.verify_worker_transcript(clean), (True, 0))
+
+            for nested in (
+                {"message": {"tool_calls": [{"name": "read_file"}]}},
+                {"type": "tool_use", "name": "read_file"},
+            ):
+                self.assertGreater(optimizer_tools._count_transcript_tool_events(nested), 0, nested)
+                dirty = Path(td) / "nested_tool.jsonl"
+                dirty.write_text(json.dumps(nested) + "\n", encoding="utf-8")
+                ok, cnt = optimizer_tools.verify_worker_transcript(dirty)
+                self.assertFalse(ok, nested)
+                self.assertGreater(cnt, 0, nested)
+
 
 if __name__ == "__main__":
     unittest.main()
