@@ -1,243 +1,32 @@
+"""Feature-grouped unit tests for skill-trigger-optimizer (batch scoring, trajectory metrics, transcripts, and selection gates)."""
+
+from __future__ import annotations
+
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
 
-SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "skills" / "skill-trigger-optimizer" / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+from _helpers import (
+    OPT_SCRIPTS_DIR as SCRIPTS_DIR,
+    PLUGIN_ROOT,
+    catalog,
+    desc_hygiene,
+    optimizer_tools,
+    run_optimizer_cli as _run_cli,
+    scoring,
+    yaml_rewrite,
+)
 
 
-class TestTask1CoreLoaderAndPrepare(unittest.TestCase):
-    def test_load_audit_tools_missing_fails_fast(self):
-        import optimizer_tools
-
-        with self.assertRaises(FileNotFoundError):
-            optimizer_tools.load_audit_tools(Path(r"C:\nonexistent\audit_tools.py"))
-
-    def test_resolve_owned_targets_refuses_non_owned(self):
-        import optimizer_tools
-
-        inv = {
-            "skills": [
-                {
-                    "slug": "third-party-skill",
-                    "name": "third-party-skill",
-                    "ownership": "THIRD_PARTY_LOCAL",
-                    "enabled": True,
-                    "path": "/tmp/third-party-skill/SKILL.md",
-                }
-            ]
-        }
-        catalog = [
-            {
-                "slug": "third-party-skill",
-                "name": "third-party-skill",
-                "description": "Use when testing.",
-                "ownership": "THIRD_PARTY_LOCAL",
-                "enabled": True,
-                "path": "/tmp/third-party-skill/SKILL.md",
-            }
-        ]
-        with self.assertRaises(ValueError) as ctx:
-            optimizer_tools.resolve_owned_targets("skill:third-party-skill", inv, catalog)
-        self.assertIn("--owner", str(ctx.exception))
-
-    def test_resolve_owned_targets_pairwise_accepts_two_owned_and_refuses_mixed(self):
-        import optimizer_tools
-
-        inv = {
-            "skills": [
-                {"slug": "a", "name": "a", "ownership": "OWNED", "enabled": True, "path": "/a"},
-                {"slug": "b", "name": "b", "ownership": "OWNED", "enabled": True, "path": "/b"},
-                {"slug": "c", "name": "c", "ownership": "BUILTIN", "enabled": True, "path": "/c"},
-            ]
-        }
-        catalog = [
-            {"slug": "a", "name": "a", "description": "Use when a.", "ownership": "OWNED", "enabled": True, "path": "/a"},
-            {"slug": "b", "name": "b", "description": "Use when b.", "ownership": "OWNED", "enabled": True, "path": "/b"},
-            {"slug": "c", "name": "c", "description": "Use when c.", "ownership": "BUILTIN", "enabled": True, "path": "/c"},
-        ]
-        mode, targets = optimizer_tools.resolve_owned_targets("pair:a,b", inv, catalog)
-        self.assertEqual(mode, "pair")
-        self.assertEqual([t["slug"] for t in targets], ["a", "b"])
-
-        with self.assertRaises(ValueError):
-            optimizer_tools.resolve_owned_targets("pair:a,c", inv, catalog)
-
-    def test_load_catalog_excludes_disabled_by_default_and_sorts_alpha(self):
-        import optimizer_tools
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            for slug, name, desc in [
-                ("z-skill", "Zeta", "Use when testing zeta."),
-                ("a-skill", "alpha", "Use when testing alpha."),
-                ("d-skill", "Disabled", "Use when disabled."),
-            ]:
-                p = root / slug / "SKILL.md"
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(f"---\nname: {name}\ndescription: {desc}\n---\n# Body\n", encoding="utf-8")
-
-            inv_path = root / "inventory.json"
-            inv_path.write_text(
-                json.dumps(
-                    {
-                        "skills": [
-                            {"slug": "z-skill", "name": "Zeta", "ownership": "OWNED", "enabled": True, "path": str(root / "z-skill" / "SKILL.md")},
-                            {"slug": "a-skill", "name": "alpha", "ownership": "OWNED", "enabled": True, "path": str(root / "a-skill" / "SKILL.md")},
-                            {"slug": "d-skill", "name": "Disabled", "ownership": "OWNED", "enabled": False, "path": str(root / "d-skill" / "SKILL.md")},
-                        ]
-                    }
-                ),
-                encoding="utf-8",
-            )
-            _, cat_default = optimizer_tools.load_catalog(root, [], include_disabled=False, inventory_path=inv_path)
-            self.assertEqual([c["name"] for c in cat_default], ["alpha", "Zeta"])
-
-            _, cat_all = optimizer_tools.load_catalog(root, [], include_disabled=True, inventory_path=inv_path)
-            self.assertEqual([c["name"] for c in cat_all], ["alpha", "Disabled", "Zeta"])
-
-    def test_bm25_strips_negative_clauses_and_downweights_boilerplate(self):
-        import optimizer_tools
-
-        catalog = [
-            {
-                "slug": "target",
-                "name": "target",
-                "description": "Use when profiling Python CPU flamegraphs and memory leaks (not for Java profiling).",
-            },
-            {
-                "slug": "true-comp",
-                "name": "true-comp",
-                "description": "Use when benchmarking Python memory leaks and slow functions.",
-            },
-            {
-                "slug": "neg-only",
-                "name": "neg-only",
-                "description": "Use when editing Rust crates (not for Python CPU flamegraphs or memory leaks).",
-            },
-            {
-                "slug": "unrelated",
-                "name": "unrelated",
-                "description": "Use when creating PowerShell scripts for Windows.",
-            },
-        ]
-        ranked = optimizer_tools.rank_competitors_bm25({"target"}, catalog, top_k=3)
-        self.assertEqual(ranked[0]["slug"], "true-comp")
-        self.assertGreater(ranked[0]["score"], ranked[1]["score"])
-        # neg-only should have 0 overlap on stripped Python/flamegraphs/memory tokens
-        neg_entry = next(r for r in ranked if r["slug"] == "neg-only")
-        self.assertLess(neg_entry["score"], ranked[0]["score"])
-
-    def test_extract_tdd_misrouted_handles_strings_and_dicts(self):
-        import optimizer_tools
-
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "tdd.json"
-            p.write_text(
-                json.dumps(
-                    {
-                        "trigger_eval": {
-                            "misrouted": [
-                                "plain prompt A",
-                                {"prompt": "dict prompt B", "expected": "foo"},
-                                {"query": "dict query C"},
-                            ]
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            res = optimizer_tools.extract_tdd_misrouted(p)
-            self.assertEqual(res, ["plain prompt A", "dict prompt B", "dict query C"])
-
-
-class TestTask2CandidatePreCheckAndUnslop(unittest.TestCase):
-    def test_check_candidate_hard_length_boundaries(self):
-        import optimizer_tools
-
-        d500 = "Use when " + ("a" * 491)
-        self.assertEqual(len(d500), 500)
-        self.assertEqual(optimizer_tools.check_candidate_hard("my-skill", d500), [])
-
-        d501 = d500 + "b"
-        errs = optimizer_tools.check_candidate_hard("my-skill", d501)
-        self.assertTrue(any(e["code"] == "DESC_TOO_LONG" for e in errs))
-
-        # Combined boundary: len(name) + 2 + len(desc) > 1024
-        long_name = "n" * 522
-        self.assertEqual(len(long_name) + 2 + len(d500), 1024)
-        self.assertEqual(optimizer_tools.check_candidate_hard(long_name, d500), [])
-        errs2 = optimizer_tools.check_candidate_hard(long_name + "x", d500)
-        self.assertTrue(any(e["code"] == "COMBINED_TOO_LONG" for e in errs2))
-
-    def test_check_candidate_hard_use_when_and_workflow_leakage(self):
-        import optimizer_tools
-
-        errs = optimizer_tools.check_candidate_hard("s", "A helpful tool for things.")
-        self.assertTrue(any(e["code"] == "MISSING_USE_WHEN" for e in errs))
-
-        errs_wf = optimizer_tools.check_candidate_hard(
-            "s",
-            "Use when debugging builds. First runs lint, then compiles, finally deploys.",
-        )
-        self.assertTrue(any(e["code"] == "WORKFLOW_LEAKAGE" for e in errs_wf))
-
-    def test_run_unslop_advisory_disabled_and_missing(self):
-        import optimizer_tools
-
-        res_off = optimizer_tools.run_unslop_advisory("Use when A.", "Use when B.", disabled=True)
-        self.assertTrue(res_off["skipped"])
-
-        # Built-in portable engine runs even if an external unslop_path does not exist
-        res_portable = optimizer_tools.run_unslop_advisory(
-            "Use when A.",
-            "Use when B.",
-            unslop_path=Path(r"C:\nonexistent\unslop.mjs"),
-        )
-        self.assertFalse(res_portable["skipped"])
-        self.assertEqual(res_portable["engine"], "portable-python")
-
-    def test_run_unslop_advisory_portable_slop_and_drift(self):
-        import optimizer_tools
-
-        base = "Use when auditing Python 3.15 scripts for memory leaks."
-        # Padded + drops 3.15 + adds extra words
-        cand = (
-            "Use when seamlessly leveraging a comprehensive robust workflow for auditing "
-            "Python scripts, flamegraphs, and memory leaks across your entire codebase."
-        )
-        res = optimizer_tools.run_unslop_advisory(base, cand)
-        self.assertFalse(res["skipped"])
-        self.assertIn("slop_findings", res)
-        self.assertIn("check_warnings", res)
-        self.assertTrue(len(res["slop_findings"]) >= 1)
-        self.assertTrue(any(w.get("code") == "DROPPED_FACT" for w in res["check_warnings"]))
-
-
-class TestTask3CatalogRenderTranscriptAndScoring(unittest.TestCase):
-    def test_render_catalog_paired_shuffle_determinism(self):
-        import optimizer_tools
-
-        catalog = [
-            {"slug": f"s{i}", "name": f"Skill-{i:02d}", "description": f"Use when {i}."}
-            for i in range(10)
-        ]
-        rep1 = optimizer_tools.render_catalog_for_rep(catalog, {"s0": "Use when override."}, "q1", 1)
-        self.assertEqual([c["name"] for c in rep1], sorted(c["name"] for c in catalog))
-        self.assertEqual(rep1[0]["description"], "Use when override.")
-
-        rep2_a = optimizer_tools.render_catalog_for_rep(catalog, {}, "q1", 2)
-        rep2_b = optimizer_tools.render_catalog_for_rep(catalog, {"s0": "Use when override."}, "q1", 2)
-        self.assertEqual([c["slug"] for c in rep2_a], [c["slug"] for c in rep2_b])
-        self.assertNotEqual([c["slug"] for c in rep2_a], [c["slug"] for c in rep1])
-
+class TestOptimizerScoring(unittest.TestCase):
     def test_verify_worker_transcript_flags_read_file(self):
         import optimizer_tools
 
@@ -310,78 +99,24 @@ class TestTask3CatalogRenderTranscriptAndScoring(unittest.TestCase):
         cont_better = {"query_passed": 6, "fp_count": 0, "run_correct": 20, "run_fp_count": 0, "total_desc_len": 220}
         self.assertTrue(optimizer_tools.evaluate_holdout_gate(base, cont_better)["accepted"])
 
-        # Full tie -> shorter wins
+        # Full tie -> rejected by default; shorter wins only with allow_length_tiebreak=True
         shorter = {"query_passed": 6, "fp_count": 0, "run_correct": 18, "run_fp_count": 0, "total_desc_len": 150}
-        self.assertTrue(optimizer_tools.evaluate_holdout_gate(base, shorter)["accepted"])
+        res_def = optimizer_tools.evaluate_holdout_gate(base, shorter)
+        self.assertFalse(res_def["accepted"])
+        self.assertEqual(
+            res_def["margin"],
+            {"delta_query_passed": 0, "delta_run_correct": 0, "delta_fp": 0, "delta_run_fp": 0},
+        )
+        res_opt = optimizer_tools.evaluate_holdout_gate(base, shorter, allow_length_tiebreak=True)
+        self.assertTrue(res_opt["accepted"])
+        self.assertEqual(
+            res_opt["margin"],
+            {"delta_query_passed": 0, "delta_run_correct": 0, "delta_fp": 0, "delta_run_fp": 0},
+        )
 
         longer = {"query_passed": 6, "fp_count": 0, "run_correct": 18, "run_fp_count": 0, "total_desc_len": 250}
-        self.assertFalse(optimizer_tools.evaluate_holdout_gate(base, longer)["accepted"])
+        self.assertFalse(optimizer_tools.evaluate_holdout_gate(base, longer, allow_length_tiebreak=True)["accepted"])
 
-
-class TestTask4YamlStateMachineDiffAndApply(unittest.TestCase):
-    def test_replace_frontmatter_inline_quoted_and_block_scalars(self):
-        import optimizer_tools
-
-        audit_mod = optimizer_tools.load_audit_tools()
-        new_desc = "Use when auditing YAML blocks: handles #tags and \"quotes\" cleanly."
-        samples = [
-            "---\nname: demo\ndescription: Old inline desc.\nextra: keep-me\n---\n# Body\nLine 2\n",
-            '---\r\nname: demo\r\ndescription: "Old quoted: desc"\r\nextra: keep-me\r\n---\r\n# Body\r\nLine 2\r\n',
-            "---\nname: demo\ndescription: >-\n  Old multiline\n  block scalar.\n\nextra: keep-me\n---\n# Body\nLine 2\n",
-            "---\nname: demo\ndescription: |\n  Old pipe\n  block scalar.\nextra: keep-me\n---\n# Body\nLine 2\n",
-        ]
-        for raw in samples:
-            updated = optimizer_tools.replace_frontmatter_description(raw, new_desc, audit_mod)
-            is_crlf = "\r\n" in raw
-            if is_crlf:
-                self.assertIn("\r\n", updated)
-                self.assertNotIn("\n", updated.replace("\r\n", ""))
-            self.assertIn("extra: keep-me", updated)
-            self.assertIn("# Body", updated)
-            self.assertIn("Line 2", updated)
-            parsed_name, parsed_desc, _ = audit_mod.parse_frontmatter(updated)
-            self.assertEqual(parsed_name, "demo")
-            self.assertEqual(parsed_desc, new_desc)
-
-    def test_replace_frontmatter_round_trip_with_colons_and_hashes(self):
-        import optimizer_tools
-
-        audit_mod = optimizer_tools.load_audit_tools()
-        raw = "---\nname: demo\ndescription: Use when old.\n---\n# Title\n"
-        tricky = 'Use when fixing config: foo #bar and "baz" (not for Rust; use rust-skill instead).'
-        updated = optimizer_tools.replace_frontmatter_description(raw, tricky, audit_mod)
-        _, parsed_desc, _ = audit_mod.parse_frontmatter(updated)
-        self.assertEqual(parsed_desc, tricky)
-
-    def test_apply_description_and_lint_atomic_and_checks_fm_warnings(self):
-        import optimizer_tools
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            skill_dir = root / ".agents" / "skills" / "demo-skill"
-            skill_dir.mkdir(parents=True, exist_ok=True)
-            skill_md = skill_dir / "SKILL.md"
-            skill_md.write_text(
-                "---\nname: demo-skill\ndescription: Use when testing old description.\n---\n\n# Demo\nShort body.\n",
-                encoding="utf-8",
-            )
-            out_dir = root / "opt_out"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            new_desc = "Use when testing optimized description (not for other tasks)."
-            res = optimizer_tools.apply_description_and_lint(
-                skill_path=skill_md,
-                slug="demo-skill",
-                new_desc=new_desc,
-                out_dir=out_dir,
-                home=root,
-            )
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["lint_error_count"], 0)
-            self.assertEqual(res["fm_warnings"], [])
-            self.assertIn(new_desc, skill_md.read_text(encoding="utf-8"))
-
-
-class TestFinalReviewFixes(unittest.TestCase):
     def test_cmd_score_and_cmd_select_holdout_end_to_end_with_total_desc_len(self):
         import optimizer_tools
 
@@ -426,54 +161,19 @@ class TestFinalReviewFixes(unittest.TestCase):
 
             base_score = root / "base_score.json"
             fin_score = root / "fin_score.json"
-            self.assertEqual(
-                optimizer_tools.main(["score", "--eval-set", str(eval_path), "--results", str(base_res), "--split", "test", "--out", str(base_score)]),
-                0,
-            )
-            self.assertEqual(
-                optimizer_tools.main(["score", "--eval-set", str(eval_path), "--results", str(fin_res), "--split", "test", "--overrides", str(ov_path), "--out", str(fin_score)]),
-                0,
-            )
+            rc_b, _, _ = _run_cli(["score", "--eval-set", str(eval_path), "--results", str(base_res), "--split", "test", "--out", str(base_score)])
+            self.assertEqual(rc_b, 0)
+            rc_f, _, _ = _run_cli(["score", "--eval-set", str(eval_path), "--results", str(fin_res), "--split", "test", "--overrides", str(ov_path), "--out", str(fin_score)])
+            self.assertEqual(rc_f, 0)
             self.assertEqual(json.loads(base_score.read_text(encoding="utf-8"))["total_desc_len"], len("Use when old."))
             self.assertEqual(json.loads(fin_score.read_text(encoding="utf-8"))["total_desc_len"], len("Use when improved."))
-            self.assertEqual(
-                optimizer_tools.main(["select", "--mode", "holdout", "--baseline", str(base_score), "--finalist", str(fin_score)]),
-                0,
-            )
+            rc_sel, out_sel, _ = _run_cli(["select", "--mode", "holdout", "--baseline", str(base_score), "--finalist", str(fin_score)])
+            self.assertEqual(rc_sel, 0)
+            self.assertTrue(json.loads(out_sel)["accepted"])
             # Missing required args for select should fail with exit 1 (ValueError), not TypeError
-            self.assertEqual(optimizer_tools.main(["select", "--mode", "train"]), 1)
-
-    def test_apply_preserves_lf_and_crlf_line_endings_on_disk(self):
-        import optimizer_tools
-
-        for label, eol in [("lf", b"\n"), ("crlf", b"\r\n")]:
-            with tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                skill_md = root / ".agents" / "skills" / f"demo-{label}" / "SKILL.md"
-                skill_md.parent.mkdir(parents=True, exist_ok=True)
-                content = (
-                    b"---" + eol
-                    + f"name: demo-{label}".encode() + eol
-                    + b"description: Use when old." + eol
-                    + b"---" + eol
-                    + b"# Body" + eol
-                )
-                skill_md.write_bytes(content)
-                res = optimizer_tools.apply_description_and_lint(
-                    skill_path=skill_md,
-                    slug=f"demo-{label}",
-                    new_desc="Use when testing preserved line endings cleanly.",
-                    out_dir=root / "out",
-                    home=root,
-                )
-                self.assertTrue(res["ok"])
-                raw_after = skill_md.read_bytes()
-                self.assertNotIn(b"\r\r\n", raw_after)
-                if eol == b"\n":
-                    self.assertNotIn(b"\r\n", raw_after)
-                else:
-                    self.assertIn(b"\r\n", raw_after)
-                    self.assertNotIn(b"\n", raw_after.replace(b"\r\n", b""))
+            rc_bad, _, err_bad = _run_cli(["select", "--mode", "train"])
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("--candidates", err_bad)
 
     def test_verify_worker_transcript_ignores_prompt_text_and_cli_works(self):
         import optimizer_tools
@@ -485,7 +185,9 @@ class TestFinalReviewFixes(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(optimizer_tools.verify_worker_transcript(prompt_mentions), (True, 0))
-            self.assertEqual(optimizer_tools.main(["verify-transcript", "--path", str(prompt_mentions)]), 0)
+            rc_ok, out_ok, _ = _run_cli(["verify-transcript", "--path", str(prompt_mentions)])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(json.loads(out_ok)["ok"])
 
             real_call = Path(td) / "real_call.jsonl"
             real_call.write_text(
@@ -493,7 +195,9 @@ class TestFinalReviewFixes(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(optimizer_tools.verify_worker_transcript(real_call), (False, 1))
-            self.assertEqual(optimizer_tools.main(["verify-transcript", "--path", str(real_call)]), 1)
+            rc_fail, out_fail, _ = _run_cli(["verify-transcript", "--path", str(real_call)])
+            self.assertEqual(rc_fail, 1)
+            self.assertFalse(json.loads(out_fail)["ok"])
 
     def test_evaluate_holdout_gate_blocks_baseline_errors(self):
         import optimizer_tools
@@ -518,53 +222,6 @@ class TestFinalReviewFixes(unittest.TestCase):
         self.assertEqual(summary["error_count"], 2)
         self.assertTrue(summary["fail_fast"])
         self.assertEqual(summary["fp_count"], 1)
-
-
-class TestThreeAuditorHardeningFixes(unittest.TestCase):
-    def test_apply_rolls_back_on_lint_failure_and_ignores_stale_lint_file(self):
-        import optimizer_tools
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            skill_md = root / ".agents" / "skills" / "demo" / "SKILL.md"
-            skill_md.parent.mkdir(parents=True, exist_ok=True)
-            orig = "---\nname: demo\ndescription: Use when original.\n---\n# Body\n"
-            skill_md.write_bytes(orig.encode("utf-8"))
-            out_dir = root / "out"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            # Plant a stale PASS lint file
-            stale = out_dir / "post_lint_demo.json"
-            stale.write_text(json.dumps({"error_count": 0, "warning_count": 0, "findings": []}), encoding="utf-8")
-
-            # Apply a >500-char description so real lint emits FM_DESC_TOO_LONG -> must roll back!
-            long_desc = "Use when " + ("x" * 510)
-            res = optimizer_tools.apply_description_and_lint(
-                skill_path=skill_md,
-                slug="demo",
-                new_desc=long_desc,
-                out_dir=out_dir,
-                home=root,
-            )
-            self.assertFalse(res["ok"])
-            self.assertTrue(res["rolled_back"])
-            self.assertEqual(skill_md.read_text(encoding="utf-8"), orig)
-
-    def test_apply_sanitizes_slug_filename(self):
-        import optimizer_tools
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            skill_md = root / ".agents" / "skills" / "demo" / "SKILL.md"
-            skill_md.parent.mkdir(parents=True, exist_ok=True)
-            skill_md.write_text("---\nname: demo\ndescription: Use when old.\n---\n# Body\n", encoding="utf-8")
-            with self.assertRaises(ValueError):
-                optimizer_tools.apply_description_and_lint(
-                    skill_path=skill_md,
-                    slug="../escape",
-                    new_desc="Use when new.",
-                    out_dir=root / "out",
-                    home=root,
-                )
 
     def test_score_batch_rejects_duplicates_unmatched_and_empty(self):
         import optimizer_tools
@@ -619,117 +276,6 @@ class TestThreeAuditorHardeningFixes(unittest.TestCase):
             )
             self.assertEqual(optimizer_tools.verify_worker_transcript(nested), (False, 1))
 
-    def test_bom_prefixed_skill_md_and_trailing_colon_and_null_trigger_eval(self):
-        import optimizer_tools
-
-        audit_mod = optimizer_tools.load_audit_tools()
-        bom_raw = "\ufeff---\nname: demo\ndescription: Use when old.\n---\n# Body\n"
-        updated = optimizer_tools.replace_frontmatter_description(bom_raw, "Use when testing trailing colon:", audit_mod)
-        _, parsed_desc, _ = audit_mod.parse_frontmatter(updated.lstrip("\ufeff"))
-        self.assertEqual(parsed_desc, "Use when testing trailing colon:")
-
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "null_tdd.json"
-            p.write_text(json.dumps({"trigger_eval": None}), encoding="utf-8")
-            self.assertEqual(optimizer_tools.extract_tdd_misrouted(p), [])
-
-
-class TestPortableDescHygiene(unittest.TestCase):
-    def test_slop_tiers_and_proper_noun_guard(self):
-        import desc_hygiene
-
-        # Padded AI slop -> flagged with strong + medium + plain-word hints
-        res = desc_hygiene.lint_description(
-            "Use when seamlessly leveraging a comprehensive robust pipeline to streamline workflows."
-        )
-        words = {f["text"] for f in res["slop_findings"]}
-        self.assertIn("seamlessly", words)
-        self.assertIn("leveraging", words)
-        self.assertIn("comprehensive", words)
-        self.assertIn("robust", words)
-        self.assertGreater(res["slop_score"], 0)
-
-        # Clean technical description -> 0 slop
-        clean = desc_hygiene.lint_description(
-            "Use when auditing Minecraft 1.12.2 CraftTweaker .zs scripts (not for 1.21 Fabric mods)."
-        )
-        self.assertEqual(clean["slop_findings"], [])
-        self.assertEqual(clean["slop_score"], 0.0)
-
-        # Mid-sentence proper noun ("Pivotal Tracker") should not trigger 'pivotal'
-        proper = desc_hygiene.lint_description(
-            "Use when syncing tickets from Pivotal Tracker boards to local markdown."
-        )
-        self.assertEqual(proper["slop_findings"], [])
-
-    def test_fact_preservation_and_opposite_modal_drift(self):
-        import desc_hygiene
-
-        base = "Use when auditing external MCP servers in Python 3.15 using audit_tools.py (must not edit files)."
-        cand = "Use when auditing internal servers in Python (may edit files)."
-        chk = desc_hygiene.check_description_drift(base, cand)
-        codes = {w["code"] for w in chk["check_warnings"]}
-        self.assertIn("DROPPED_FACT", codes)
-        self.assertIn("OPPOSITE_WORD", codes)
-        self.assertIn("MODAL_CHANGED", codes)
-        dropped_tokens = set().union(*(set(w.get("tokens", [])) for w in chk["check_warnings"] if w["code"] == "DROPPED_FACT"))
-        self.assertIn("3.15", dropped_tokens)
-        self.assertIn("MCP", dropped_tokens)
-        self.assertIn("audit_tools.py", dropped_tokens)
-
-    def test_optimizer_tools_uses_portable_hygiene_with_zero_node_dependency(self):
-        import optimizer_tools
-
-        res = optimizer_tools.run_unslop_advisory(
-            "Use when auditing Python 3.15 scripts.",
-            "Use when seamlessly leveraging a comprehensive robust workflow for Python scripts.",
-        )
-        self.assertFalse(res["skipped"])
-        self.assertEqual(res.get("engine"), "portable-python")
-        self.assertTrue(len(res["slop_findings"]) >= 2)
-        self.assertTrue(any(w["code"] == "DROPPED_FACT" for w in res["check_warnings"]))
-
-        res_off = optimizer_tools.run_unslop_advisory("Use when A.", "Use when B.", disabled=True)
-        self.assertTrue(res_off["skipped"])
-
-
-class TestNineHeliumFixes(unittest.TestCase):
-    def test_apply_rolls_back_on_corrupt_lint_json(self):
-        import optimizer_tools
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            skill_path = root / "SKILL.md"
-            original_bytes = b"---\nname: demo\ndescription: Old desc\n---\n\nBody\n"
-            skill_path.write_bytes(original_bytes)
-            out_dir = root / "out"
-            lint_out = out_dir / "post_lint_demo.json"
-
-            def fake_run(*args, **kwargs):
-                lint_out.write_text("{not valid json", encoding="utf-8")
-                return subprocess.CompletedProcess(args[0], 0, stdout="", stderr="")
-
-            fake_audit = mock.Mock()
-            fake_audit.scan_inventory.return_value = ({"skills": []}, [])
-            fake_audit.resolve_target.return_value = {"skills": [{"path": str(skill_path), "ownership": "OWNED"}]}
-            with (
-                mock.patch.object(optimizer_tools, "load_audit_tools", return_value=fake_audit),
-                mock.patch.object(
-                    optimizer_tools,
-                    "replace_frontmatter_description",
-                    return_value="---\nname: demo\ndescription: New desc\n---\n\nBody\n",
-                ),
-                mock.patch.object(optimizer_tools.subprocess, "run", side_effect=fake_run),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "rolled back"):
-                    optimizer_tools.apply_description_and_lint(
-                        skill_path=skill_path,
-                        slug="demo",
-                        new_desc="New desc",
-                        out_dir=out_dir,
-                    )
-            self.assertEqual(skill_path.read_bytes(), original_bytes)
-
     def test_select_train_finalist_penalizes_errors_and_gate_rejects_partial_or_zero_denominators(self):
         import optimizer_tools
 
@@ -746,84 +292,6 @@ class TestNineHeliumFixes(unittest.TestCase):
         self.assertFalse(optimizer_tools.evaluate_holdout_gate({**base, "query_total": 0}, {**fin, "query_total": 0})["accepted"])
         self.assertFalse(optimizer_tools.evaluate_holdout_gate({**base, "run_total": 0}, {**fin, "run_total": 0})["accepted"])
         self.assertTrue(optimizer_tools.evaluate_holdout_gate(base, fin)["accepted"])
-
-    def test_replace_frontmatter_description_preserves_trailing_blank_lines(self):
-        import optimizer_tools
-
-        raw = (
-            "---\n"
-            "name: demo-skill\n"
-            "description: >-\n"
-            "  First paragraph.\n"
-            "\n"
-            "  Second paragraph.\n"
-            "\n"
-            "license: MIT\n"
-            "\n"
-            "---\n"
-            "# Body\n"
-        )
-        updated = optimizer_tools.replace_frontmatter_description(raw, "Updated description.")
-        self.assertEqual(
-            updated,
-            "---\n"
-            "name: demo-skill\n"
-            "description: Updated description.\n"
-            "\n"
-            "license: MIT\n"
-            "\n"
-            "---\n"
-            "# Body\n",
-        )
-
-    def test_contraction_negators_straight_and_curly(self):
-        import desc_hygiene
-
-        baseline = "Do not write files."
-        for candidate in ("Don't write files.", "Don\u2019t write files."):
-            with self.subTest(candidate=candidate):
-                warnings = desc_hygiene.check_description_drift(baseline, candidate)["check_warnings"]
-                self.assertEqual([w for w in warnings if w["code"] == "OPPOSITE_WORD"], [])
-
-    def test_modal_negation_and_dropped_modal_drift(self):
-        import desc_hygiene
-
-        self.assertEqual(desc_hygiene._modals_of("Not required to restart."), {"discouraged"})
-        self.assertEqual(desc_hygiene._modals_of("Not allowed to edit files."), {"forbidden"})
-        self.assertEqual(desc_hygiene._modals_of("Not permitted to write."), {"forbidden"})
-        self.assertEqual(desc_hygiene._modals_of("Does not touch disk."), {"discouraged"})
-        self.assertEqual(desc_hygiene._modals_of("Doesn't touch disk."), {"discouraged"})
-
-        dropped_all = desc_hygiene.check_description_drift("Must not edit files.", "Edits files.")["check_warnings"]
-        self.assertTrue(any(w["code"] == "MODAL_CHANGED" and w["was"] == ["forbidden"] and w["now"] == [] for w in dropped_all))
-
-        dropped_partial = desc_hygiene.check_description_drift("Must read and must not write.", "Must read.")["check_warnings"]
-        self.assertTrue(any(w["code"] == "MODAL_CHANGED" and w["was"] == ["forbidden"] and w["now"] == ["required"] for w in dropped_partial))
-
-    def test_extract_facts_tokens(self):
-        import desc_hygiene
-
-        facts = desc_hygiene._extract_facts("Use UTF-8, PS5.1, main.c, 1.12.2, 3.15, --strict, and audit_tools.py.")
-        for expected in ("UTF-8", "PS5.1", "main.c", "1.12.2", "3.15", "--strict", "audit_tools.py"):
-            self.assertIn(expected, facts)
-        for noise in ("UTF", "8", "PS5", ".15"):
-            self.assertNotIn(noise, facts)
-
-    def test_proper_noun_guard_all_caps_and_delimiters(self):
-        import desc_hygiene
-
-        flagged = desc_hygiene.lint_description("Use when building a SEAMLESS pipeline.")
-        self.assertEqual([f["text"] for f in flagged["slop_findings"]], ["seamless"])
-        self.assertEqual(desc_hygiene.lint_description("Use when syncing AWS Pivotal Tracker boards.")["slop_findings"], [])
-        self.assertEqual(desc_hygiene.lint_description("Use when building (Pivotal Tracker) sync.")["slop_findings"], [])
-
-    def test_plain_swap_inflections(self):
-        import desc_hygiene
-
-        res = desc_hygiene.lint_description("Pipeline leveraged caches while utilising workers.")
-        suggests = {f["text"]: f.get("suggest") for f in res["slop_findings"]}
-        self.assertEqual(suggests.get("leveraged"), "used")
-        self.assertEqual(suggests.get("utilising"), "using")
 
     def test_round19_optimizer_regressions(self):
         import optimizer_tools
@@ -1225,8 +693,6 @@ class TestNineHeliumFixes(unittest.TestCase):
                 [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "demo"}],
             )
 
-
-class TestMultiStepTrajectoryMetrics(unittest.TestCase):
     def test_single_turn_backwards_compatibility_and_no_trajectory_off_switch(self):
         import optimizer_tools
 
@@ -1371,7 +837,7 @@ class TestMultiStepTrajectoryMetrics(unittest.TestCase):
                 {"query_id": "q1", "rep": 1, "status": "OK", "trajectory": ["helper", "s"]},
             ]), encoding="utf-8")
             out = root / "score.json"
-            rc = optimizer_tools.main(["score", "--eval-set", str(ev), "--results", str(res), "--split", "test", "--out", str(out)])
+            rc, _, _ = _run_cli(["score", "--eval-set", str(ev), "--results", str(res), "--split", "test", "--out", str(out)])
             self.assertEqual(rc, 0)
             scored = json.loads(out.read_text(encoding="utf-8"))
             self.assertEqual(scored["entrypoint_accuracy"], 1.0)
@@ -1497,8 +963,9 @@ class TestMultiStepTrajectoryMetrics(unittest.TestCase):
             }), encoding="utf-8")
             rf = root / "res.json"
             rf.write_text(json.dumps([{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "s"}]), encoding="utf-8")
-            rc_neg = optimizer_tools.main(["score", "--eval-set", str(ev), "--results", str(rf), "--desc-len", "-5"])
+            rc_neg, _, err_neg = _run_cli(["score", "--eval-set", str(ev), "--results", str(rf), "--desc-len", "-5"])
             self.assertEqual(rc_neg, 1)
+            self.assertIn("--desc-len", err_neg)
 
     def test_harden_r5_optimizer_regressions(self):
         import desc_hygiene
@@ -1604,6 +1071,270 @@ class TestMultiStepTrajectoryMetrics(unittest.TestCase):
                 {"id": "a", "query_total": 12, "fp_count": 0, "query_passed": 10, "total_desc_len": 100},
                 {"id": "b", "query_total": 10, "fp_count": 0, "query_passed": 10, "total_desc_len": 90},
             ])
+
+    def test_score_batch_trajectory_consistency_competitor_and_pair_cross_steal(self):
+        import optimizer_tools
+
+        # Competitor route contradicting trajectory=[skill-a]
+        s1 = optimizer_tools.score_batch(
+            "single",
+            ["skill-a"],
+            [{"id": "q1", "expected": "NONE"}],
+            [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "competitor-x", "trajectory": ["skill-a"]}],
+        )
+        self.assertEqual(s1["error_count"], 1)
+
+        # Pair mode cross-steal contradiction: routed_to=skill-a, trajectory=[skill-b]
+        s2 = optimizer_tools.score_batch(
+            "pair",
+            ["skill-a", "skill-b"],
+            [{"id": "q1", "expected": "skill-a"}],
+            [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "skill-a", "trajectory": ["skill-b"]}],
+        )
+        self.assertEqual(s2["error_count"], 1)
+
+    def test_cmd_score_validates_overrides_even_with_desc_len(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p_eval = Path(tmp) / "eval.json"
+            p_res = Path(tmp) / "res.json"
+            p_ov = Path(tmp) / "ov.json"
+            p_eval.write_text(
+                json.dumps({"mode": "single", "targets": [{"slug": "a", "name": "a", "baseline_description": "d"}], "queries": [{"id": "q1", "expected": "a", "split": "train"}]}),
+                encoding="utf-8",
+            )
+            p_res.write_text(json.dumps([{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "a"}]), encoding="utf-8")
+            p_ov.write_text('["not-a-dict"]', encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "optimizer_tools.py"), "score", "--eval-set", str(p_eval), "--results", str(p_res), "--overrides", str(p_ov), "--desc-len", "10"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("JSON object", proc.stderr)
+
+    def test_score_batch_accepts_explicit_acceptable_skill_route_and_rejects_blank_expected(self):
+        import optimizer_tools
+
+        s = optimizer_tools.score_batch(
+            "single",
+            ["target-a"],
+            [{"id": "q1", "should_trigger": False, "acceptable_skills": ["router"]}],
+            [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "router", "trajectory": ["router", "other-x"]}],
+        )
+        self.assertEqual(s["error_count"], 0)
+        self.assertEqual(s["query_passed"], 1)
+
+        # Transparent acceptable_skill as routed_to while trajectory hits target-a is contradictory -> error
+        s_contra = optimizer_tools.score_batch(
+            "single",
+            ["target-a"],
+            [{"id": "q1", "should_trigger": False, "acceptable_skills": ["router"]}],
+            [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "router", "trajectory": ["router", "target-a"]}],
+        )
+        self.assertEqual(s_contra["error_count"], 1)
+
+        with self.assertRaises(ValueError):
+            optimizer_tools.score_batch("single", ["target-a"], [{"id": "q1", "expected": ""}], [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "NONE"}])
+        with self.assertRaises(ValueError):
+            optimizer_tools.score_batch("single", ["target-a"], [{"id": "q1", "expected": "   "}], [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "NONE"}])
+        with self.assertRaises(ValueError):
+            optimizer_tools.score_batch("single", ["target-a"], [{"id": ["bad"], "should_trigger": True}], [])
+        with self.assertRaises(ValueError):
+            optimizer_tools.score_batch("single", ["target-a"], [{"id": "   ", "should_trigger": True}], [])
+
+    def test_select_train_finalist_validates_types_and_required_keys(self):
+        import optimizer_tools
+
+        with self.assertRaises(ValueError):
+            optimizer_tools.select_train_finalist(["bad"])  # type: ignore[list-item]
+        with self.assertRaises(ValueError):
+            optimizer_tools.select_train_finalist({"a": 1})  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            optimizer_tools.select_train_finalist([{"fp_count": 0, "query_passed": 1}])
+
+    def test_int_call_id_and_non_dict_holdout_gate(self):
+        import optimizer_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tr.jsonl"
+            p.write_text('{"call_id": 123}\n', encoding="utf-8")
+            ok, cnt = optimizer_tools.verify_worker_transcript(p)
+            self.assertFalse(ok)
+            self.assertGreaterEqual(cnt, 1)
+
+        res = optimizer_tools.evaluate_holdout_gate("bad", {})  # type: ignore[arg-type]
+        self.assertFalse(res["accepted"])
+
+    def test_score_batch_validates_results_before_iterating(self):
+        import optimizer_tools
+
+        with self.assertRaises(ValueError):
+            optimizer_tools.score_batch("single", ["s1"], [{"id": "q1", "should_trigger": True}], 123)  # type: ignore[arg-type]
+
+    def test_score_batch_rejects_competitor_route_with_empty_or_different_trajectory(self):
+        import optimizer_tools
+
+        s1 = optimizer_tools.score_batch(
+            "single",
+            ["target"],
+            [{"id": "q1", "should_trigger": True}],
+            [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "other-competitor", "trajectory": []}],
+        )
+        self.assertEqual(s1["error_count"], 1)
+
+    def test_wave9_trajectory_first_turn_and_use_when_neg_and_eg_facts(self):
+        import desc_hygiene
+        import optimizer_tools
+
+        s_pair = optimizer_tools.score_batch(
+            "pair",
+            ["skill-a", "skill-b"],
+            [{"id": "q1", "expected": "skill-a"}],
+            [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "skill-a", "trajectory": ["skill-b", "skill-a"]}],
+        )
+        self.assertEqual(s_pair["error_count"], 1)
+
+        s_none = optimizer_tools.score_batch(
+            "single",
+            ["target"],
+            [{"id": "q1", "should_trigger": False}],
+            [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "NONE", "trajectory": ["competitor-a"]}],
+        )
+        self.assertEqual(s_none["error_count"], 1)
+
+        errs = optimizer_tools.check_candidate_hard("my-skill", "Audits code. Do not use when formatting.")
+        self.assertTrue(any(e["code"] == "MISSING_USE_WHEN" for e in errs))
+
+        self.assertNotIn("e.g", desc_hygiene._extract_facts("Use when auditing (e.g., JSON)."))
+
+    def test_acceptable_skill_after_other_skill_rejected(self):
+        import optimizer_tools
+
+        s = optimizer_tools.score_batch(
+            "single",
+            ["target"],
+            [{"id": "q1", "expected": "NONE"}],
+            [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "helper", "trajectory": ["other", "helper"]}],
+            acceptable_skills=["helper"],
+        )
+        self.assertEqual(s["error_count"], 1)
+
+    def test_non_string_name_and_toolbar_event_label(self) -> None:
+        import optimizer_tools
+
+        errs = optimizer_tools.check_candidate_hard(None, "Use when auditing plugins.")
+        self.assertTrue(any(e["code"] == "NAME_EMPTY" for e in errs))
+        self.assertFalse(optimizer_tools._is_tool_event_label("toolbar"))
+        self.assertFalse(optimizer_tools._is_tool_event_label("functional"))
+
+    def test_rewriter_brief_strips_test_queries_and_paths_and_holdout_cli_tiebreak_margin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            eval_path = root / "eval_set.json"
+            comp_path = root / "competitors.json"
+            att_path = root / "train_attempts.json"
+
+            eval_path.write_text(
+                json.dumps({
+                    "mode": "single",
+                    "targets": [{
+                        "slug": "my-skill",
+                        "name": "my-skill",
+                        "path": r"C:\secret\path\to\SKILL.md",
+                        "baseline_description": "Use when doing alpha.",
+                    }],
+                    "queries": [
+                        {"id": "q-tr-1", "split": "train", "expected": "my-skill", "prompt": "TRAIN_PROMPT_HIT"},
+                        {"id": "q-tr-2", "split": "train", "expected": "NONE", "competitor": "comp-1", "prompt": "TRAIN_PROMPT_MISS"},
+                        {"id": "q-te-1", "split": "test", "expected": "my-skill", "prompt": "TOP_SECRET_TEST_PROMPT"},
+                        {"id": "q-te-2", "split": "test", "expected": "NONE", "competitor": "TEST_ONLY_COMP", "prompt": "TOP_SECRET_TEST_NEG"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            comp_path.write_text(
+                json.dumps([
+                    {"slug": "comp-1", "name": "comp-1", "description": "Comp 1", "score": 3.2, "path": r"C:\secret\c1\SKILL.md"},
+                    {"slug": "comp-2", "name": "comp-2", "description": "Comp 2", "score": 2.1, "path": "/secret/c2/SKILL.md"},
+                    {"slug": "comp-3", "name": "comp-3", "description": "Comp 3", "score": 1.5, "path": "/secret/c3/SKILL.md"},
+                    {"slug": "comp-4", "name": "comp-4", "description": "Comp 4 dropped", "score": 0.9, "path": "/secret/c4/SKILL.md"},
+                ]),
+                encoding="utf-8",
+            )
+            att_path.write_text(
+                json.dumps([
+                    {
+                        "id": "iter-0",
+                        "query_passed": 1,
+                        "fp_count": 1,
+                        "fn_count": 0,
+                        "results": [
+                            {"query_id": "q-tr-1", "rep": 1, "status": "OK", "routed_to": "my-skill", "conversation_id": "cid-1"},
+                            {"query_id": "q-tr-2", "rep": 1, "status": "OK", "routed_to": "my-skill", "conversation_id": "cid-2"},
+                            {"query_id": "q-tr-2", "rep": 2, "status": "OK", "routed_to": "my-skill", "conversation_id": "cid-2b"},
+                            {"query_id": "q-tr-1", "rep": 2, "status": "ERROR", "routed_to": None, "conversation_id": "cid-1e"},
+                            {"query_id": "q-te-1", "rep": 1, "status": "OK", "routed_to": "NONE", "conversation_id": "cid-3"},
+                        ],
+                    }
+                ]),
+                encoding="utf-8",
+            )
+
+            rc, out, err = _run_cli([
+                "rewriter-brief",
+                "--eval-set", str(eval_path),
+                "--attempts", str(att_path),
+                "--competitors", str(comp_path),
+            ])
+            self.assertEqual(rc, 0, err)
+            for forbidden in ("q-te-1", "q-te-2", "TOP_SECRET_TEST_PROMPT", "TOP_SECRET_TEST_NEG", "TEST_ONLY_COMP", r"C:\secret", "/secret/", "comp-4"):
+                self.assertNotIn(forbidden, out)
+            brief = json.loads(out)
+            self.assertEqual(len(brief["top_competitors"]), 3)
+            self.assertEqual([q["id"] for q in brief["train_queries"]], ["q-tr-1", "q-tr-2"])
+            self.assertEqual(len(brief["attempts"][0]["misses"]), 2)
+            self.assertEqual(brief["attempts"][0]["misses"][0]["query_id"], "q-tr-2")
+            self.assertEqual(brief["attempts"][0]["misses"][0]["routed_to"], "my-skill")
+            self.assertNotIn("status", brief["attempts"][0]["misses"][0])
+            self.assertEqual(brief["attempts"][0]["misses"][1]["query_id"], "q-tr-1")
+            self.assertEqual(brief["attempts"][0]["misses"][1]["status"], "ERROR")
+            self.assertNotIn("path", brief["targets"][0])
+
+            # Text format also excludes test queries & paths and surfaces status='ERROR'
+            rc_txt, out_txt, err_txt = _run_cli([
+                "rewriter-brief",
+                "--eval-set", str(eval_path),
+                "--attempts", str(att_path),
+                "--competitors", str(comp_path),
+                "--format", "text",
+            ])
+            self.assertEqual(rc_txt, 0, err_txt)
+            self.assertIn("TRAIN_PROMPT_MISS", out_txt)
+            self.assertIn("status='ERROR'", out_txt)
+            self.assertNotIn("TOP_SECRET_TEST_PROMPT", out_txt)
+            self.assertNotIn(r"C:\secret", out_txt)
+
+            # Holdout CLI: default rejects tie even if shorter; --allow-length-tiebreak accepts; margin always emitted
+            b_p = root / "base.json"
+            f_p = root / "fin.json"
+            b_p.write_text(json.dumps({"query_passed": 6, "fp_count": 0, "run_correct": 18, "run_fp_count": 0, "total_desc_len": 200}), encoding="utf-8")
+            f_p.write_text(json.dumps({"query_passed": 6, "fp_count": 0, "run_correct": 18, "run_fp_count": 0, "total_desc_len": 150}), encoding="utf-8")
+            rc_def, out_def, _ = _run_cli(["select", "--mode", "holdout", "--baseline", str(b_p), "--finalist", str(f_p)])
+            self.assertEqual(rc_def, 1)
+            d_def = json.loads(out_def)
+            self.assertFalse(d_def["accepted"])
+            self.assertEqual(d_def["margin"], {"delta_query_passed": 0, "delta_run_correct": 0, "delta_fp": 0, "delta_run_fp": 0})
+
+            rc_lt, out_lt, _ = _run_cli(["select", "--mode", "holdout", "--baseline", str(b_p), "--finalist", str(f_p), "--allow-length-tiebreak"])
+            self.assertEqual(rc_lt, 0)
+            self.assertTrue(json.loads(out_lt)["accepted"])
+
+            # FP regression still includes margin
+            f_fp = {"query_passed": 7, "fp_count": 1, "run_correct": 21, "run_fp_count": 2, "total_desc_len": 150}
+            res_fp = optimizer_tools.evaluate_holdout_gate(json.loads(b_p.read_text(encoding="utf-8")), f_fp)
+            self.assertFalse(res_fp["accepted"])
+            self.assertEqual(res_fp["margin"], {"delta_query_passed": 1, "delta_run_correct": 3, "delta_fp": 1, "delta_run_fp": 2})
 
 
 if __name__ == "__main__":

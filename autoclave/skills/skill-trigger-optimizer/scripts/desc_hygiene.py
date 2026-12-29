@@ -102,13 +102,13 @@ _PLAIN_SWAPS: dict[str, str] = {
     "in order to": "to",
 }
 
-_VERSION_RE = re.compile(r"\bv?\d+(?:\.\d+){1,}[\w.-]*\b")
+_VERSION_RE = re.compile(r"\b(?:v\d+(?:\.\d+)*|\d+(?:\.\d+)+)[\w.-]*\+?(?![\w%])")
 _NUMBER_RE = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?:%|x|KB|MB|GB|\+)?(?![\w])", re.IGNORECASE)
 _IDENTIFIER_RES = (
     re.compile(r"\b[\w-]+_[\w-]+\b"),
     re.compile(r"\b[\w-]+(?:\.[A-Za-z][\w-]*)+\b"),
     re.compile(r"(?<!\w)--[A-Za-z0-9][\w-]*\b"),
-    re.compile(r"(?<!\w)\.[a-z][a-z0-9]{0,5}\b"),
+    re.compile(r"(?<!\w)\.[a-z][a-z0-9]{0,15}\b"),
     re.compile(r"\b[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*\b"),
 )
 _ACRONYM_RE = re.compile(
@@ -116,8 +116,8 @@ _ACRONYM_RE = re.compile(
 )
 
 _MODAL_CLASSES: list[tuple[str, re.Pattern[str]]] = [
-    ("forbidden", re.compile(r"\b(?:must|shall|may)\s+not\b|\bmustn['’]t\b|\bcannot\b|\bcan\s+not\b|\bcan['’]t\b|\b(?:(?:is|are)\s+)?not\s+(?:allowed|permitted)\s+to\b", re.IGNORECASE)),
-    ("discouraged", re.compile(r"\bshould\s+not\b|\bshouldn['’]t\b|\b(?:do|does)\s+not\b|\b(?:don|doesn)['’]t\b|\b(?:(?:is|are)\s+)?not\s+required\s+to\b|\bnever\b", re.IGNORECASE)),
+    ("forbidden", re.compile(r"\b(?:must|shall)\s+never(?!\s+(?:have|need)\s+to\b)\b|\b(?:must|shall|may)\s+not(?!\s+(?:have|need)\s+to\b)\b|\bmustn['’]t\b|\bcannot\b|\bcan\s+not\b|\bcan['’]t\b|\b(?:(?:(?:is|are)\s+)?not|(?:isn|aren)['’]t)\s+(?:allowed|permitted)(?:\s+to)?\b", re.IGNORECASE)),
+    ("discouraged", re.compile(r"\b(?:must|shall|should)\s+never(?:\s+(?:have|need)\s+to)?\b|\b(?:must|shall|may)\s+not\s+(?:have|need)\s+to\b|\bshould\s+not(?:\s+(?:have|need)\s+to)?\b|\bshouldn['’]t(?:\s+(?:have|need)\s+to)?\b|\b(?:do|does)\s+not(?:\s+(?:have|need)\s+to)?\b|\b(?:don|doesn)['’]t(?:\s+(?:have|need)\s+to)?\b|\b(?:(?:(?:is|are)\s+)?not|(?:isn|aren)['’]t)\s+required(?:\s+to)?\b|\bnever(?:\s+(?:have|has|need|needs)\s+to)?\b", re.IGNORECASE)),
     ("required", re.compile(r"\bmust\b|\bshall\b|\b(?:have|has)\s+to\b|\bneeds?\s+to\b|\brequired\s+to\b", re.IGNORECASE)),
     ("recommended", re.compile(r"\bshould\b|\bought\s+to\b", re.IGNORECASE)),
     ("permitted", re.compile(r"\bmay\b|\bcan\b|\b(?:allowed|permitted)\s+to\b", re.IGNORECASE)),
@@ -125,7 +125,7 @@ _MODAL_CLASSES: list[tuple[str, re.Pattern[str]]] = [
 
 _OPPOSITE_PAIRS: list[tuple[set[str], set[str]]] = [
     ({"fail", "fails", "failed", "failing", "failure"}, {"succeed", "succeeds", "succeeded", "succeeding", "success", "successful"}),
-    ({"enable", "enables", "enabled", "enabling", "allow", "allows", "allowed", "allowing", "permit", "permitting", "accept", "accepting", "approve", "approving"}, {"disable", "disables", "disabled", "disabling", "disallow", "forbid", "prohibit", "deny", "denying", "reject", "rejecting", "refuse", "refusing", "block", "blocking"}),
+    ({"enable", "enables", "enabled", "enabling", "allow", "allows", "allowed", "allowing", "permit", "permitted", "permitting", "accept", "accepting", "approve", "approving"}, {"disable", "disables", "disabled", "disabling", "disallow", "forbid", "prohibit", "deny", "denying", "reject", "rejecting", "refuse", "refusing", "block", "blocking"}),
     ({"increase", "increasing", "raise", "raising", "grow", "growing", "rise", "rising"}, {"decrease", "decreasing", "reduce", "reducing", "lower", "lowering", "shrink", "shrinking", "fall", "falling"}),
     ({"before", "prior", "earlier"}, {"after", "later"}),
     ({"start", "starting", "begin", "beginning"}, {"stop", "stopping", "halt", "halting", "end", "ending"}),
@@ -216,7 +216,9 @@ def lint_description(text: str) -> dict[str, Any]:
 def _extract_facts(text: str) -> set[str]:
     facts: set[str] = set()
     for m in _VERSION_RE.finditer(text):
-        facts.add(m.group(0))
+        tok = m.group(0).rstrip(".,;:")
+        if tok:
+            facts.add(tok)
     for m in _ACRONYM_RE.finditer(text):
         facts.add(m.group(0))
     without_ver = _ACRONYM_RE.sub(" ", _VERSION_RE.sub(" ", text))
@@ -227,7 +229,7 @@ def _extract_facts(text: str) -> set[str]:
     for pat in _IDENTIFIER_RES:
         for m in pat.finditer(text):
             tok = m.group(0).rstrip(".,;:")
-            if not re.fullmatch(r"\d+(?:\.\d+)?", tok):
+            if not re.fullmatch(r"\d+(?:\.\d+)?", tok) and tok.lower() not in ("e.g", "i.e", "vs", "etc"):
                 facts.add(tok)
     return facts
 
@@ -277,14 +279,16 @@ def check_description_drift(baseline_desc: str, candidate_desc: str) -> dict[str
     base_modals = _modals_of(baseline_desc)
     cand_modals = _modals_of(candidate_desc)
     removed_m = sorted(base_modals - cand_modals)
-    if removed_m:
+    added_m = sorted(cand_modals - base_modals)
+    if removed_m or added_m:
+        was_m = removed_m if removed_m else sorted(base_modals)
         now_m = sorted(cand_modals)
         warnings.append(
             {
                 "code": "MODAL_CHANGED",
-                "was": removed_m,
+                "was": was_m,
                 "now": now_m,
-                "message": f"Modal strength shifted from {removed_m} to {now_m}.",
+                "message": f"Modal strength shifted from {was_m} to {now_m}.",
             }
         )
 

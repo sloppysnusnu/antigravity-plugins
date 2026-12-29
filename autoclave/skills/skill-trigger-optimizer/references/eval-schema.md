@@ -46,7 +46,7 @@ JSON object mapping target `slug` (or `name`) to its candidate `description` (om
 ```
 
 ## 3. Routing Worker Contract
-- Invoke a fresh `Gemini Helium (Medium)` subagent per `(query_id, rep)` (`EnableWriteTools: false`, max `12` concurrent).
+- Invoke a fresh fast/medium worker subagent (e.g., `Gemini Helium (Medium)` on Antigravity) per `(query_id, rep)` (`EnableWriteTools: false`, max `12` concurrent).
 - **Prompt template**:
   > You are a skill router. Do NOT call any tools or read any files. Given the user request and the skill catalog below, output ONLY the exact `name` of the single best matching skill, or `NONE` if no skill clearly applies.
   >
@@ -86,3 +86,17 @@ For `pair:<slugA>,<slugB>`:
 - `expected == A`, `routed_to == NONE` or external skill: increments `fn_count` when the query fails (not FP).
 - `expected == NONE`, `routed_to in {A, B}`: increments `run_fp_count` (and query-level `fp_count` when `fp_rate >= 0.5`).
 - Tie-break length: `total_desc_len = len(descA) + len(descB)`.
+
+## 7. Blinded Rewriter Subagent & `rewriter-brief`
+To prevent train/test leakage during Step 3 hill-climbing:
+- Run `python -B <SKILL_DIR>/scripts/optimizer_tools.py rewriter-brief --eval-set <OPT_DIR>/eval_set.json --attempts <OPT_DIR>/train_attempts.json --competitors <OPT_DIR>/competitors.json [--format json|text]`.
+- Output includes **only**: `mode`, target `slug`/`name`/`baseline_description` (no `path`), top-3 BM25 competitors (`slug`/`name`/`description`/`score`, no `path`), `split == "train"` queries, and train-only attempt summaries + `misses` (`query_id`, `prompt`, `expected`, `routed_to`). All `split == "test"` queries and filesystem paths are stripped.
+- Dispatch a fresh read-only **Rewriter subagent** (`EnableWriteTools: false`, instructed: `"Do NOT call any tools or read any files."`) fed **only** the `rewriter-brief` output—never `<OPT_DIR>` paths or `eval_set.json`.
+- Run `optimizer_tools.py verify-transcript --path <appDataDir>/brain/<conversationId>/.system_generated/logs/transcript.jsonl` on every Rewriter transcript. If `read_file_count > 0` (or the JSONL is empty/corrupt), discard the rewrite immediately.
+
+## 8. CLI Flags Reference & Holdout `margin`
+- `prepare`: accepts `--tdd-json <path>`, `--include-disabled`, `--top-k <n>`, `--fast`, `--harness <csv|all>`, `--workspace <dir>`, `--owner <name>`.
+- `check-candidate`: `--no-unslop` disables built-in `desc_hygiene` advisory; in `pair` mode run once per skill.
+- `score`: accepts `--overrides <ov.json>`, `--trajectory|--no-trajectory`, `--max-turns 3`, `--acceptable-skills <csv>`, `--out <score.json>`.
+- `select --mode holdout`: returns `{"accepted": bool, "reason": str, "margin": {"delta_query_passed": int, "delta_run_correct": int, "delta_fp": int, "delta_run_fp": int}}` (when numeric metrics are parsed). By default, a full accuracy/FP tie with shorter description is **rejected** (`accepted: false`); pass `--allow-length-tiebreak` to opt in.
+- `apply`: accepts `--harness <csv|all>`, `--workspace <dir>`, `--owner <name>`; writes `pre_lint_<slug>.json` before editing and `post_lint_<slug>.json` after editing, rolling back only on `FM_*`/`MISSING_FM_NAME`/`MISSING_FM_DESC` findings or newly introduced `ERROR`s (multiset diff on `(code, norm_path, message)`, ignoring line shifts).

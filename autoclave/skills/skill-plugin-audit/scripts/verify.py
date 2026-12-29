@@ -1,0 +1,1158 @@
+#!/usr/bin/env python3
+"""Verification gates, checkpoint checks, and transcript adherence analysis."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+_PLUGIN_ROOT = str(Path(__file__).resolve().parents[3])
+if _PLUGIN_ROOT not in sys.path:
+    sys.path.insert(0, _PLUGIN_ROOT)
+
+from lib.constants import (
+    BLOCKING_FINDING_SEVERITIES,
+    VALID_ATTRIBUTIONS,
+    VALID_DISPOSITIONS,
+    VALID_EXEC_MODES,
+    VALID_FINDING_STATUSES,
+    VALID_SEVERITIES,
+    VALID_SKILL_TYPES,
+    VALID_VERDICTS,
+    WIN_RESERVED_NAMES,
+    _path_within,
+    parse_harnesses,
+    _norm_resolved_path,
+    is_int,
+    read_json_object,
+)
+from adherence import _validate_adherence_block
+from lib.inventory import (
+    _diff_snapshots,
+    resolve_target,
+)
+
+def _validate_findings_list(findings: Any) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(findings, list):
+        return ["audit_ledger.json missing required 'findings' list"]
+    seen_ids: set[str] = set()
+    for idx, f in enumerate(findings):
+        if not isinstance(f, dict):
+            errors.append(f"audit_ledger.json findings[{idx}] must be an object")
+            continue
+        for req_str in ("id", "target", "summary"):
+            if not isinstance(f.get(req_str), str) or not f[req_str].strip():
+                errors.append(f"audit_ledger.json findings[{idx}] missing non-empty '{req_str}'")
+        fid = f.get("id")
+        if isinstance(fid, str) and fid.strip():
+            fid_norm = fid.strip()
+            if fid_norm in seen_ids:
+                errors.append(f"audit_ledger.json duplicate finding id: {fid_norm!r}")
+            seen_ids.add(fid_norm)
+        if f.get("severity") not in VALID_SEVERITIES:
+            errors.append(f"audit_ledger.json findings[{idx}] invalid severity={f.get('severity')!r}")
+        if f.get("status") not in VALID_FINDING_STATUSES:
+            errors.append(f"audit_ledger.json findings[{idx}] invalid status={f.get('status')!r}")
+    return errors
+
+
+def _is_valid_cid(cid: str) -> bool:
+    if not cid or cid != cid.strip() or cid.endswith("."):
+        return False
+    if ".." in cid or "/" in cid or "\\" in cid or ":" in cid:
+        return False
+    if Path(cid).name != cid:
+        return False
+    if cid.split(".", 1)[0].upper() in WIN_RESERVED_NAMES:
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9._-]+", cid))
+
+
+def _build_inventory_maps(
+    inv: dict[str, Any],
+) -> tuple[dict[str, Path], dict[str, str | None], dict[str, Path], dict[str, list[Path]]]:
+    skill_dir_map: dict[str, Path] = {}
+    skill_plugin_map: dict[str, str | None] = {}
+    plugin_dir_map: dict[str, Path] = {}
+    plugin_skill_dirs: dict[str, list[Path]] = {}
+    plugins_list = inv.get("plugins", [])
+    skills_list = inv.get("skills", [])
+    if not isinstance(plugins_list, list) or not isinstance(skills_list, list):
+        raise ValueError("Malformed inventory.json: 'plugins' and 'skills' must be lists")
+    for p in plugins_list:
+        if not isinstance(p, dict):
+            continue
+        pname = p.get("name")
+        ppath = p.get("path")
+        if pname is not None and not isinstance(pname, str):
+            raise ValueError(f"Malformed inventory.json: plugin 'name' must be a string (got {type(pname).__name__})")
+        if ppath is not None and not isinstance(ppath, str):
+            raise ValueError(f"Malformed inventory.json: plugin 'path' must be a string (got {type(ppath).__name__})")
+        if pname and ppath:
+            plugin_dir_map[pname] = Path(ppath).resolve()
+    for s in skills_list:
+        if not isinstance(s, dict):
+            continue
+        slug = s.get("slug")
+        spath = s.get("path")
+        pname = s.get("plugin")
+        if slug is not None and not isinstance(slug, str):
+            raise ValueError(f"Malformed inventory.json: skill 'slug' must be a string (got {type(slug).__name__})")
+        if spath is not None and not isinstance(spath, str):
+            raise ValueError(f"Malformed inventory.json: skill 'path' must be a string (got {type(spath).__name__})")
+        if pname is not None and not isinstance(pname, str):
+            raise ValueError(f"Malformed inventory.json: skill 'plugin' must be a string or null (got {type(pname).__name__})")
+        if slug and spath:
+            sdir = Path(spath).resolve().parent
+            skill_dir_map[slug] = sdir
+            skill_plugin_map[slug] = pname
+            if pname:
+                plugin_skill_dirs.setdefault(pname, []).append(sdir)
+    return skill_dir_map, skill_plugin_map, plugin_dir_map, plugin_skill_dirs
+
+
+def _load_lint_findings(
+    lint_path: Path,
+    expected_target: str | None = None,
+) -> tuple[list[Path], str | None]:
+    if not lint_path.is_file() or lint_path.stat().st_size == 0:
+        return [], f"MISSING or empty raw/lint.json: {lint_path}"
+    try:
+        lint_data = read_json_object(lint_path)
+    except Exception as exc:
+        return [], f"INVALID JSON in {lint_path}: {exc}"
+    if expected_target is not None:
+        lint_target = lint_data.get("target")
+        if lint_target != expected_target:
+            return [], f"raw/lint.json target mismatch: expected {expected_target!r}, got {lint_target!r}"
+    sds = lint_data.get("security_deep_skipped")
+    if not isinstance(sds, bool):
+        return [], f"INVALID raw/lint.json ({lint_path}): security_deep_skipped must be boolean (got {sds!r})"
+    if sds is True:
+        return [], "raw/lint.json cannot certify clean when security_deep_skipped=true"
+    ess = lint_data.get("external_syntax_skipped")
+    if not isinstance(ess, bool):
+        return [], f"INVALID raw/lint.json ({lint_path}): external_syntax_skipped must be boolean (got {ess!r})"
+    if ess is True:
+        return [], "raw/lint.json cannot certify clean when external_syntax_skipped=true"
+    mds = lint_data.get("mcp_deep_skipped")
+    if not isinstance(mds, bool):
+        return [], f"INVALID raw/lint.json ({lint_path}): mcp_deep_skipped must be boolean (got {mds!r})"
+    if mds is True:
+        return [], "raw/lint.json cannot certify clean when mcp_deep_skipped=true"
+    raw_findings = lint_data.get("findings")
+    if not isinstance(raw_findings, list):
+        return [], f"INVALID raw/lint.json ({lint_path}): 'findings' must be a list"
+    status_val = lint_data.get("status")
+    if status_val not in ("PASS", "FAIL"):
+        return [], f"INVALID raw/lint.json ({lint_path}): invalid or missing status {status_val!r} (expected 'PASS' or 'FAIL')"
+    err_cnt = lint_data.get("error_count")
+    warn_cnt = lint_data.get("warning_count")
+    if not is_int(err_cnt):
+        return [], f"INVALID raw/lint.json ({lint_path}): error_count must be int (got {err_cnt!r})"
+    if not is_int(warn_cnt):
+        return [], f"INVALID raw/lint.json ({lint_path}): warning_count must be int (got {warn_cnt!r})"
+    if not raw_findings and (status_val == "FAIL" or err_cnt > 0 or warn_cnt > 0):
+        return [], f"INVALID raw/lint.json ({lint_path}): status={status_val!r}/error_count={err_cnt!r}/warning_count={warn_cnt!r} contradicts empty findings"
+    paths: list[Path] = []
+    actual_err = 0
+    actual_warn = 0
+    for idx, lf in enumerate(raw_findings):
+        if not isinstance(lf, dict):
+            return [], f"INVALID raw/lint.json ({lint_path}): findings[{idx}] must be an object"
+        lp = lf.get("path")
+        if not isinstance(lp, str) or not lp.strip():
+            return [], f"INVALID raw/lint.json ({lint_path}): findings[{idx}] missing non-empty 'path'"
+        sev = lf.get("severity")
+        if sev == "ERROR":
+            actual_err += 1
+        elif sev == "WARNING":
+            actual_warn += 1
+        else:
+            return [], f"INVALID raw/lint.json ({lint_path}): findings[{idx}] invalid severity {sev!r} (expected 'ERROR' or 'WARNING')"
+        paths.append(Path(lp).resolve())
+    if lint_data.get("status") == "PASS" and actual_err > 0:
+        return [], f"INVALID raw/lint.json ({lint_path}): status='PASS' contradicts {actual_err} ERROR findings"
+    if is_int(err_cnt) and err_cnt != actual_err:
+        return [], f"INVALID raw/lint.json ({lint_path}): error_count={err_cnt} != actual ERROR findings ({actual_err})"
+    if is_int(warn_cnt) and warn_cnt != actual_warn:
+        return [], f"INVALID raw/lint.json ({lint_path}): warning_count={warn_cnt} != actual WARNING findings ({actual_warn})"
+    return paths, None
+
+
+
+def _skill_has_lint_findings(
+    slug: str,
+    lint_finding_paths: list[Path],
+    skill_dir_map: dict[str, Path],
+    skill_plugin_map: dict[str, str | None],
+    plugin_dir_map: dict[str, Path],
+    plugin_skill_dirs: dict[str, list[Path]],
+) -> bool:
+    sdir = skill_dir_map.get(slug)
+    pname = skill_plugin_map.get(slug)
+    pdir = plugin_dir_map.get(pname) if pname else None
+    sibling_dirs = [d for d in plugin_skill_dirs.get(pname, []) if d != sdir] if pname else []
+    is_top_level_dir = bool(pdir and sdir and sdir == (pdir / "skills"))
+    for lp in lint_finding_paths:
+        if sdir and _path_within(lp, sdir) and not (is_top_level_dir and any(_path_within(lp, sib) for sib in sibling_dirs)):
+            return True
+        if pdir and _path_within(lp, pdir) and not any(_path_within(lp, sib) for sib in sibling_dirs):
+            return True
+    return False
+
+
+def _finding_targets_skill(
+    target: str,
+    slug: str,
+    plugin_name: str | None,
+    *,
+    skill_name: str | None = None,
+    skill_dir: Path | None = None,
+    plugin_dir: Path | None = None,
+    sibling_dirs: list[Path] | None = None,
+) -> bool:
+    t = target.strip()
+    if "," in t or ";" in t:
+        for part in re.split(r"[,;]", t):
+            part_s = part.strip()
+            if part_s and _finding_targets_skill(
+                part_s,
+                slug,
+                plugin_name,
+                skill_name=skill_name,
+                skill_dir=skill_dir,
+                plugin_dir=plugin_dir,
+                sibling_dirs=sibling_dirs,
+            ):
+                return True
+    slug_l = slug.lower()
+    sname_l = skill_name.strip().lower() if isinstance(skill_name, str) and skill_name.strip() else None
+    pname_l = plugin_name.lower() if plugin_name else None
+    is_top_level_dir = bool(plugin_dir and skill_dir and skill_dir == (plugin_dir / "skills"))
+    raw_path_candidate = t
+    if ":" in t and not (len(t) >= 2 and t[1] == ":"):
+        kind, ident = t.split(":", 1)
+        kind_l = kind.strip().lower()
+        ident_s = ident.strip()
+        t = f"{kind_l}:{ident_s}"
+        if kind_l in ("file", "path"):
+            if kind_l == "file" and (ident_s.startswith("//") or ident_s.startswith("/")):
+                parsed_u = urllib.parse.urlparse(t)
+                uri_path = urllib.parse.unquote(parsed_u.path or "")
+                if parsed_u.netloc and parsed_u.netloc.lower() != "localhost":
+                    if re.fullmatch(r"[A-Za-z]:", parsed_u.netloc):
+                        uri_path = f"{parsed_u.netloc}{uri_path}"
+                    else:
+                        uri_path = f"//{parsed_u.netloc}{uri_path}"
+                elif re.match(r"^/[A-Za-z]:", uri_path):
+                    uri_path = uri_path[1:]
+                raw_path_candidate = uri_path
+            else:
+                raw_path_candidate = urllib.parse.unquote(ident_s) if kind_l == "file" else ident_s
+        elif kind_l == "skill":
+            sl_pos = min((p for p in (ident_s.find("/"), ident_s.find("\\")) if p != -1), default=-1)
+            if sl_pos != -1:
+                head, sub = re.split(r"[/\\]", ident_s, maxsplit=1)
+                head_l = head.strip().lower()
+                if head_l == slug_l or (sname_l and head_l == sname_l):
+                    if skill_dir is None:
+                        return True
+                    raw_path_candidate = str(skill_dir / sub)
+                elif plugin_dir is not None and skill_dir is not None and _path_within((plugin_dir / "skills" / sub).resolve(), skill_dir.resolve()):
+                    raw_path_candidate = str(plugin_dir / "skills" / sub)
+                elif skill_dir is not None and ".." in sub:
+                    raw_path_candidate = str(skill_dir.parent / head.strip() / sub)
+                else:
+                    raw_path_candidate = ident_s
+            else:
+                head = re.split(r"[:#\s]", ident_s, maxsplit=1)[0].strip().lower()
+                if head == slug_l or (sname_l and head == sname_l):
+                    return True
+                raw_path_candidate = ident_s
+        elif kind_l == "plugin":
+            col_pos = ident_s.find(":")
+            sl_pos = min((p for p in (ident_s.find("/"), ident_s.find("\\")) if p != -1), default=-1)
+            is_colon_sub = col_pos != -1 and (sl_pos == -1 or col_pos < sl_pos)
+            is_slash_sub = sl_pos != -1 and not (
+                ("#" in ident_s and ident_s.find("#") < sl_pos)
+                or any(c.isspace() for c in ident_s[:sl_pos])
+            )
+            if is_colon_sub or is_slash_sub:
+                head, sub = ident_s.split(":", 1) if is_colon_sub else re.split(r"[/\\]", ident_s, maxsplit=1)
+                sub_s = sub.strip() if is_colon_sub else sub
+                if pname_l and head.strip().lower() == pname_l:
+                    if plugin_dir is not None and (not is_colon_sub or "/" in sub or "\\" in sub or "." in sub):
+                        raw_path_candidate = str(plugin_dir / sub_s)
+                    else:
+                        return True
+                elif plugin_dir is not None and ".." in sub:
+                    raw_path_candidate = str(plugin_dir.parent / head.strip() / sub_s)
+            elif "#" in ident_s or any(c.isspace() for c in ident_s):
+                head = re.split(r"[#\s]", ident_s, maxsplit=1)[0].strip().lower()
+                if pname_l and head == pname_l:
+                    return True
+    tl = t.lower()
+    tl_head = re.split(r"[:#\s]", tl, maxsplit=1)[0].strip()
+    if tl_head == slug_l or (sname_l and tl_head == sname_l):
+        return True
+    if pname_l and tl == f"plugin:{pname_l}":
+        return True
+    if pname_l and tl_head == pname_l:
+        if ":" in t:
+            _, sub_p = t.split(":", 1)
+            if plugin_dir is not None and ("/" in sub_p or "\\" in sub_p or "." in sub_p):
+                raw_path_candidate = str(plugin_dir / sub_p.strip())
+            else:
+                return True
+        else:
+            return True
+    if "/" in raw_path_candidate or "\\" in raw_path_candidate:
+        while raw_path_candidate.startswith(("./", ".\\")):
+            raw_path_candidate = raw_path_candidate[2:]
+        rel_parts = re.split(r"[/\\]", raw_path_candidate, maxsplit=1)
+        rel_head = rel_parts[0].strip().lower()
+        if not Path(raw_path_candidate).is_absolute():
+            if pname_l and rel_head == pname_l:
+                if plugin_dir is not None and len(rel_parts) > 1:
+                    raw_path_candidate = str(plugin_dir / rel_parts[1])
+                else:
+                    return True
+            elif rel_head == slug_l or (sname_l and rel_head == sname_l):
+                if skill_dir is not None and len(rel_parts) > 1:
+                    raw_path_candidate = str(skill_dir / rel_parts[1])
+                else:
+                    return True
+            elif skill_dir is not None and rel_head == skill_dir.name.lower():
+                if is_top_level_dir and plugin_dir is not None:
+                    raw_path_candidate = str(plugin_dir / raw_path_candidate)
+                else:
+                    return True
+            elif plugin_dir is not None and rel_head == "skills":
+                raw_path_candidate = str(plugin_dir / raw_path_candidate)
+            elif skill_dir is not None and len(rel_parts) > 1 and ".." in rel_parts[1]:
+                raw_path_candidate = str(skill_dir.parent / rel_parts[0].strip() / rel_parts[1])
+        try:
+            rp = Path(raw_path_candidate).resolve()
+            sibs = sibling_dirs or []
+            if skill_dir is not None and _path_within(rp, skill_dir):
+                if not (is_top_level_dir and any(_path_within(rp, sib) for sib in sibs)):
+                    return True
+            if plugin_dir is not None and _path_within(rp, plugin_dir):
+                if not any(_path_within(rp, sib) for sib in sibs):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def _validate_catalog_budget_json(budget_path: Path) -> str | None:
+    if not budget_path.is_file() or budget_path.stat().st_size == 0:
+        return None
+    try:
+        data = read_json_object(budget_path)
+    except Exception as exc:
+        return f"INVALID JSON in {budget_path}: {exc}"
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        return f"INVALID {budget_path}: missing required 'entries' list"
+    total_est = data.get("enabled_skill_frontmatter_est_tokens")
+    if not is_int(total_est) or total_est < 0:
+        return f"INVALID {budget_path}: missing/invalid non-negative integer 'enabled_skill_frontmatter_est_tokens'"
+    computed_enabled_skills = 0
+    computed_disabled_skills = 0
+    computed_always_on = 0
+    computed_conditional = 0
+    computed_disabled_rules = 0
+    computed_mcp_enabled = 0
+    computed_mcp_disabled = 0
+    for idx, ent in enumerate(entries):
+        if not isinstance(ent, dict):
+            return f"INVALID {budget_path}: entries[{idx}] must be an object"
+        fm = ent.get("frontmatter")
+        if not isinstance(fm, dict) or not is_int(fm.get("est_tokens")) or fm["est_tokens"] < 0:
+            return f"INVALID {budget_path}: entries[{idx}] missing valid frontmatter.est_tokens"
+        if "enabled" in ent and not isinstance(ent["enabled"], bool):
+            return f"INVALID {budget_path}: entries[{idx}] 'enabled' must be boolean (got {ent['enabled']!r})"
+        is_en = ent.get("enabled", True)
+        kind = ent.get("kind")
+        if kind == "skill":
+            if is_en:
+                computed_enabled_skills += fm["est_tokens"]
+            else:
+                computed_disabled_skills += fm["est_tokens"]
+        elif kind == "always_on_rule":
+            if is_en:
+                computed_always_on += fm["est_tokens"]
+            else:
+                computed_disabled_rules += fm["est_tokens"]
+        elif kind in ("rule", "conditional_rule"):
+            if is_en:
+                computed_conditional += fm["est_tokens"]
+            else:
+                computed_disabled_rules += fm["est_tokens"]
+        elif kind == "mcp_schema":
+            if is_en:
+                computed_mcp_enabled += fm["est_tokens"]
+            else:
+                computed_mcp_disabled += fm["est_tokens"]
+    if computed_enabled_skills != total_est:
+        return f"INVALID {budget_path}: enabled_skill_frontmatter_est_tokens={total_est} != sum of enabled skill entries ({computed_enabled_skills})"
+    for field_name, expected_val in (
+        ("always_on_rules_est_tokens", computed_always_on),
+        ("conditional_rules_est_tokens", computed_conditional),
+        ("disabled_rules_est_tokens", computed_disabled_rules),
+        ("disabled_skill_frontmatter_est_tokens", computed_disabled_skills),
+        ("mcp_schema_est_tokens", computed_mcp_enabled),
+        ("disabled_mcp_schema_est_tokens", computed_mcp_disabled),
+    ):
+        if field_name in data:
+            fv = data[field_name]
+            if not is_int(fv) or fv < 0:
+                return f"INVALID {budget_path}: invalid non-negative integer {field_name!r} (got {fv!r})"
+            if fv != expected_val:
+                return f"INVALID {budget_path}: {field_name}={fv} != sum of matching entries ({expected_val})"
+    return None
+
+
+def _verify_snapshot_pair(audit_dir: Path, target_spec: str) -> list[str]:
+    pre_path = audit_dir / "raw" / "pre_hashes.json"
+    post_path = audit_dir / "raw" / "post_hashes.json"
+    if not pre_path.is_file() or pre_path.stat().st_size == 0:
+        return []
+    if not post_path.is_file() or post_path.stat().st_size == 0:
+        return []
+
+    errors: list[str] = []
+    pre: dict[str, Any] | None = None
+    post: dict[str, Any] | None = None
+    try:
+        pre = read_json_object(pre_path)
+    except Exception as exc:
+        errors.append(f"INVALID JSON in {pre_path}: {exc}")
+    try:
+        post = read_json_object(post_path)
+    except Exception as exc:
+        errors.append(f"INVALID JSON in {post_path}: {exc}")
+    if errors or pre is None or post is None:
+        return errors
+
+    pre_target = pre.get("target", "machine")
+    post_target = post.get("target", "machine")
+    if pre_target != target_spec:
+        errors.append(f"pre_hashes.json target mismatch: expected {target_spec!r}, got {pre_target!r}")
+    if post_target != target_spec:
+        errors.append(f"post_hashes.json target mismatch: expected {target_spec!r}, got {post_target!r}")
+    if errors:
+        return errors
+
+    try:
+        diff = _diff_snapshots(pre, post)
+    except ValueError as exc:
+        errors.append(f"snapshot diff failed: {exc}")
+        return errors
+
+    if diff["status"] != "PASS":
+        parts = []
+        for key in (
+            "added",
+            "deleted",
+            "modified",
+            "symlinks_added",
+            "symlinks_deleted",
+            "symlinks_changed",
+            "skipped_dirs_added",
+            "skipped_dirs_deleted",
+        ):
+            if diff[key]:
+                parts.append(f"{key}={len(diff[key])}")
+        errors.append(f"INTEGRITY_FAILED: pre_hashes.json != post_hashes.json ({', '.join(parts)})")
+    return errors
+
+
+def _verify_lite(
+    audit_dir: Path,
+    target_spec: str,
+    expected_slugs: set[str],
+    inv_maps: tuple[dict[str, Path], dict[str, str | None], dict[str, Path], dict[str, list[Path]]] | None = None,
+    skill_name_map: dict[str, str] | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    required = [
+        audit_dir / "raw" / "pre_hashes.json",
+        audit_dir / "raw" / "post_hashes.json",
+        audit_dir / "raw" / "inventory.json",
+        audit_dir / "raw" / "catalog_budget.json",
+        audit_dir / "raw" / "lint.json",
+        audit_dir / "MASTER_AUDIT_REPORT.md",
+        audit_dir / "audit_ledger.json",
+    ]
+    for req in required:
+        if not req.is_file() or req.stat().st_size == 0:
+            errors.append(f"MISSING or empty required lite artifact: {req}")
+
+    errors.extend(_verify_snapshot_pair(audit_dir, target_spec))
+    budget_err = _validate_catalog_budget_json(audit_dir / "raw" / "catalog_budget.json")
+    if budget_err:
+        errors.append(budget_err)
+
+    if inv_maps is None:
+        inv_path = audit_dir / "raw" / "inventory.json"
+        if inv_path.is_file() and inv_path.stat().st_size > 0:
+            try:
+                inv_maps = _build_inventory_maps(read_json_object(inv_path))
+            except Exception:
+                inv_maps = ({}, {}, {}, {})
+        else:
+            inv_maps = ({}, {}, {}, {})
+    skill_dir_map, skill_plugin_map, plugin_dir_map, plugin_skill_dirs = inv_maps
+    if skill_name_map is None:
+        skill_name_map = {}
+        inv_path_s = audit_dir / "raw" / "inventory.json"
+        if inv_path_s.is_file() and inv_path_s.stat().st_size > 0:
+            try:
+                inv_obj_s = read_json_object(inv_path_s)
+                skill_name_map = {
+                    s["slug"]: s["name"]
+                    for s in inv_obj_s.get("skills", [])
+                    if isinstance(s, dict) and s.get("slug") and s.get("name")
+                }
+            except Exception:
+                pass
+
+    lint_path = audit_dir / "raw" / "lint.json"
+    lint_finding_paths: list[Path] = []
+    lint_error_msg: str | None = None
+    if lint_path.is_file() and lint_path.stat().st_size > 0:
+        lint_finding_paths, lint_error_msg = _load_lint_findings(lint_path, expected_target=target_spec)
+        if lint_error_msg:
+            errors.append(lint_error_msg)
+
+    ledger_path = audit_dir / "audit_ledger.json"
+    if ledger_path.is_file():
+        try:
+            ledger = read_json_object(ledger_path)
+            if ledger.get("depth") != "lite":
+                errors.append(f"lite depth requires audit_ledger.json depth='lite' (got {ledger.get('depth')!r})")
+            if ledger.get("target") != target_spec:
+                errors.append(f"audit_ledger.json target mismatch: expected {target_spec!r}, got {ledger.get('target')!r}")
+            findings = ledger.get("findings")
+            errors.extend(_validate_findings_list(findings))
+            blocking_findings = [
+                f for f in (findings if isinstance(findings, list) else [])
+                if isinstance(f, dict)
+                and f.get("severity") in BLOCKING_FINDING_SEVERITIES
+                and isinstance(f.get("target"), str)
+                and f["target"].strip()
+            ]
+            skills = ledger.get("skills")
+            if not isinstance(skills, list):
+                errors.append("audit_ledger.json missing required 'skills' list")
+            else:
+                seen_slugs: set[str] = set()
+                for s in skills:
+                    if not isinstance(s, dict):
+                        errors.append("audit_ledger.json skills entries must be objects")
+                        continue
+                    slug = s.get("slug")
+                    if not isinstance(slug, str) or not slug.strip():
+                        errors.append("audit_ledger.json skill entry missing non-empty 'slug'")
+                        continue
+                    if slug in seen_slugs:
+                        errors.append(f"audit_ledger.json duplicate skill slug: {slug!r}")
+                    seen_slugs.add(slug)
+                    if s.get("pristine") is not None:
+                        errors.append(f"lite depth requires pristine=null (skill={slug!r}, got {s.get('pristine')!r})")
+                    cert = s.get("certification")
+                    if cert not in {"STATIC_CLEAN", "NEEDS_WORK"}:
+                        errors.append(f"lite depth requires certification in {{'STATIC_CLEAN', 'NEEDS_WORK'}} (skill={slug!r}, got {cert!r})")
+                    if cert == "STATIC_CLEAN":
+                        if lint_error_msg is None and lint_path.is_file() and lint_path.stat().st_size > 0:
+                            if _skill_has_lint_findings(
+                                slug,
+                                lint_finding_paths,
+                                skill_dir_map,
+                                skill_plugin_map,
+                                plugin_dir_map,
+                                plugin_skill_dirs,
+                            ):
+                                errors.append(
+                                    f"audit_ledger.json skill {slug!r}: cannot be STATIC_CLEAN with lint findings in raw/lint.json"
+                                )
+                        pname = skill_plugin_map.get(slug)
+                        sdir = skill_dir_map.get(slug)
+                        sname = skill_name_map.get(slug)
+                        pdir = plugin_dir_map.get(pname) if pname else None
+                        sibs = [d for d in plugin_skill_dirs.get(pname, []) if d != sdir] if pname else []
+                        for bf in blocking_findings:
+                            if _finding_targets_skill(bf["target"], slug, pname, skill_name=sname, skill_dir=sdir, plugin_dir=pdir, sibling_dirs=sibs):
+                                errors.append(
+                                    f"audit_ledger.json skill {slug!r}: cannot be STATIC_CLEAN with {bf['severity']} finding {bf.get('id', '?')!r} targeting {bf['target']!r}"
+                                )
+                    if s.get("disposition") not in VALID_DISPOSITIONS:
+                        errors.append(f"audit_ledger.json skill {slug!r}: invalid disposition={s.get('disposition')!r}")
+                missing = sorted(expected_slugs - seen_slugs)
+                if missing:
+                    errors.append(f"audit_ledger.json missing expected skills: {missing}")
+                extra = sorted(seen_slugs - expected_slugs)
+                if extra:
+                    errors.append(f"audit_ledger.json contains unexpected skills: {extra}")
+            if isinstance(findings, list) and findings:
+                rem_path = audit_dir / "REMEDIATION_PLAN.md"
+                if not rem_path.is_file() or rem_path.stat().st_size == 0:
+                    errors.append("MISSING or empty REMEDIATION_PLAN.md (audit_ledger.json has findings)")
+        except Exception as exc:
+            errors.append(f"INVALID JSON in {ledger_path}: {exc}")
+    return errors
+
+
+def _verify_checkpoints(audit_dir: Path, expected_slugs: set[str]) -> list[str]:
+    errors: list[str] = []
+    cp_dir = audit_dir / "checkpoints"
+    if not cp_dir.is_dir():
+        errors.append(f"MISSING checkpoints directory for machine standard audit: {cp_dir}")
+        return errors
+    cp_files = sorted(cp_dir.glob("*.json"))
+    if not cp_files:
+        errors.append(f"NO checkpoint JSON files found in {cp_dir}")
+        return errors
+
+    covered: set[str] = set()
+    for cf in cp_files:
+        try:
+            d = read_json_object(cf)
+        except Exception as exc:
+            errors.append(f"INVALID JSON in {cf}: {exc}")
+            continue
+        if not isinstance(d.get("lead"), str) or not d["lead"].strip():
+            errors.append(f"{cf.name}: missing non-empty 'lead'")
+        if d.get("status") != "DONE":
+            errors.append(f"{cf.name}: status must be 'DONE' (got {d.get('status')!r})")
+        sc = d.get("skills_completed")
+        if not isinstance(sc, list) or any(not isinstance(x, str) or not x.strip() for x in sc):
+            errors.append(f"{cf.name}: skills_completed must be a list of non-empty strings")
+        else:
+            covered.update(sc)
+        fc = d.get("findings_count")
+        if not isinstance(fc, dict):
+            errors.append(f"{cf.name}: findings_count must be an object")
+        else:
+            for sev in VALID_SEVERITIES:
+                val = fc.get(sev)
+                if not is_int(val) or val < 0:
+                    errors.append(f"{cf.name}: findings_count[{sev!r}] must be non-negative int (got {val!r})")
+
+    missing = sorted(expected_slugs - covered)
+    if missing:
+        errors.append(f"checkpoints missing skills_completed coverage for: {missing}")
+    return errors
+
+
+VALID_STANDARD_CERTIFICATIONS = {"PRISTINE", "NEEDS_WORK"}
+
+
+def _verify_standard_deliverables(
+    audit_dir: Path,
+    target_spec: str,
+    expected_slugs: set[str],
+    tdd_results: dict[str, dict[str, Any]],
+    skill_plugin_map: dict[str, str | None],
+    skill_dir_map: dict[str, Path] | None = None,
+    skill_name_map: dict[str, str] | None = None,
+    plugin_dir_map: dict[str, Path] | None = None,
+    plugin_skill_dirs: dict[str, list[Path]] | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    for raw_req in (
+        audit_dir / "raw" / "catalog_budget.json",
+        audit_dir / "raw" / "lint.json",
+        audit_dir / "raw" / "pre_hashes.json",
+        audit_dir / "raw" / "post_hashes.json",
+    ):
+        if not raw_req.is_file() or raw_req.stat().st_size == 0:
+            errors.append(f"MISSING or empty required Phase 0/4 artifact: {raw_req}")
+
+    errors.extend(_verify_snapshot_pair(audit_dir, target_spec))
+    budget_err = _validate_catalog_budget_json(audit_dir / "raw" / "catalog_budget.json")
+    if budget_err:
+        errors.append(budget_err)
+
+    report_path = audit_dir / "MASTER_AUDIT_REPORT.md"
+    if not report_path.is_file() or report_path.stat().st_size == 0:
+        errors.append(f"MISSING or empty MASTER_AUDIT_REPORT.md: {report_path}")
+
+    ledger_path = audit_dir / "audit_ledger.json"
+    if not ledger_path.is_file():
+        errors.append(f"MISSING required Phase 4 artifact: {ledger_path}")
+    else:
+        try:
+            ledger = read_json_object(ledger_path)
+            if ledger.get("depth") != "standard":
+                errors.append(f"standard depth requires audit_ledger.json depth='standard' (got {ledger.get('depth')!r})")
+            if ledger.get("target") != target_spec:
+                errors.append(f"audit_ledger.json target mismatch: expected {target_spec!r}, got {ledger.get('target')!r}")
+            findings = ledger.get("findings")
+            errors.extend(_validate_findings_list(findings))
+            blocking_findings = [
+                f for f in (findings if isinstance(findings, list) else [])
+                if isinstance(f, dict)
+                and f.get("severity") in BLOCKING_FINDING_SEVERITIES
+                and isinstance(f.get("target"), str)
+                and f["target"].strip()
+            ]
+            skills = ledger.get("skills")
+            if not isinstance(skills, list):
+                errors.append("audit_ledger.json missing required 'skills' list")
+            else:
+                seen_slugs: set[str] = set()
+                for s in skills:
+                    if not isinstance(s, dict):
+                        errors.append("audit_ledger.json skills entries must be objects")
+                        continue
+                    slug = s.get("slug")
+                    if not isinstance(slug, str) or not slug.strip():
+                        errors.append("audit_ledger.json skill entry missing non-empty 'slug'")
+                        continue
+                    if slug in seen_slugs:
+                        errors.append(f"audit_ledger.json duplicate skill slug: {slug!r}")
+                    seen_slugs.add(slug)
+                    cert = s.get("certification")
+                    if cert not in VALID_STANDARD_CERTIFICATIONS:
+                        errors.append(f"audit_ledger.json skill {slug!r}: invalid standard certification={cert!r}")
+                    pristine = s.get("pristine")
+                    if not isinstance(pristine, bool):
+                        errors.append(f"audit_ledger.json skill {slug!r}: standard depth requires boolean pristine (got {pristine!r})")
+                    elif cert in VALID_STANDARD_CERTIFICATIONS and pristine != (cert == "PRISTINE"):
+                        errors.append(f"audit_ledger.json skill {slug!r}: pristine={pristine!r} contradicts certification={cert!r}")
+                    pname = skill_plugin_map.get(slug)
+                    sdir = skill_dir_map.get(slug) if skill_dir_map else None
+                    sname = skill_name_map.get(slug) if skill_name_map else None
+                    pdir = plugin_dir_map.get(pname) if (plugin_dir_map and pname) else None
+                    sibs = [d for d in plugin_skill_dirs.get(pname, []) if d != sdir] if (plugin_skill_dirs and pname) else []
+                    targeted_bfs = [
+                        bf for bf in blocking_findings
+                        if _finding_targets_skill(bf["target"], slug, pname, skill_name=sname, skill_dir=sdir, plugin_dir=pdir, sibling_dirs=sibs)
+                    ]
+                    if pristine is True or cert == "PRISTINE":
+                        for bf in targeted_bfs:
+                            errors.append(
+                                f"audit_ledger.json skill {slug!r}: cannot be PRISTINE/pristine=true with {bf['severity']} finding {bf.get('id', '?')!r} targeting {bf['target']!r}"
+                            )
+                    if s.get("disposition") not in VALID_DISPOSITIONS:
+                        errors.append(f"audit_ledger.json skill {slug!r}: invalid disposition={s.get('disposition')!r}")
+                    if slug in tdd_results:
+                        tdd = tdd_results[slug]
+                        if pristine != tdd.get("pristine"):
+                            errors.append(f"audit_ledger.json skill {slug!r}: pristine={pristine!r} != tdd pristine={tdd.get('pristine')!r}")
+                        if s.get("disposition") != tdd.get("disposition"):
+                            errors.append(f"audit_ledger.json skill {slug!r}: disposition={s.get('disposition')!r} != tdd disposition={tdd.get('disposition')!r}")
+                        for bf in targeted_bfs:
+                            sev = bf.get("severity")
+                            if sev in ("CRITICAL", "HIGH") and tdd.get("has_high_or_critical_finding") is not True:
+                                errors.append(
+                                    f"audit_ledger.json skill {slug!r}: has {sev} finding {bf.get('id', '?')!r} targeting {bf['target']!r} but tdd/{slug}.json has_high_or_critical_finding={tdd.get('has_high_or_critical_finding')!r}"
+                                )
+                            elif sev in ("MEDIUM", "LOW") and tdd.get("has_medium_or_low_finding") is not True:
+                                errors.append(
+                                    f"audit_ledger.json skill {slug!r}: has {sev} finding {bf.get('id', '?')!r} targeting {bf['target']!r} but tdd/{slug}.json has_medium_or_low_finding={tdd.get('has_medium_or_low_finding')!r}"
+                                )
+                missing = sorted(expected_slugs - seen_slugs)
+                if missing:
+                    errors.append(f"audit_ledger.json missing expected skills: {missing}")
+                extra = sorted(seen_slugs - expected_slugs)
+                if extra:
+                    errors.append(f"audit_ledger.json contains unexpected skills: {extra}")
+
+            if isinstance(findings, list) and findings:
+                rem_path = audit_dir / "REMEDIATION_PLAN.md"
+                if not rem_path.is_file() or rem_path.stat().st_size == 0:
+                    errors.append("MISSING or empty REMEDIATION_PLAN.md (audit_ledger.json has findings)")
+        except Exception as exc:
+            errors.append(f"INVALID JSON in {ledger_path}: {exc}")
+
+    if target_spec == "machine" and expected_slugs:
+        domains_dir = audit_dir / "domains"
+        if not domains_dir.is_dir():
+            errors.append(f"MISSING domains directory for machine standard audit: {domains_dir}")
+        else:
+            non_empty_md = [f for f in domains_dir.glob("*.md") if f.is_file() and f.stat().st_size > 0]
+            if not non_empty_md:
+                errors.append(f"NO non-empty domain report .md files found in {domains_dir}")
+    return errors
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    raw_harness_arg = getattr(args, "harness", None)
+    req_harnesses: tuple[str, ...] | None = None
+    if raw_harness_arg is not None:
+        try:
+            req_harnesses = parse_harnesses(raw_harness_arg)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    audit_dir = Path(args.audit_dir)
+    inv_path = audit_dir / "raw" / "inventory.json"
+    if not inv_path.is_file():
+        print(f"ERROR: missing inventory.json at {inv_path}", file=sys.stderr)
+        return 2
+
+    try:
+        inv = read_json_object(inv_path)
+    except Exception as exc:
+        print(f"ERROR: failed to parse inventory.json at {inv_path}: {exc}", file=sys.stderr)
+        return 2
+
+    if req_harnesses is not None:
+        raw_inv_harnesses = inv.get("harnesses")
+        if "harnesses" not in inv or not isinstance(raw_inv_harnesses, (list, str)):
+            print(
+                f"ERROR: malformed or missing inventory.json harnesses: {raw_inv_harnesses!r}",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            inv_harnesses = parse_harnesses(raw_inv_harnesses)
+        except ValueError as exc:
+            print(f"ERROR: malformed inventory.json harnesses: {exc}", file=sys.stderr)
+            return 2
+        if set(req_harnesses) != set(inv_harnesses):
+            print(
+                f"ERROR: --harness mismatch: requested {list(req_harnesses)} vs inventory.json {list(inv_harnesses)}",
+                file=sys.stderr,
+            )
+            return 2
+
+    raw_ws_arg = getattr(args, "workspace", None)
+    if raw_ws_arg is not None:
+        inv_ws = inv.get("workspace")
+        if inv_ws is None:
+            print(
+                f"ERROR: --workspace mismatch: requested {raw_ws_arg!r} vs inventory.json None",
+                file=sys.stderr,
+            )
+            return 2
+        if not isinstance(inv_ws, str):
+            print(f"ERROR: malformed inventory.json workspace: {inv_ws!r}", file=sys.stderr)
+            return 2
+        req_ws_norm = _norm_resolved_path(Path(raw_ws_arg).expanduser())
+        inv_ws_norm = _norm_resolved_path(Path(inv_ws))
+        if req_ws_norm != inv_ws_norm:
+            print(
+                f"ERROR: --workspace mismatch: requested {str(Path(raw_ws_arg).expanduser().resolve(strict=False))!r} "
+                f"vs inventory.json {inv_ws!r}",
+                file=sys.stderr,
+            )
+            return 2
+    depth = args.depth
+    include_disabled = bool(getattr(args, "include_disabled", False))
+    target_spec = args.target if args.target is not None else (inv.get("target") or "machine")
+    if isinstance(target_spec, str) and target_spec.strip().lower() == "machine":
+        target_spec = "machine"
+
+    try:
+        inv_maps = _build_inventory_maps(inv)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if depth == "lite":
+        if target_spec != "machine":
+            try:
+                resolved = resolve_target(inv, target_spec)
+            except (ValueError, LookupError) as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            target_spec = resolved["spec"]
+            if any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in resolved["skills"]):
+                print("ERROR: malformed inventory.json: skill entry missing non-empty 'slug'", file=sys.stderr)
+                return 2
+            lite_expected = {s["slug"] for s in resolved["skills"]}
+        else:
+            raw_skills = inv.get("skills", [])
+            if not isinstance(raw_skills, list) or any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in raw_skills):
+                print("ERROR: malformed inventory.json: 'skills' entries must be objects with non-empty 'slug'", file=sys.stderr)
+                return 2
+            if any("enabled" in s and not isinstance(s["enabled"], bool) for s in raw_skills):
+                print("ERROR: malformed inventory.json: skill 'enabled' must be boolean", file=sys.stderr)
+                return 2
+            lite_expected = {
+                s["slug"]
+                for s in raw_skills
+                if s.get("ownership") != "BUILTIN" and (include_disabled or s.get("enabled", True))
+            }
+        skill_name_map_lite = {
+            s["slug"]: s["name"]
+            for s in inv.get("skills", [])
+            if isinstance(s, dict) and isinstance(s.get("slug"), str) and s["slug"] and isinstance(s.get("name"), str) and s["name"]
+        }
+        errors = _verify_lite(audit_dir, target_spec, lite_expected, inv_maps=inv_maps, skill_name_map=skill_name_map_lite)
+        result = {
+            "status": "PASS" if not errors else "FAIL",
+            "depth": "lite",
+            "target": target_spec,
+            "include_disabled": include_disabled,
+            "error_count": len(errors),
+            "errors": errors,
+        }
+        print(json.dumps(result, indent=2))
+        return 0 if not errors else 1
+
+    # Standard depth
+    if target_spec != "machine":
+        try:
+            resolved = resolve_target(inv, target_spec)
+        except (ValueError, LookupError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        target_spec = resolved["spec"]
+        if resolved["kind"] == "skill" and resolved["skills"][0].get("ownership") == "BUILTIN":
+            print(f"ERROR: standard TDD verify does not apply to built-in skill {target_spec!r}", file=sys.stderr)
+            return 2
+        if any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in resolved["skills"]):
+            print("ERROR: malformed inventory.json: skill entry missing non-empty 'slug'", file=sys.stderr)
+            return 2
+        expected = [s["slug"] for s in resolved["skills"] if s.get("ownership") != "BUILTIN"]
+    else:
+        raw_skills = inv.get("skills", [])
+        if not isinstance(raw_skills, list) or any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in raw_skills):
+            print("ERROR: malformed inventory.json: 'skills' entries must be objects with non-empty 'slug'", file=sys.stderr)
+            return 2
+        if any("enabled" in s and not isinstance(s["enabled"], bool) for s in raw_skills):
+            print("ERROR: malformed inventory.json: skill 'enabled' must be boolean", file=sys.stderr)
+            return 2
+        expected = [
+            s["slug"]
+            for s in raw_skills
+            if s.get("ownership") != "BUILTIN" and (include_disabled or s.get("enabled", True))
+        ]
+
+    skill_dir_map, skill_plugin_map, plugin_dir_map, plugin_skill_dirs = inv_maps
+
+    errors: list[str] = []
+    lint_path = audit_dir / "raw" / "lint.json"
+    lint_finding_paths, lint_error_msg = _load_lint_findings(lint_path, expected_target=target_spec)
+    if lint_error_msg:
+        errors.append(lint_error_msg)
+
+    tdd_dir = audit_dir / "tdd"
+    global_ids: dict[str, str] = {}
+    tdd_results: dict[str, dict[str, Any]] = {}
+
+    if tdd_dir.is_dir():
+        expected_set = set(expected)
+        for tf in sorted(tdd_dir.glob("*.json")):
+            if tf.stem not in expected_set:
+                errors.append(f"ORPHAN TDD checkpoint not in target scope: {tf.name}")
+
+    for slug in expected:
+        fp = tdd_dir / f"{slug}.json"
+        if not fp.is_file():
+            errors.append(f"MISSING TDD checkpoint: {fp}")
+            continue
+        try:
+            d = read_json_object(fp)
+        except Exception as exc:
+            errors.append(f"INVALID JSON in {fp}: {exc}")
+            continue
+        tdd_results[slug] = d
+
+        if d.get("slug") != slug:
+            errors.append(f"{slug}: slug field ({d.get('slug')!r}) != filename stem ({slug!r})")
+        if d.get("skill_type") not in VALID_SKILL_TYPES:
+            errors.append(f"{slug}: invalid skill_type={d.get('skill_type')!r}")
+        if d.get("exec_mode") not in VALID_EXEC_MODES:
+            errors.append(f"{slug}: invalid exec_mode={d.get('exec_mode')!r}")
+
+        assertions = d.get("assertions")
+        if (
+            not isinstance(assertions, list)
+            or not (3 <= len(assertions) <= 6)
+            or any(not isinstance(a, str) or not a.strip() for a in assertions)
+        ):
+            errors.append(f"{slug}: assertions must be a list of 3..6 non-empty strings")
+
+        if d.get("verdict") not in VALID_VERDICTS:
+            errors.append(f"{slug}: invalid verdict={d.get('verdict')!r}")
+        if not isinstance(d.get("pristine"), bool):
+            errors.append(f"{slug}: pristine must be boolean")
+        if d.get("disposition") not in VALID_DISPOSITIONS:
+            errors.append(f"{slug}: invalid disposition={d.get('disposition')!r}")
+
+        has_high_crit = d.get("has_high_or_critical_finding")
+        if not isinstance(has_high_crit, bool):
+            errors.append(f"{slug}: has_high_or_critical_finding must be boolean")
+        has_medium_or_low = d.get("has_medium_or_low_finding")
+        if not isinstance(has_medium_or_low, bool):
+            errors.append(f"{slug}: has_medium_or_low_finding must be boolean")
+        min_reps = 5 if (d.get("skill_type") == "DISCIPLINE" or has_high_crit is True) else 3
+
+        trig = d.get("trigger_eval") if isinstance(d.get("trigger_eval"), dict) else {}
+        red = d.get("red") if isinstance(d.get("red"), dict) else {}
+        green = d.get("green") if isinstance(d.get("green"), dict) else {}
+
+        contam = red.get("contaminated_count")
+        if not is_int(contam) or contam != 0:
+            errors.append(f"{slug}: red.contaminated_count must be int 0 (got {contam!r})")
+        if red.get("attribution") not in VALID_ATTRIBUTIONS:
+            errors.append(f"{slug}: invalid red.attribution={red.get('attribution')!r}")
+
+        tp = trig.get("tp")
+        fp_val = trig.get("fp")
+        if not is_int(tp) or not (0 <= tp <= 2):
+            errors.append(f"{slug}: trigger_eval.tp must be int in 0..2 (got {tp!r})")
+        if not is_int(fp_val) or not (0 <= fp_val <= 2):
+            errors.append(f"{slug}: trigger_eval.fp must be int in 0..2 (got {fp_val!r})")
+        if not isinstance(trig.get("misrouted"), list):
+            errors.append(f"{slug}: trigger_eval.misrouted must be a list")
+
+        if not isinstance(green.get("references_used"), bool):
+            errors.append(f"{slug}: green.references_used must be boolean")
+        if not isinstance(green.get("scripts_used"), bool):
+            errors.append(f"{slug}: green.scripts_used must be boolean")
+        if not isinstance(green.get("loopholes"), list):
+            errors.append(f"{slug}: green.loopholes must be a list")
+
+        skill_ids: list[str] = []
+        trig_ids = trig.get("conversation_ids")
+        if not isinstance(trig_ids, list) or len(trig_ids) != 4:
+            errors.append(f"{slug}: trigger_eval.conversation_ids must have exactly 4 items")
+        else:
+            for cid in trig_ids:
+                if not isinstance(cid, str) or not _is_valid_cid(cid):
+                    errors.append(f"{slug}: trigger_eval.conversation_ids contains invalid ID: {cid!r}")
+                else:
+                    skill_ids.append(cid)
+
+        for arm_name, arm in (("red", red), ("green", green)):
+            reps = arm.get("reps")
+            passed = arm.get("passed")
+            ids = arm.get("conversation_ids")
+            if not is_int(reps) or reps < min_reps:
+                errors.append(f"{slug}: {arm_name}.reps must be int >= {min_reps} (got {reps!r})")
+            if not is_int(passed) or (is_int(reps) and not (0 <= passed <= reps)):
+                errors.append(f"{slug}: {arm_name}.passed must be int in 0..reps (got {passed!r})")
+            elif (reps == 3 and passed in (1, 2)) or (reps == 4 and passed == 2):
+                errors.append(f"{slug}: {arm_name} split result ({passed}/{reps}) must escalate to >= 5 reps")
+            if not isinstance(ids, list) or not ids:
+                errors.append(f"{slug}: {arm_name}.conversation_ids must be a non-empty list")
+            else:
+                if is_int(reps) and len(ids) != reps:
+                    errors.append(f"{slug}: {arm_name}.conversation_ids length ({len(ids)}) != reps ({reps})")
+                for cid in ids:
+                    if not isinstance(cid, str) or not _is_valid_cid(cid):
+                        errors.append(f"{slug}: {arm_name}.conversation_ids contains invalid ID: {cid!r}")
+                    else:
+                        skill_ids.append(cid)
+
+        if is_int(red.get("reps")) and is_int(green.get("reps")) and red["reps"] != green["reps"]:
+            errors.append(f"{slug}: red.reps ({red['reps']}) != green.reps ({green['reps']})")
+
+        if len(skill_ids) != len({c.lower() for c in skill_ids}):
+            errors.append(f"{slug}: duplicate conversation_ids detected within skill (case-insensitive)")
+        seen_lower_skill: set[str] = set()
+        for cid in skill_ids:
+            cid_key = cid.lower()
+            if cid_key in seen_lower_skill:
+                continue
+            seen_lower_skill.add(cid_key)
+            if cid_key in global_ids:
+                errors.append(f"{slug}: conversation_id {cid!r} reused from skill {global_ids[cid_key]!r}")
+            else:
+                global_ids[cid_key] = slug
+
+        if d.get("pristine") is True:
+            g_reps = green.get("reps")
+            g_passed = green.get("passed")
+            r_passed = red.get("passed")
+            loopholes = green.get("loopholes")
+            if has_high_crit is True:
+                errors.append(f"{slug}: pristine=true requires has_high_or_critical_finding=false")
+            if has_medium_or_low is True:
+                errors.append(f"{slug}: pristine=true requires has_medium_or_low_finding=false")
+            if lint_error_msg:
+                errors.append(f"{slug}: cannot verify pristine=true ({lint_error_msg})")
+            elif _skill_has_lint_findings(
+                slug,
+                lint_finding_paths,
+                skill_dir_map,
+                skill_plugin_map,
+                plugin_dir_map,
+                plugin_skill_dirs,
+            ):
+                errors.append(f"{slug}: pristine=true requires 0 lint errors/warnings for this skill or its parent plugin in raw/lint.json")
+            if d.get("verdict") != "PASS_STRONG":
+                errors.append(f"{slug}: pristine=true requires verdict='PASS_STRONG' (got {d.get('verdict')!r})")
+            if tp != 2 or fp_val != 0:
+                errors.append(f"{slug}: pristine=true requires trigger_eval tp=2, fp=0 (got tp={tp!r}, fp={fp_val!r})")
+            trig_ev = d.get("trigger_eval")
+            misrouted_val = trig_ev.get("misrouted") if isinstance(trig_ev, dict) else None
+            if not isinstance(misrouted_val, list) or len(misrouted_val) != 0:
+                errors.append(f"{slug}: pristine=true requires trigger_eval.misrouted=[] (got {misrouted_val!r})")
+            if not isinstance(loopholes, list) or len(loopholes) != 0:
+                errors.append(f"{slug}: pristine=true requires green.loopholes=[]")
+            if is_int(g_reps) and is_int(g_passed):
+                req_pass = math.ceil(0.8 * g_reps) if g_reps >= 5 else g_reps
+                if g_passed < req_pass:
+                    errors.append(f"{slug}: pristine=true requires green.passed >= {req_pass} for {g_reps} reps (got {g_passed})")
+            if is_int(r_passed) and is_int(g_passed) and g_passed <= r_passed:
+                errors.append(f"{slug}: pristine=true requires green.passed ({g_passed}) > red.passed ({r_passed})")
+
+        if getattr(args, "adherence", True):
+            errors.extend(_validate_adherence_block(slug, d, green))
+
+        # Exact per-conversation_id transcript presence check
+        tr_dir = tdd_dir / slug
+        if not tr_dir.is_dir():
+            errors.append(f"{slug}: missing raw transcript directory {tr_dir}")
+        else:
+            for cid in sorted(set(skill_ids)):
+                tf = tr_dir / f"{cid}.jsonl"
+                if not tf.is_file():
+                    errors.append(f"{slug}: missing transcript file {tf.name}")
+                elif tf.stat().st_size == 0:
+                    errors.append(f"{slug}: empty transcript file {tf.name}")
+
+    if target_spec == "machine" and expected:
+        errors.extend(_verify_checkpoints(audit_dir, set(expected)))
+
+    if args.check_deliverables:
+        skill_name_map = {
+            s["slug"]: s["name"]
+            for s in inv.get("skills", [])
+            if isinstance(s, dict) and isinstance(s.get("slug"), str) and s["slug"] and isinstance(s.get("name"), str) and s["name"]
+        }
+        errors.extend(
+            _verify_standard_deliverables(
+                audit_dir,
+                target_spec,
+                set(expected),
+                tdd_results,
+                skill_plugin_map,
+                skill_dir_map=skill_dir_map,
+                skill_name_map=skill_name_map,
+                plugin_dir_map=plugin_dir_map,
+                plugin_skill_dirs=plugin_skill_dirs,
+            )
+        )
+
+    result = {
+        "status": "PASS" if not errors else "FAIL",
+        "depth": "standard",
+        "target": target_spec,
+        "include_disabled": include_disabled,
+        "check_deliverables": bool(args.check_deliverables),
+        "expected_non_builtin_skills": len(expected),
+        "error_count": len(errors),
+        "errors": errors,
+    }
+    print(json.dumps(result, indent=2))
+    return 0 if not errors else 1

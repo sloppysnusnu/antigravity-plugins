@@ -1,0 +1,1023 @@
+#!/usr/bin/env python3
+"""Static linter: unpinned runners, script syntax checks, file/dir linting, and cmd_lint."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+_PLUGIN_ROOT = str(Path(__file__).resolve().parents[3])
+if _PLUGIN_ROOT not in sys.path:
+    sys.path.insert(0, _PLUGIN_ROOT)
+
+from lib.constants import (
+    FENCED_CODE_RE,
+    HTML_COMMENT_RE,
+    INLINE_CODE_RE,
+    MAX_LINT_FILE_BYTES,
+    MD_LINK_RE,
+    SKIP_DIRS,
+    _path_within,
+    is_link_or_junction,
+    parse_harnesses,
+    read_json_object,
+    strip_jsonc,
+)
+from lib.inventory import (
+    resolve_target,
+    scan_inventory,
+)
+from lint_mcp import (
+    _find_mcp_app_unsafe_html,
+    _find_mcp_code_wildcard_and_origin_issues,
+    _find_mcp_json_wildcard_bind,
+    _find_mcp_shell_exec_from_args,
+    _find_mcp_stdio_no_clean_shutdown,
+    _find_mcp_tool_schema_issues,
+    _find_mcp_transport_issues,
+    _is_mcp_json_context,
+)
+from lint_python_ast import _find_python_ast_sinks
+from lint_security import (
+    _find_inline_secrets,
+    _find_invisible_unicode,
+    _find_invisible_unicode_all,
+    _find_json_env_secrets,
+    _find_json_hooks_rce,
+    _find_permissive_host_posture,
+    _find_prompt_injection_markers,
+    _find_shell_rce_hazards,
+    _iter_json_strings,
+)
+from runner_checks import (
+    _check_json_unpinned_runners,
+    _check_runner_invocation,
+    _extract_pkg_specs,
+    _has_unpinned_shell_runner,
+    _parse_npx_flags,
+    has_unpinned_runner,
+)
+from sarif import build_sarif_report
+from lib.yaml_frontmatter import parse_frontmatter_mapping
+
+
+def _strip_code_spans(md_text: str) -> str:
+    def _preserve_newlines(m: re.Match[str]) -> str:
+        return "\n" * m.group(0).count("\n")
+
+    s = FENCED_CODE_RE.sub(_preserve_newlines, md_text)
+    s = INLINE_CODE_RE.sub("", s)
+    s = HTML_COMMENT_RE.sub(_preserve_newlines, s)
+    return s
+
+
+
+
+SCRIPT_SYNTAX_TIMEOUT_SEC = 10
+
+_PS1_PARSE_CMD = (
+    "if (-not (Test-Path -LiteralPath $env:AUTOCLAVE_PS1_PATH -PathType Leaf)) { exit 2 }; "
+    "$errs = $null; "
+    "[void][System.Management.Automation.Language.Parser]::ParseFile("
+    "$env:AUTOCLAVE_PS1_PATH, [ref]$null, [ref]$errs); "
+    "if ($errs -and $errs.Count -gt 0) { "
+    "$errs | ForEach-Object { Write-Output ($_.Extent.StartLineNumber.ToString() + ': ' + $_.Message) }; "
+    "exit 1 }"
+)
+
+
+def _find_syntax_runtime(ext: str) -> tuple[str, str | None]:
+    if ext in (".js", ".mjs"):
+        return "node", shutil.which("node")
+    if ext == ".sh":
+        is_win = platform.system() == "Windows"
+        for cand in ("bash", "sh"):
+            exe = shutil.which(cand)
+            if exe and is_win:
+                norm = os.path.normcase(exe)
+                if norm.endswith(os.path.normcase(f"\\system32\\{cand}.exe")):
+                    exe = None
+                    for p_dir in os.environ.get("PATH", "").split(os.pathsep):
+                        if not p_dir:
+                            continue
+                        alt = Path(p_dir) / f"{cand}.exe"
+                        if alt.is_file() and not os.path.normcase(str(alt)).endswith(os.path.normcase(f"\\system32\\{cand}.exe")):
+                            exe = str(alt)
+                            break
+            if exe:
+                return "bash/sh", exe
+        return "bash/sh", None
+    if ext == ".ps1":
+        exe = shutil.which("pwsh") or shutil.which("powershell")
+        return "pwsh/powershell", exe
+    return "", None
+
+
+def _check_external_script_syntax(
+    fp: Path,
+    ext: str,
+    findings: list[dict[str, str]],
+    skipped_syntax: list[dict[str, str]] | None = None,
+) -> None:
+    runtime_label, exe = _find_syntax_runtime(ext)
+    if not exe:
+        if skipped_syntax is not None:
+            skipped_syntax.append(
+                {
+                    "path": str(fp),
+                    "ext": ext,
+                    "runtime": runtime_label,
+                    "reason": f"{runtime_label} not found in PATH",
+                }
+            )
+        return
+
+    # Scrub preload/injection env vars before spawning syntax checkers
+    clean_env = {k: v for k, v in os.environ.items() if k.upper() not in ("NODE_OPTIONS", "BASH_ENV", "ENV")}
+    if ext in (".js", ".mjs"):
+        cmd = [exe, "--check", "--", str(fp)]
+        err_code = "JS_SYNTAX_ERROR"
+        lang_label = "JavaScript"
+    elif ext == ".sh":
+        cmd = [exe, "-n", "--", str(fp)]
+        err_code = "SH_SYNTAX_ERROR"
+        lang_label = "Shell"
+    elif ext == ".ps1":
+        cmd = [exe, "-NoProfile", "-NonInteractive", "-Command", _PS1_PARSE_CMD]
+        clean_env["AUTOCLAVE_PS1_PATH"] = str(fp)
+        err_code = "PS1_SYNTAX_ERROR"
+        lang_label = "PowerShell"
+    else:
+        return
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=SCRIPT_SYNTAX_TIMEOUT_SEC,
+            env=clean_env,
+        )
+    except subprocess.TimeoutExpired:
+        findings.append(
+            {
+                "severity": "ERROR",
+                "code": "SYNTAX_CHECK_TIMEOUT",
+                "path": str(fp),
+                "message": f"{lang_label} syntax check timed out after {SCRIPT_SYNTAX_TIMEOUT_SEC}s",
+            }
+        )
+        return
+    except OSError as exc:
+        findings.append(
+            {
+                "severity": "ERROR",
+                "code": "SYNTAX_CHECK_ERROR",
+                "path": str(fp),
+                "message": f"Failed to run {runtime_label} syntax check: {exc}",
+            }
+        )
+        return
+
+    if proc.returncode != 0:
+        detail_lines = [
+            ln.strip()
+            for ln in ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines()
+            if ln.strip()
+        ]
+        summary = " | ".join(detail_lines[:3]) if detail_lines else f"exit code {proc.returncode}"
+        code_out = "SYNTAX_CHECK_ERROR" if (ext == ".ps1" and proc.returncode == 2) else err_code
+        findings.append(
+            {
+                "severity": "ERROR",
+                "code": code_out,
+                "path": str(fp),
+                "message": f"{lang_label} syntax error: {summary}",
+            }
+        )
+
+
+def _make_finding(
+    severity: str,
+    code: str,
+    path: str,
+    message: str,
+    line: int | None = None,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "severity": severity,
+        "code": code,
+        "path": path,
+        "message": message,
+    }
+    if isinstance(line, int) and not isinstance(line, bool) and line >= 1:
+        item["line"] = line
+    return item
+
+
+def _extract_line_from_message(msg: str) -> int | None:
+    m = re.search(r"\bline\s+(\d+)\b", msg)
+    if m:
+        val = int(m.group(1))
+        return val if val >= 1 else None
+    return None
+
+
+TEST_DIRS = {"tests", "__tests__", "test"}
+_MAX_MULTI_HITS_PER_FILE = 5
+_TEST_IGNORE_PRAGMA_RE = re.compile(r"(?:#|//)\s*autoclave:\s*ignore=([A-Z0-9_, \t]+)")
+
+
+def _parse_test_ignore_pragmas(text: str) -> dict[int, set[str]]:
+    """Parse per-line `# autoclave: ignore=CODE1,CODE2` pragmas (honored only inside TEST_DIRS)."""
+    ignored: dict[int, set[str]] = {}
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        m = _TEST_IGNORE_PRAGMA_RE.search(line)
+        if not m:
+            continue
+        codes = {tok.strip() for tok in m.group(1).split(",") if tok.strip()}
+        if codes:
+            ignored[line_no] = codes
+    return ignored
+
+
+def _lint_file(
+    fp: Path,
+    findings: list[dict[str, Any]],
+    seen_files: set[Path],
+    reported_plugin_jsons: set[Path] | None = None,
+    *,
+    skip_external_syntax: bool = False,
+    skip_security_deep: bool = False,
+    skip_mcp_deep: bool = False,
+    in_test_dir: bool = False,
+    allow_test_pragmas: bool = False,
+    skipped_syntax: list[dict[str, str]] | None = None,
+) -> None:
+    file_findings_start = len(findings)
+    if is_link_or_junction(fp) or not fp.is_file():
+        return
+    try:
+        resolved = fp.resolve()
+    except OSError as exc:
+        findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
+        return
+    if resolved in seen_files:
+        return
+    seen_files.add(resolved)
+    ext = fp.suffix.lower()
+    text_exts = {
+        ".md", ".mdc", ".py", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".json", ".html", ".htm",
+        ".sh", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".env", ".xml", ".bat", ".cmd", ".txt",
+    }
+    is_text_file = ext in text_exts or fp.name.lower() in (".env", ".cursorrules")
+    if not is_text_file:
+        return
+    try:
+        fsize = fp.stat().st_size
+    except OSError as exc:
+        findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
+        return
+    if fsize > MAX_LINT_FILE_BYTES:
+        findings.append(
+            {
+                "severity": "WARNING",
+                "code": "FILE_TOO_LARGE_TO_LINT",
+                "path": str(fp),
+                "message": f"File is {fsize} bytes (> {MAX_LINT_FILE_BYTES}); skipped text/AST lint",
+            }
+        )
+        return
+    try:
+        raw_bytes = fp.read_bytes()
+    except OSError as exc:
+        findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
+        return
+
+    if (
+        (ext in (".md", ".mdc") and (fp.name in ("GEMINI.md", "AGENTS.md", "CLAUDE.md") or fp.parent.name == "rules"))
+        or fp.name.lower() == ".cursorrules"
+    ):
+        if len(raw_bytes) > 24000:
+            findings.append(
+                {
+                    "severity": "WARNING",
+                    "code": "RULE_OVER_24KB",
+                    "path": str(fp),
+                    "message": f"Rule file is {len(raw_bytes)} bytes (> 24000); only the first 24000 bytes are loaded",
+                }
+            )
+
+    if ext == ".ps1":
+        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+        has_non_ascii = any(b >= 0x80 for b in raw_bytes)
+        if has_non_ascii and not has_bom:
+            findings.append(
+                {
+                    "severity": "WARNING",
+                    "code": "PS51_MISSING_BOM",
+                    "path": str(fp),
+                    "message": "Non-ASCII .ps1 file without UTF-8 BOM (PS 5.1 reads as Windows-1252)",
+                }
+            )
+
+    text_bytes = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
+    text = text_bytes.decode("utf-8", errors="replace")
+
+    ignored_by_line = _parse_test_ignore_pragmas(text) if allow_test_pragmas else {}
+
+    eff_skip_security = skip_security_deep or in_test_dir
+    eff_skip_mcp = skip_mcp_deep or in_test_dir
+
+    uni_hits = [] if in_test_dir else _find_invisible_unicode_all(text, max_hits=_MAX_MULTI_HITS_PER_FILE)
+    for uni_line, uni_msg in uni_hits:
+        findings.append(
+            _make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), uni_msg, uni_line)
+        )
+
+    secret_hits = [] if in_test_dir else _find_inline_secrets(text, max_hits=_MAX_MULTI_HITS_PER_FILE)
+    for line_no, snippet in secret_hits:
+        findings.append(
+            _make_finding(
+                "ERROR",
+                "INLINE_SECRET",
+                str(fp),
+                f"Possible hardcoded secret/token at line {line_no} ({snippet})",
+                line_no,
+            )
+        )
+
+    if ext == ".json":
+        unpinned = False
+        json_ok = False
+        parsed: Any = None
+        try:
+            if fp.name.lower() == "plugin.json":
+                parsed = json.loads(strip_jsonc(text))
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"JSON root must be an object in {fp}")
+            else:
+                parsed = json.loads(text)
+            json_ok = True
+            if not in_test_dir:
+                unpinned = _check_json_unpinned_runners(parsed)
+        except Exception as exc:
+            if not (reported_plugin_jsons and resolved in reported_plugin_jsons):
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "code": "MALFORMED_JSON",
+                        "path": str(fp),
+                        "message": f"Invalid JSON: {exc}",
+                    }
+                )
+        if not in_test_dir and not json_ok and not unpinned and has_unpinned_runner(text):
+            unpinned = True
+        if unpinned:
+            findings.append(
+                {
+                    "severity": "WARNING",
+                    "code": "UNPINNED_RUNNER",
+                    "path": str(fp),
+                    "message": "Unpinned npx/pnpx/bunx/uvx/pipx runner detected",
+                }
+            )
+        if json_ok and not in_test_dir:
+            if not uni_hits:
+                seen_dec_uni: set[tuple[int, str]] = set()
+                dec_uni_count = 0
+                for js in _iter_json_strings(parsed):
+                    for d_line, d_msg in _find_invisible_unicode_all(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
+                        sig = (d_line, d_msg)
+                        if sig in seen_dec_uni:
+                            continue
+                        seen_dec_uni.add(sig)
+                        findings.append(
+                            _make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), f"JSON-escaped {d_msg}", d_line)
+                        )
+                        dec_uni_count += 1
+                        if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
+                            break
+                    if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
+                        break
+            if not secret_hits:
+                seen_dec_sec: set[tuple[int, str]] = set()
+                dec_sec_count = 0
+                for js in _iter_json_strings(parsed):
+                    for d_line, snippet in _find_inline_secrets(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
+                        sig = (d_line, snippet)
+                        if sig in seen_dec_sec:
+                            continue
+                        seen_dec_sec.add(sig)
+                        findings.append(
+                            _make_finding(
+                                "ERROR",
+                                "INLINE_SECRET",
+                                str(fp),
+                                f"Possible hardcoded secret/token in decoded JSON string ({snippet})",
+                                d_line,
+                            )
+                        )
+                        dec_sec_count += 1
+                        if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
+                            break
+                    if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
+                        break
+        if json_ok and not eff_skip_security:
+            env_secrets = _find_json_env_secrets(parsed)
+            for sk, snip in env_secrets[:5]:
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "code": "INLINE_SECRET",
+                        "path": str(fp),
+                        "message": f"Hardcoded secret in JSON container key {sk!r} ({snip})",
+                    }
+                )
+            rce_hits = _find_json_hooks_rce(parsed, _in_hooks=(fp.name.lower() == "hooks.json"))
+            if rce_hits:
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "code": "HOOK_OR_SCRIPT_RCE",
+                        "path": str(fp),
+                        "message": f"Dangerous hook command pattern(s): {', '.join(rce_hits)}",
+                    }
+                )
+            if _is_mcp_json_context(parsed, fp):
+                for sev, msg in _find_mcp_transport_issues(parsed):
+                    findings.append(
+                        {
+                            "severity": sev,
+                            "code": "INSECURE_MCP_TRANSPORT",
+                            "path": str(fp),
+                            "message": msg,
+                        }
+                    )
+            if fp.name.lower() == "config.json":
+                posture_flags = _find_permissive_host_posture(parsed)
+                if posture_flags:
+                    findings.append(
+                        {
+                            "severity": "WARNING",
+                            "code": "PERMISSIVE_HOST_POSTURE",
+                            "path": str(fp),
+                            "message": f"Permissive userSettings combination: {', '.join(posture_flags)}",
+                        }
+                    )
+            if _is_mcp_json_context(parsed, fp):
+                for sev, msg in _find_prompt_injection_markers(text, is_json=True, max_hits=_MAX_MULTI_HITS_PER_FILE):
+                    findings.append(
+                        _make_finding(sev, "PROMPT_INJECTION_MARKER", str(fp), msg, _extract_line_from_message(msg))
+                    )
+        if json_ok and not eff_skip_mcp:
+            for sev, code, msg, line_no in _find_mcp_tool_schema_issues(parsed, fp, text):
+                findings.append(_make_finding(sev, code, str(fp), msg, line_no))
+            if _is_mcp_json_context(parsed, fp):
+                for sev, msg, line_no in _find_mcp_json_wildcard_bind(parsed, text):
+                    findings.append(
+                        _make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no)
+                    )
+                for sev, msg, line_no in _find_mcp_shell_exec_from_args(parsed, text):
+                    findings.append(_make_finding(sev, "MCP_SHELL_EXEC_FROM_ARGS", str(fp), msg, line_no))
+    elif ext in {".sh", ".ps1", ".bat", ".cmd"}:
+        if not in_test_dir and _has_unpinned_shell_runner(text):
+            findings.append(
+                {
+                    "severity": "WARNING",
+                    "code": "UNPINNED_RUNNER",
+                    "path": str(fp),
+                    "message": "Unpinned npx/pnpx/bunx/uvx/pipx runner detected",
+                }
+            )
+        if not eff_skip_security:
+            rce_hits = _find_shell_rce_hazards(text, skip_comments=True)
+            if rce_hits:
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "code": "HOOK_OR_SCRIPT_RCE",
+                        "path": str(fp),
+                        "message": f"Dangerous shell/script RCE pattern(s): {', '.join(rce_hits)}",
+                    }
+                )
+    elif (ext in (".md", ".mdc", ".txt") or fp.name.lower() == ".cursorrules") and not eff_skip_security:
+        for sev, msg in _find_prompt_injection_markers(text, max_hits=_MAX_MULTI_HITS_PER_FILE):
+            findings.append(
+                _make_finding(sev, "PROMPT_INJECTION_MARKER", str(fp), msg, _extract_line_from_message(msg))
+            )
+
+    if ext == ".py":
+        try:
+            tree = ast.parse(raw_bytes, filename=str(fp))
+        except SyntaxError as exc:
+            findings.append(
+                _make_finding(
+                    "ERROR",
+                    "PY_SYNTAX_ERROR",
+                    str(fp),
+                    f"Python syntax error at line {exc.lineno}: {exc.msg}",
+                    exc.lineno if isinstance(exc.lineno, int) else None,
+                )
+            )
+        else:
+            if not eff_skip_security:
+                sinks = _find_python_ast_sinks(tree)
+                if sinks and ignored_by_line:
+                    sinks = [
+                        s for s in sinks
+                        if "PY_DANGEROUS_SINK" not in ignored_by_line.get(_extract_line_from_message(s) or -1, ())
+                    ]
+                if sinks:
+                    findings.append(
+                        _make_finding(
+                            "WARNING",
+                            "PY_DANGEROUS_SINK",
+                            str(fp),
+                            f"Dangerous Python sink(s): {'; '.join(sinks[:5])}",
+                            _extract_line_from_message(sinks[0]),
+                        )
+                    )
+    elif ext in (".js", ".mjs", ".sh", ".ps1") and not skip_external_syntax:
+        _check_external_script_syntax(fp, ext, findings, skipped_syntax)
+
+    if not eff_skip_mcp:
+        if ext in (".py", ".js", ".mjs", ".cjs", ".ts"):
+            for sev, msg, line_no in _find_mcp_code_wildcard_and_origin_issues(text, ext):
+                findings.append(
+                    _make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no)
+                )
+            for sev, msg, line_no in _find_mcp_stdio_no_clean_shutdown(text, ext):
+                findings.append(_make_finding(sev, "MCP_STDIO_NO_CLEAN_SHUTDOWN", str(fp), msg, line_no))
+        if ext in (".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".py"):
+            for sev, msg, line_no in _find_mcp_app_unsafe_html(text, ext):
+                findings.append(_make_finding(sev, "MCP_APP_UNSAFE_HTML", str(fp), msg, line_no))
+
+    if ignored_by_line:
+        kept: list[dict[str, Any]] = []
+        for f in findings[file_findings_start:]:
+            f_line = f.get("line")
+            f_code = f.get("code")
+            if isinstance(f_line, int) and not isinstance(f_line, bool) and f_code in ignored_by_line.get(f_line, ()):
+                continue
+            kept.append(f)
+        findings[file_findings_start:] = kept
+
+
+def _lint_dir_files(
+    root: Path,
+    findings: list[dict[str, Any]],
+    seen_files: set[Path],
+    reported_plugin_jsons: set[Path] | None = None,
+    *,
+    skip_external_syntax: bool = False,
+    skip_security_deep: bool = False,
+    skip_mcp_deep: bool = False,
+    exclude_tests: bool = False,
+    skipped_syntax: list[dict[str, str]] | None = None,
+    exclude_dirs: set[Path] | None = None,
+) -> None:
+    if is_link_or_junction(root) or not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        try:
+            rel_parts = dp.relative_to(root).parts
+        except ValueError:
+            rel_parts = ()
+        is_test_file = any(part.lower() in TEST_DIRS for part in rel_parts)
+        dir_in_test = exclude_tests and is_test_file
+        dirnames[:] = [
+            d
+            for d in sorted(dirnames)
+            if d not in SKIP_DIRS
+            and not is_link_or_junction(dp / d)
+            and (not exclude_dirs or (dp / d).resolve() not in exclude_dirs)
+        ]
+        for fn in sorted(filenames):
+            _lint_file(
+                dp / fn,
+                findings,
+                seen_files,
+                reported_plugin_jsons,
+                skip_external_syntax=skip_external_syntax,
+                skip_security_deep=skip_security_deep,
+                skip_mcp_deep=skip_mcp_deep,
+                in_test_dir=dir_in_test,
+                allow_test_pragmas=is_test_file,
+                skipped_syntax=skipped_syntax,
+            )
+
+
+def cmd_lint(args: argparse.Namespace) -> int:
+    try:
+        harnesses = parse_harnesses(getattr(args, "harness", "antigravity"))
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    workspace = Path(args.workspace).expanduser() if getattr(args, "workspace", None) else None
+    if args.inventory:
+        inv_path = Path(args.inventory)
+        if not inv_path.is_file():
+            print(f"ERROR: inventory file not found: {inv_path}", file=sys.stderr)
+            return 2
+        try:
+            inv = read_json_object(inv_path)
+        except Exception as exc:
+            print(f"ERROR: failed to parse inventory JSON {inv_path}: {exc}", file=sys.stderr)
+            return 2
+    else:
+        home = Path(args.home).expanduser() if args.home else Path.home()
+        inv, _ = scan_inventory(home, [], harnesses=harnesses, workspace=workspace)
+
+    include_disabled = bool(getattr(args, "include_disabled", False))
+    target_spec = args.target if args.target is not None else (inv.get("target") or "machine")
+    resolved_root_path: Path | None = None
+    if isinstance(target_spec, str) and target_spec.strip().lower() == "machine":
+        target_spec = "machine"
+    if target_spec != "machine":
+        try:
+            resolved = resolve_target(inv, target_spec)
+        except (ValueError, LookupError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        target_spec = resolved["spec"]
+        resolved_root_path = Path(resolved["root_path"])
+        target_skills = resolved["skills"]
+        target_plugins = [resolved["plugin"]] if resolved["plugin"] else []
+    else:
+        raw_skills = inv.get("skills", [])
+        raw_plugins = inv.get("plugins", [])
+        if not isinstance(raw_skills, list) or any(not isinstance(s, dict) for s in raw_skills):
+            print("ERROR: malformed 'skills' in inventory JSON (expected list of objects)", file=sys.stderr)
+            return 2
+        if not isinstance(raw_plugins, list) or any(not isinstance(p, dict) for p in raw_plugins):
+            print("ERROR: malformed 'plugins' in inventory JSON (expected list of objects)", file=sys.stderr)
+            return 2
+        for s in raw_skills:
+            if "enabled" in s and not isinstance(s["enabled"], bool):
+                print(f"ERROR: malformed inventory.json: skill 'enabled' must be boolean (got {s['enabled']!r})", file=sys.stderr)
+                return 2
+        for p in raw_plugins:
+            if "enabled" in p and not isinstance(p["enabled"], bool):
+                print(f"ERROR: malformed inventory.json: plugin 'enabled' must be boolean (got {p['enabled']!r})", file=sys.stderr)
+                return 2
+        target_skills = [
+            s
+            for s in raw_skills
+            if s.get("ownership") != "BUILTIN" and (include_disabled or s.get("enabled", True))
+        ]
+        target_plugins = [
+            p for p in raw_plugins if include_disabled or p.get("enabled", True)
+        ]
+
+    findings: list[dict[str, Any]] = []
+    skipped_syntax: list[dict[str, str]] = []
+    skip_external_syntax = bool(getattr(args, "skip_external_syntax", False))
+    skip_security_deep = bool(getattr(args, "skip_security_deep", False))
+    skip_mcp_deep = bool(getattr(args, "skip_mcp_deep", False))
+    exclude_tests = bool(getattr(args, "exclude_tests", False))
+
+    for tp in target_plugins:
+        if not isinstance(tp, dict) or not isinstance(tp.get("name"), str) or not isinstance(tp.get("path"), str) or not tp["path"].strip():
+            print("ERROR: malformed plugin entry in inventory JSON (missing string 'name' or 'path')", file=sys.stderr)
+            return 2
+    target_plugin_names = {p["name"] for p in target_plugins}
+    raw_plugin_errors = inv.get("plugin_errors", [])
+    if not isinstance(raw_plugin_errors, list):
+        print("ERROR: malformed plugin_errors in inventory JSON (expected list)", file=sys.stderr)
+        return 2
+    reported_plugin_jsons: set[Path] = set()
+    for perr in raw_plugin_errors:
+        if not isinstance(perr, dict) or not isinstance(perr.get("plugin"), str) or not isinstance(perr.get("path"), str) or not isinstance(perr.get("error"), str):
+            print("ERROR: malformed plugin_errors entry in inventory JSON", file=sys.stderr)
+            return 2
+        if perr["plugin"] in target_plugin_names:
+            try:
+                reported_plugin_jsons.add(Path(perr["path"]).resolve())
+            except OSError:
+                pass
+            findings.append(
+                {
+                    "severity": "ERROR",
+                    "code": "MALFORMED_PLUGIN_JSON",
+                    "path": perr["path"],
+                    "message": perr["error"],
+                }
+            )
+
+    seen_files: set[Path] = set()
+    for s in target_skills:
+        if not isinstance(s, dict) or not isinstance(s.get("path"), str) or not s["path"].strip():
+            print("ERROR: malformed skill entry in inventory JSON (missing string 'path')", file=sys.stderr)
+            return 2
+        skill_md = Path(s["path"])
+        skill_dir = skill_md.parent
+        if not skill_md.is_file():
+            findings.append({"severity": "ERROR", "code": "MISSING_SKILL_MD", "path": str(skill_md), "message": "SKILL.md missing"})
+            continue
+
+        raw = skill_md.read_text(encoding="utf-8-sig", errors="replace")
+        fm_map, fm_len, fm_errors = parse_frontmatter_mapping(raw)
+        fm_name = fm_map.get("name", "")
+        fm_desc = fm_map.get("description", "")
+        body = raw[fm_len:]
+        folder = skill_dir.name
+        is_top_level = bool(s.get("top_level")) or (bool(s.get("plugin")) and folder == "skills")
+
+        for fm_err in fm_errors:
+            findings.append(
+                {
+                    "severity": "ERROR",
+                    "code": "FM_YAML_ERROR",
+                    "path": str(skill_md),
+                    "message": fm_err,
+                }
+            )
+
+        if not fm_name:
+            findings.append({"severity": "ERROR", "code": "MISSING_FM_NAME", "path": str(skill_md), "message": "Missing frontmatter name"})
+        elif not is_top_level and fm_name != folder:
+            findings.append(
+                {
+                    "severity": "ERROR",
+                    "code": "FM_NAME_MISMATCH",
+                    "path": str(skill_md),
+                    "message": f"Frontmatter name {fm_name!r} != folder {folder!r}",
+                }
+            )
+
+        if not fm_desc:
+            findings.append({"severity": "ERROR", "code": "MISSING_FM_DESC", "path": str(skill_md), "message": "Missing frontmatter description"})
+        else:
+            if len(fm_desc) > 500:
+                findings.append(
+                    {
+                        "severity": "WARNING",
+                        "code": "FM_DESC_TOO_LONG",
+                        "path": str(skill_md),
+                        "message": f"description is {len(fm_desc)} chars (> 500)",
+                    }
+                )
+            if len(fm_name) + 2 + len(fm_desc) > 1024:
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "code": "FM_COMBINED_TOO_LONG",
+                        "path": str(skill_md),
+                        "message": f"name + description is {len(fm_name) + 2 + len(fm_desc)} chars (> 1024)",
+                    }
+                )
+
+        body_words = len(body.split())
+        if body_words > 500:
+            findings.append(
+                {
+                    "severity": "WARNING",
+                    "code": "SKILL_BODY_OVER_500_WORDS",
+                    "path": str(skill_md),
+                    "message": f"SKILL.md body is {body_words} words (> 500)",
+                }
+            )
+
+        body_bytes = len(body.encode("utf-8"))
+        if body_bytes > 24000:
+            findings.append(
+                {
+                    "severity": "WARNING",
+                    "code": "SKILL_BODY_OVER_24KB",
+                    "path": str(skill_md),
+                    "message": f"SKILL.md body is {body_bytes} bytes (> 24000); only the first 24000 bytes are loaded",
+                }
+            )
+
+        def _check_md_links(md_path: Path, md_body: str, line_offset: int = 0) -> None:
+            cleaned = _strip_code_spans(md_body)
+            for m in MD_LINK_RE.finditer(cleaned):
+                raw_href = m.group(1).strip()
+                if raw_href.startswith("<"):
+                    end_ang = raw_href.find(">")
+                    href = raw_href[1:end_ang].strip() if end_ang != -1 else ""
+                else:
+                    href = raw_href.split()[0] if raw_href else ""
+                if (
+                    not href
+                    or href.startswith("#")
+                    or (re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", href) and not re.match(r"^[A-Za-z]:[/\\]", href))
+                    or "<" in href
+                    or ">" in href
+                ):
+                    continue
+                rel = urllib.parse.unquote(href.split("#", 1)[0].split("?", 1)[0])
+                if not rel:
+                    continue
+                try:
+                    target_file = (md_path.parent / rel).resolve()
+                    exists = target_file.exists()
+                except OSError:
+                    exists = False
+                if not exists:
+                    link_line = line_offset + cleaned.count("\n", 0, m.start()) + 1
+                    findings.append(
+                        _make_finding(
+                            "ERROR",
+                            "BROKEN_REL_LINK",
+                            str(md_path),
+                            f"Broken relative link: {href}",
+                            link_line,
+                        )
+                    )
+
+        lint_skill_dir = skill_dir
+        if is_link_or_junction(skill_dir):
+            try:
+                lint_skill_dir = skill_dir.resolve(strict=True)
+            except (OSError, RuntimeError):
+                lint_skill_dir = skill_dir
+
+        _check_md_links(skill_md, body, line_offset=raw[:fm_len].count("\n"))
+        refs_dir = lint_skill_dir / "references"
+        if refs_dir.is_dir() and not is_link_or_junction(refs_dir):
+            for dirpath, dirnames, filenames in os.walk(refs_dir, followlinks=False):
+                dp = Path(dirpath)
+                dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS and not is_link_or_junction(dp / d)]
+                for fn in sorted(filenames):
+                    rf = dp / fn
+                    if rf.suffix.lower() == ".md" and rf.is_file() and not is_link_or_junction(rf):
+                        _check_md_links(rf, rf.read_text(encoding="utf-8-sig", errors="replace"))
+
+        # Exclude sibling sub-skill directories when linting a top-level plugin skills/SKILL.md
+        sibling_skill_dirs: set[Path] = set()
+        if target_spec.startswith("skill:"):
+            all_inv_skills = inv.get("skills", [])
+            if isinstance(all_inv_skills, list):
+                cur_dir_res = lint_skill_dir.resolve()
+                for other_s in all_inv_skills:
+                    if not isinstance(other_s, dict) or not isinstance(other_s.get("path"), str):
+                        continue
+                    try:
+                        other_dir_res = Path(other_s["path"]).parent.resolve()
+                    except OSError:
+                        continue
+                    if other_dir_res != cur_dir_res and _path_within(other_dir_res, cur_dir_res):
+                        sibling_skill_dirs.add(other_dir_res)
+
+        _lint_dir_files(
+            lint_skill_dir,
+            findings,
+            seen_files,
+            reported_plugin_jsons,
+            skip_external_syntax=skip_external_syntax,
+            skip_security_deep=skip_security_deep,
+            skip_mcp_deep=skip_mcp_deep,
+            exclude_tests=exclude_tests,
+            skipped_syntax=skipped_syntax,
+            exclude_dirs=sibling_skill_dirs or None,
+        )
+
+    for p in target_plugins:
+        _lint_dir_files(
+            Path(p["path"]),
+            findings,
+            seen_files,
+            reported_plugin_jsons,
+            skip_external_syntax=skip_external_syntax,
+            skip_security_deep=skip_security_deep,
+            skip_mcp_deep=skip_mcp_deep,
+            exclude_tests=exclude_tests,
+            skipped_syntax=skipped_syntax,
+        )
+
+    if target_spec == "machine":
+        raw_roots = inv.get("roots_scanned", [])
+        if not isinstance(raw_roots, list) or any(not isinstance(r, str) for r in raw_roots):
+            print("ERROR: malformed 'roots_scanned' in inventory JSON (expected list of strings)", file=sys.stderr)
+            return 2
+        for root_str in raw_roots:
+            rp = Path(root_str)
+            if rp.is_file():
+                _lint_file(
+                    rp,
+                    findings,
+                    seen_files,
+                    reported_plugin_jsons,
+                    skip_external_syntax=skip_external_syntax,
+                    skip_security_deep=skip_security_deep,
+                    skip_mcp_deep=skip_mcp_deep,
+                    in_test_dir=False,
+                    skipped_syntax=skipped_syntax,
+                )
+            elif rp.is_dir() and (
+                rp.name in ("rules", "mcp", "commands") or (rp.name == "plugins" and rp.parent.name in (".agents", "_agents"))
+            ):
+                disabled_plugin_dirs: set[Path] = set()
+                if not include_disabled and rp.name == "plugins" and rp.parent.name in (".agents", "_agents"):
+                    for pl in inv.get("plugins", []):
+                        if isinstance(pl, dict) and not pl.get("enabled", True) and isinstance(pl.get("path"), str) and pl["path"].strip():
+                            try:
+                                disabled_plugin_dirs.add(Path(pl["path"]).resolve())
+                            except OSError:
+                                pass
+                _lint_dir_files(
+                    rp,
+                    findings,
+                    seen_files,
+                    reported_plugin_jsons,
+                    skip_external_syntax=skip_external_syntax,
+                    skip_security_deep=skip_security_deep,
+                    skip_mcp_deep=skip_mcp_deep,
+                    exclude_tests=exclude_tests,
+                    skipped_syntax=skipped_syntax,
+                    exclude_dirs=disabled_plugin_dirs or None,
+                )
+
+    all_inv_skills = [s for s in inv.get("skills", []) if isinstance(s, dict)]
+    inv_harnesses = inv.get("harnesses") if isinstance(inv.get("harnesses"), list) else []
+    collision_pool = all_inv_skills if target_spec != "machine" else target_skills
+    distinct_pool_harnesses = {str(s.get("harness", "antigravity")) for s in collision_pool}
+    if len(inv_harnesses) > 1 or len(distinct_pool_harnesses) > 1:
+        target_keys = {
+            str(s.get("name") or s.get("folder") or s.get("slug") or "").strip().lower()
+            for s in target_skills
+        }
+        target_keys.discard("")
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for s in collision_pool:
+            s_name = str(s.get("name") or s.get("folder") or s.get("slug") or "").strip().lower()
+            if s_name and s_name in target_keys:
+                groups.setdefault(s_name, []).append(s)
+        reported_collision_sets: set[tuple[str, ...]] = set()
+        for key, items in sorted(groups.items()):
+            h_set = sorted({str(it.get("harness", "antigravity")) for it in items})
+            if len(h_set) > 1:
+                path_sig = tuple(sorted(str(it.get("path", "")) for it in items))
+                if path_sig in reported_collision_sets:
+                    continue
+                reported_collision_sets.add(path_sig)
+                findings.append(
+                    {
+                        "severity": "WARNING",
+                        "code": "CROSS_HARNESS_NAME_COLLISION",
+                        "path": str(items[0].get("path", "")),
+                        "message": (
+                            f"Skill {key!r} appears across multiple harnesses ({', '.join(h_set)}): "
+                            + ", ".join(str(it.get("path", "")) for it in items)
+                        ),
+                    }
+                )
+
+    err_count = sum(1 for f in findings if f["severity"] == "ERROR")
+    warn_count = sum(1 for f in findings if f["severity"] == "WARNING")
+    failed = err_count > 0 or (args.strict and warn_count > 0)
+    report = {
+        "status": "FAIL" if failed else "PASS",
+        "target": target_spec,
+        "skills_checked": len(target_skills),
+        "plugins_checked": len(target_plugins),
+        "error_count": err_count,
+        "warning_count": warn_count,
+        "external_syntax_skipped": skip_external_syntax,
+        "security_deep_skipped": skip_security_deep,
+        "mcp_deep_skipped": skip_mcp_deep,
+        "tests_included": not exclude_tests,
+        "skipped_syntax_checks": skipped_syntax,
+        "findings": findings,
+    }
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    sarif_out = getattr(args, "sarif_out", None)
+    if sarif_out:
+        sarif_path = Path(sarif_out)
+        sarif_path.parent.mkdir(parents=True, exist_ok=True)
+        sarif_base_dir = workspace if workspace is not None else resolved_root_path
+        sarif_doc = build_sarif_report(findings, base_dir=sarif_base_dir)
+        sarif_path.write_text(json.dumps(sarif_doc, indent=2), encoding="utf-8")
+
+    if args.out and not getattr(args, "stdout", False):
+        print(
+            f"Lint report written: {args.out} "
+            f"(status={report['status']}, target={target_spec}, "
+            f"{len(target_skills)} skills, {len(target_plugins)} plugins, "
+            f"{err_count} errors, {warn_count} warnings)"
+        )
+    else:
+        print(json.dumps(report, indent=2))
+    return 1 if failed else 0

@@ -1,10 +1,11 @@
 ---
 name: skill-plugin-audit
 description: >-
-  Use when performing a read-only audit across all installed skills, plugins,
-  global rules, hooks, and MCP configs on a machine, or when auditing a single
-  installed plugin or skill (full or quick static check); not for authoring a
-  single skill, building a plugin, or running a standalone security scan.
+  Use when performing a read-only audit across installed skills, plugins, rules,
+  hooks, and MCP configs on a machine, or a single installed plugin or skill
+  (full or quick static check); use mcp-agent-security to vet external/untrusted
+  MCP configs or plugins before install, writing-skills to author skills, plugin
+  to build one, or security-audit for standalone code scans instead.
 ---
 
 # Skills, Plugins, Rules & MCP Audit
@@ -22,18 +23,21 @@ See [references/rubric-and-tdd.md](references/rubric-and-tdd.md) for the `(scope
 
 ## Roles & Concurrency (`standard`+`machine`)
 - **Domain Leads (<=8)** & **Synthesizer**: high-capability model (default: `inherit`).
-- **TDD Workers**: fast worker model (default: `Gemini Helium (Medium)`).
+- **TDD Workers**: fast/medium worker model (e.g., `Gemini Helium (Medium)` on Antigravity).
 - **Cap**: `<=12` active subagents. Single-target and `lite` skip Domain Leads (`lite`: zero subagents).
 
 ## Phases
 
-1. **Phase 0 — Pre-Flight** (`<SKILL_DIR>` = this folder; optional flags: `--target <spec>`, `--owner <name>`, `--token-mode content_aware|simple` on `inventory`, `--include-disabled` on `lint`/`verify`, `--skip-external-syntax` / `--skip-security-deep` on `lint`):
+1. **Phase 0 — Pre-Flight** (`<SKILL_DIR>` = this folder):
+   - Common flags (`snapshot`/`inventory`/`lint`/`verify`): `--target <spec>`, `--harness <csv|all>` (default `antigravity`), `--workspace <dir>`.
+   - `inventory`: `--owner <name>`. `lint` scans `tests/` by default (`--exclude-tests` skips); AST covers `os.exec*`/`spawn*`, `asyncio.create_subprocess_shell`, insecure `ssl`.
    ```
+   # pass --target <spec> on single-target
    python -B <SKILL_DIR>/scripts/audit_tools.py snapshot --out <AUDIT_DIR>/raw/pre_hashes.json
    python -B <SKILL_DIR>/scripts/audit_tools.py inventory --out <AUDIT_DIR>/raw/inventory.json --budget-out <AUDIT_DIR>/raw/catalog_budget.json
    python -B <SKILL_DIR>/scripts/audit_tools.py lint --inventory <AUDIT_DIR>/raw/inventory.json --out <AUDIT_DIR>/raw/lint.json
    ```
-   Save local scanner outputs (`agy plugin validate <plugin-dir> --strict --json` per plugin, security scanner) to `<AUDIT_DIR>/raw/`.
+   Save local validator outputs (`agy plugin validate <plugin-dir> --strict --json` for `antigravity`-harness plugins only) to `<AUDIT_DIR>/raw/`.
 2. **Phase 1 & 2 — Execution**:
    - **`lite`**: `--help` smoke tests + 1 single-agent prose review (no subagents/TDD). Cap at `STATIC_CLEAN` (`pristine: null`).
    - **`standard`**: Follow [references/rubric-and-tdd.md](references/rubric-and-tdd.md). For `machine`, shard into <=8 Domain Leads (if `>15` non-builtin skills, run waves of `<=5` skills per confirmation); single-target skips Domain Leads and checks full host catalog for trigger collisions. Resume by skipping valid `<AUDIT_DIR>/tdd/<slug>.json` checkpoints.

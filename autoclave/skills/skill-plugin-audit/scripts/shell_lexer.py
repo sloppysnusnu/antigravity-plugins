@@ -1,0 +1,889 @@
+#!/usr/bin/env python3
+"""Linear-time shell lexer and operator/pipe/subshell splitters (stdlib only)."""
+
+from __future__ import annotations
+
+import re
+import sys
+
+sys.dont_write_bytecode = True
+
+_PIPE_WRAPPERS = {
+    "sudo", "doas", "env", "nohup", "time", "command", "exec", "xargs", "timeout",
+    "busybox", "nice", "setsid", "stdbuf", "ionice", "chrt", "taskset", "&", "{", "(",
+}
+_PIPE_WRAPPER_VALUE_FLAGS_BY_CMD: dict[str, set[str]] = {
+    "doas": {"-u", "-C"},
+    "sudo": {
+        "-a", "-u", "-U", "-g", "-p", "-h", "-D", "-R", "-T", "-C", "-r", "-t", "-c",
+        "--auth-type", "--chroot", "--user", "--other-user", "--group", "--prompt", "--host", "--chdir",
+    },
+    "env": {"-u", "-C", "-a", "--unset", "--chdir", "--argv0"},
+    "exec": {"-a"},
+    "xargs": {
+        "-a", "-n", "-L", "-I", "-d", "-E", "-s", "-P",
+        "--arg-file", "--max-lines", "--max-chars", "--replace",
+        "--max-args", "--max-procs", "--delimiter",
+    },
+    "timeout": {"-k", "-s", "--kill-after", "--signal"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "ionice": {"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"},
+    "chrt": {"-p", "--pid"},
+    "taskset": {"-c", "-p", "--cpu-list", "--pid"},
+}
+
+
+def _is_win_closing_bs_quote(s: str, bs_idx: int, q_start: int) -> bool:
+    """Detect Windows trailing-backslash closing quote (`\"C:\\tmp\\\" ...`) vs POSIX escaped quote."""
+    n = len(s)
+    if bs_idx + 1 >= n or s[bs_idx + 1] != '"':
+        return False
+    after = s[bs_idx + 2] if bs_idx + 2 < n else ""
+    if after and after not in (" ", "\t", ";", "|", "&", ")", "}"):
+        return False
+    if ":\\" in s[q_start : bs_idx + 1]:
+        return True
+    return '"' not in s[bs_idx + 2 :]
+
+
+def _split_shell_words_linear(segment: str) -> list[str]:
+    """O(n) quote-aware whitespace splitter (never raises on unmatched quotes)."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_q: str | None = None
+    q_start = 0
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if in_q == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(segment, i, q_start):
+                    buf.append('"')
+                    in_q = None
+                    i += 2
+                    continue
+                buf.append(segment[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(segment[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_q = None
+        elif in_q == "'":
+            buf.append(ch)
+            if ch == "'":
+                in_q = None
+        else:
+            if ch == "\\" and i + 1 < n and segment[i + 1] in ('"', "'"):
+                buf.append(ch)
+                buf.append(segment[i + 1])
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_q = "$'" if (ch == "'" and i > 0 and segment[i - 1] == "$") else ch
+                q_start = i
+                buf.append(ch)
+            elif ch in (" ", "\t"):
+                if buf:
+                    tokens.append("".join(buf))
+                    buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _split_top_level_ops(text: str) -> list[str]:
+    """O(n) split on top-level `||`, `&&`, `;` outside quotes and `(...)`/`{...}` groups."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_q: str | None = None
+    q_start = 0
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_q == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(text, i, q_start):
+                    buf.append('"')
+                    in_q = None
+                    i += 2
+                    continue
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_q = None
+        elif in_q == "'":
+            buf.append(ch)
+            if ch == "'":
+                in_q = None
+        else:
+            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'"):
+                buf.append(ch)
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_q = "$'" if (ch == "'" and i > 0 and text[i - 1] == "$") else ch
+                q_start = i
+                buf.append(ch)
+            elif ch in ("(", "{"):
+                depth += 1
+                buf.append(ch)
+            elif ch in (")", "}"):
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif depth == 0 and ch == ";":
+                parts.append("".join(buf))
+                buf = []
+            elif depth == 0 and i + 1 < n and text[i : i + 2] in ("||", "&&"):
+                parts.append("".join(buf))
+                buf = []
+                i += 2
+                continue
+            else:
+                buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+def _split_top_level_pipes(pipeline: str) -> list[str]:
+    """O(n) split on top-level single `|` outside quotes and `(...)`/`{...}` groups."""
+    segs: list[str] = []
+    buf: list[str] = []
+    in_q: str | None = None
+    q_start = 0
+    depth = 0
+    i = 0
+    n = len(pipeline)
+    while i < n:
+        ch = pipeline[i]
+        if in_q == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(pipeline, i, q_start):
+                    buf.append('"')
+                    in_q = None
+                    i += 2
+                    continue
+                buf.append(pipeline[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(pipeline[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_q = None
+        elif in_q == "'":
+            buf.append(ch)
+            if ch == "'":
+                in_q = None
+        else:
+            if ch == "\\" and i + 1 < n and pipeline[i + 1] in ('"', "'"):
+                buf.append(ch)
+                buf.append(pipeline[i + 1])
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_q = "$'" if (ch == "'" and i > 0 and pipeline[i - 1] == "$") else ch
+                q_start = i
+                buf.append(ch)
+            elif ch in ("(", "{"):
+                depth += 1
+                buf.append(ch)
+            elif ch in (")", "}"):
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif depth == 0 and ch == "|":
+                if i + 1 < n and pipeline[i + 1] == "|":
+                    buf.append("||")
+                    i += 2
+                    continue
+                segs.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    segs.append("".join(buf))
+    return segs
+
+
+_BARE_REDIR_OP_RE = re.compile(r"^(?:\d*>>?|\d*<&?|\d*>&|&>>?)$")
+_REDIR_TOKEN_RE = re.compile(r"^(?:\d*>>?|\d*<&?|\d*>&\d*|&>>?)\S*$")
+_ATTACHED_REDIR_RE = re.compile(r"(?:\d*>>?|\d*<&?|\d*>&|&>>?)")
+
+
+_ANSI_C_SIMPLE_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+
+
+def _decode_ansi_c_escapes(inner: str) -> str:
+    """Decode bash ANSI-C $'...' escape sequences (hex, octal, Unicode, control, simple)."""
+    if "\\" not in inner:
+        return inner
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = inner[i + 1]
+        if nxt in _ANSI_C_SIMPLE_ESCAPES:
+            out.append(_ANSI_C_SIMPLE_ESCAPES[nxt])
+            i += 2
+        elif nxt == "x":
+            m = re.match(r"[0-9A-Fa-f]{1,2}", inner[i + 2 : i + 4])
+            if m:
+                out.append(chr(int(m.group(0), 16)))
+                i += 2 + len(m.group(0))
+            else:
+                out.append("\\x")
+                i += 2
+        elif nxt == "u":
+            m = re.match(r"[0-9A-Fa-f]{1,4}", inner[i + 2 : i + 6])
+            if m:
+                cp = int(m.group(0), 16)
+                out.append(chr(cp) if not (0xD800 <= cp <= 0xDFFF) else m.group(0))
+                i += 2 + len(m.group(0))
+            else:
+                out.append("\\u")
+                i += 2
+        elif nxt == "U":
+            m = re.match(r"[0-9A-Fa-f]{1,8}", inner[i + 2 : i + 10])
+            if m:
+                cp = int(m.group(0), 16)
+                out.append(chr(cp) if cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) else m.group(0))
+                i += 2 + len(m.group(0))
+            else:
+                out.append("\\U")
+                i += 2
+        elif nxt in "01234567":
+            m = re.match(r"[0-7]{1,3}", inner[i + 1 : i + 4])
+            if m:
+                out.append(chr(int(m.group(0), 8) & 0xFF))
+                i += 1 + len(m.group(0))
+            else:
+                out.append(nxt)
+                i += 2
+        elif nxt == "c" and i + 2 < n:
+            ctrl = inner[i + 2]
+            out.append(chr(ord(ctrl) & 0x1F) if ctrl != "?" else "\x7f")
+            i += 3
+        else:
+            out.append("\\" + nxt)
+            i += 2
+    return "".join(out)
+
+
+def _is_single_quoted_span(tok: str, start_idx: int, quote_ch: str, allow_backslash: bool) -> bool:
+    """Return True iff the quote opened at `start_idx` closes at `len(tok) - 1`."""
+    i = start_idx + 1
+    n = len(tok)
+    while i < n:
+        ch = tok[i]
+        if allow_backslash and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == quote_ch:
+            return i == n - 1
+        i += 1
+    return False
+
+
+def _decode_inline_ansi_c_segments(tok: str) -> str:
+    """Decode embedded `$'...'` ANSI-C escape segments inside composite tokens (e.g. `s$'\\x68'`)."""
+    if "$'" not in tok:
+        return tok
+    out: list[str] = []
+    i = 0
+    n = len(tok)
+    in_q: str | None = None
+    while i < n:
+        ch = tok[i]
+        if in_q == '"':
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(tok[i + 1])
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and tok[i + 1] == "'":
+                j = i + 2
+                while j < n:
+                    c = tok[j]
+                    if c == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if c == "'":
+                        break
+                    j += 1
+                if j < n and tok[j] == "'":
+                    out.append(_decode_ansi_c_escapes(tok[i + 2 : j]))
+                    i = j + 1
+                    continue
+            out.append(ch)
+            if ch == '"':
+                in_q = None
+            i += 1
+        elif in_q == "'":
+            out.append(ch)
+            if ch == "'":
+                in_q = None
+            i += 1
+        elif ch == "$" and i + 1 < n and tok[i + 1] == "'":
+            j = i + 2
+            while j < n:
+                c = tok[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "'":
+                    break
+                j += 1
+            if j < n and tok[j] == "'":
+                out.append(_decode_ansi_c_escapes(tok[i + 2 : j]))
+                i = j + 1
+            else:
+                out.append("$'")
+                i += 2
+        elif ch in ('"', "'"):
+            in_q = ch
+            out.append(ch)
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _unquote_shell_token(tok: str) -> str:
+    if len(tok) >= 3 and tok[0] == "$" and tok[1] == tok[-1] and tok[1] in ("'", '"'):
+        if tok[1] == "'":
+            if _is_single_quoted_span(tok, 1, "'", allow_backslash=True):
+                return _decode_ansi_c_escapes(tok[2:-1])
+        else:
+            if _is_single_quoted_span(tok, 1, '"', allow_backslash=True):
+                return tok[2:-1]
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+        if tok[0] == '"':
+            if _is_single_quoted_span(tok, 0, '"', allow_backslash=True):
+                return re.sub(r'\\(["\\$`])', r"\1", tok[1:-1])
+        elif _is_single_quoted_span(tok, 0, "'", allow_backslash=False):
+            return tok[1:-1]
+    if "$'" in tok:
+        return _decode_inline_ansi_c_segments(tok)
+    return tok
+
+
+
+def _extract_quoted_literals_linear(line: str) -> list[str]:
+    """Extract double-, single-, and ANSI-C `$'...'` quoted contents (including unclosed trailing quotes) in O(n)."""
+    out: list[str] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch in ('"', "'"):
+            is_ansi = ch == "'" and i > 0 and line[i - 1] == "$"
+            q = ch
+            buf: list[str] = []
+            i += 1
+            while i < n:
+                c = line[i]
+                if is_ansi and c == "\\" and i + 1 < n:
+                    buf.append(c)
+                    buf.append(line[i + 1])
+                    i += 2
+                    continue
+                if q == '"' and c == "\\" and i + 1 < n:
+                    nxt_c = line[i + 1]
+                    if nxt_c in ('"', "\\", "$", "`", "\n"):
+                        buf.append(nxt_c)
+                    else:
+                        buf.append(c)
+                        buf.append(nxt_c)
+                    i += 2
+                    continue
+                if c == q:
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            raw_val = "".join(buf)
+            val = _decode_ansi_c_escapes(raw_val) if is_ansi else raw_val
+            if val:
+                out.append(val)
+        else:
+            i += 1
+    return out
+
+
+
+def _find_matching_group_end(s: str) -> int:
+    """Given `s` starting with `(` or `{`, return index of matching `)` or `}`, or -1."""
+    open_ch = s[0]
+    close_ch = ")" if open_ch == "(" else "}"
+    depth = 0
+    in_q: str | None = None
+    q_start = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_q == '"':
+            if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(s, i, q_start):
+                    in_q = None
+                    i += 2
+                    continue
+                i += 2
+                continue
+            if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_q = None
+        elif in_q == "'":
+            if ch == "'":
+                in_q = None
+        else:
+            if ch == "\\" and i + 1 < n and s[i + 1] in ('"', "'"):
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_q = "$'" if (ch == "'" and i > 0 and s[i - 1] == "$") else ch
+                q_start = i
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+
+def _extract_embedded_subshells(text: str, _depth: int = 0) -> list[str]:
+    """Extract `$(...)`, `<(...)`, `>(...)`, and backtick `` `...` `` subshell inner strings (quote-aware)."""
+    if _depth > 8:
+        return []
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    # Stack of (is_subshell, inner_start_idx, saved_single, saved_ansi, saved_double, in_case_pattern)
+    stack: list[tuple[bool, int, bool, bool, bool, bool]] = []
+    # Track `case ... in ... esac` depth so pattern `a)` inside `$(...)` does not pop the subshell.
+    case_depth = 0
+    while i < n:
+        ch = text[i]
+        if (in_double or in_ansi_single) and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if not in_single and not in_ansi_single and not in_double and ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'", "(", ")", "`"):
+            i += 2
+            continue
+        if ch == '"' and not in_single and not in_ansi_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            if in_ansi_single:
+                in_ansi_single = False
+            elif in_single:
+                in_single = False
+            elif i > 0 and text[i - 1] == "$":
+                in_ansi_single = True
+            else:
+                in_single = True
+            i += 1
+            continue
+        if not in_single and not in_ansi_single:
+            if not in_double and (ch.isalpha() or ch == "_") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+                j_w = i
+                while j_w < n and (text[j_w].isalnum() or text[j_w] == "_"):
+                    j_w += 1
+                word = text[i:j_w]
+                if word == "case":
+                    # Only count `case` when in command position (start of input or after separator/opener/keyword)
+                    prev_i = i - 1
+                    while prev_i >= 0 and text[prev_i] in (" ", "\t"):
+                        prev_i -= 1
+                    in_cmd_pos = prev_i < 0 or text[prev_i] in (";", "&", "|", "(", "{", "\n", "\r")
+                    if not in_cmd_pos:
+                        pk = prev_i
+                        while pk >= 0 and (text[pk].isalnum() or text[pk] == "_"):
+                            pk -= 1
+                        if text[pk + 1 : prev_i + 1] in ("then", "do", "else", "elif"):
+                            in_cmd_pos = True
+                    if in_cmd_pos:
+                        case_depth += 1
+                elif word == "esac" and case_depth > 0:
+                    case_depth -= 1
+                i = j_w
+                continue
+            if ch in ("$", "<", ">") and i + 1 < n and text[i + 1] == "(":
+                stack.append((True, i + 2, in_single, in_ansi_single, in_double, case_depth > 0))
+                in_single = False
+                in_ansi_single = False
+                in_double = False
+                i += 2
+                continue
+            if ch == "(" and not in_double:
+                stack.append((False, i + 1, in_single, in_ansi_single, in_double, case_depth > 0))
+                i += 1
+                continue
+            if ch == ")" and stack and not in_double:
+                if case_depth > 0 and not stack[-1][5] and stack[-1][0]:
+                    # Inside a `case ... in ... esac` opened inside this subshell: ignore pattern `)`
+                    i += 1
+                    continue
+                is_sub, start_idx, sv_s, sv_a, sv_d, _ = stack.pop()
+                if is_sub:
+                    if i > start_idx:
+                        out.append(text[start_idx:i])
+                    in_single, in_ansi_single, in_double = sv_s, sv_a, sv_d
+                i += 1
+                continue
+            if ch == "`":
+                j = i + 1
+                while j < n:
+                    if text[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if text[j] == "`":
+                        break
+                    j += 1
+                if j < n and text[j] == "`":
+                    out.append(text[i + 1 : j])
+                    i = j + 1
+                    continue
+        i += 1
+    # If an unclosed `$(`/`<(`/`>(` swallowed the remainder due to an unmatched quote (e.g. `echo "$(" && echo $(cmd)`
+    # or `echo "$('foo" && echo $(cmd)`), scan past the next subshell marker after the unclosed opener.
+    if stack:
+        earliest_start = stack[0][1]
+        next_pos = earliest_start
+        candidates = [text.find(m, earliest_start) for m in ("$(", "<(", ">(", "`")]
+        valid_cands = [p for p in candidates if p != -1]
+        if valid_cands:
+            next_pos = min(valid_cands)
+        for sub in _extract_embedded_subshells(text[next_pos:], _depth + 1):
+            if sub not in out:
+                out.append(sub)
+    return out
+
+
+
+def _strip_inline_shell_comment(line: str) -> str:
+    """Strip unquoted inline `# ...` shell comment preceded by whitespace."""
+    in_q: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_q == '"':
+            if ch in ("\\", "`") and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_q = None
+        elif in_q == "'":
+            if ch == "'":
+                in_q = None
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_q = "$'" if (ch == "'" and i > 0 and line[i - 1] == "$") else ch
+            elif ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
+                return line[:i]
+        i += 1
+    return line
+
+
+
+def _split_top_level_amps(text: str) -> list[str]:
+    """O(n) split on top-level single `&` separator outside quotes, groups, and redirections."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_q: str | None = None
+    q_start = 0
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_q == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(text, i, q_start):
+                    buf.append('"')
+                    in_q = None
+                    i += 2
+                    continue
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_q = None
+        elif in_q == "'":
+            buf.append(ch)
+            if ch == "'":
+                in_q = None
+        else:
+            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'"):
+                buf.append(ch)
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_q = "$'" if (ch == "'" and i > 0 and text[i - 1] == "$") else ch
+                q_start = i
+                buf.append(ch)
+            elif ch in ("(", "{"):
+                depth += 1
+                buf.append(ch)
+            elif ch in (")", "}"):
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif depth == 0 and ch == "&":
+                prev_ch = text[i - 1] if i > 0 else ""
+                next_ch = text[i + 1] if i + 1 < n else ""
+                p_ns = i - 1
+                while p_ns >= 0 and text[p_ns] in (" ", "\t"):
+                    p_ns -= 1
+                prev_nonspace = text[p_ns] if p_ns >= 0 else ""
+                if prev_ch not in (">", "<", "|", "&") and prev_nonspace != "|" and next_ch not in (">", "&"):
+                    parts.append("".join(buf))
+                    buf = []
+                    i += 1
+                    continue
+                buf.append(ch)
+            else:
+                buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_TIMEOUT_ARG_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
+_CHRT_PRIO_RE = re.compile(r"^\d+$")
+_TASKSET_MASK_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]+$")
+_TASKSET_MASK_EXTRA_RE = re.compile(r"^(?:0x)?[0-9a-fA-F,:-]+$")
+
+
+def _norm_wrapper_cmd_base(
+    raw_tok: str,
+    *,
+    allow_posix_escape: bool = False,
+    strip_exe: bool = False,
+) -> str:
+    """Normalize a command token to its lowercase basename."""
+    norm = raw_tok.replace('"', "").replace("'", "").replace("`", "")
+    sep = max(norm.rfind("/"), norm.rfind("\\"))
+    base_low = (norm[sep + 1 :] if sep != -1 else norm).lower()
+    if allow_posix_escape and "\\" in norm and not re.match(r"^[A-Za-z]:\\", norm):
+        p_base = norm.replace("\\", "").rsplit("/", 1)[-1].lower()
+        if p_base in _PIPE_WRAPPERS:
+            base_low = p_base
+    if strip_exe and base_low.endswith(".exe"):
+        base_low = base_low[:-4]
+    return base_low
+
+
+def _extract_env_split_with_consumed(
+    tokens: list[str],
+    idx: int,
+    stripped_lead: str,
+    *,
+    case_sensitive_short: bool = False,
+) -> tuple[str, int] | None:
+    """Parse `env -S/--split-string` payload and return `(payload, tokens_consumed)` or None."""
+    low_arg = stripped_lead.lower()
+    if low_arg.startswith("--split-string="):
+        return _unquote_shell_token(stripped_lead.split("=", 1)[1].strip()), 1
+    if case_sensitive_short:
+        if stripped_lead in ("-S", "--split-string") or re.fullmatch(r"-[i0v]*S", stripped_lead):
+            if idx + 1 < len(tokens):
+                return _unquote_shell_token(tokens[idx + 1].strip()), 2
+            return "", 1
+        m_cs = re.match(r"^-[i0v]*S(.+)$", stripped_lead)
+        if m_cs:
+            return _unquote_shell_token(m_cs.group(1).lstrip("=").strip()), 1
+        return None
+    if low_arg in ("-s", "--split-string") or re.fullmatch(r"-[i0v]*s", low_arg):
+        if idx + 1 < len(tokens):
+            return _unquote_shell_token(tokens[idx + 1].strip()), 2
+        return "", 1
+    m_inline = re.match(r"^-[i0v]*s(.+)$", stripped_lead, flags=re.I)
+    if m_inline:
+        return _unquote_shell_token(m_inline.group(1).lstrip("=").strip()), 1
+    return None
+
+
+def _extract_env_split_payload(
+    tokens: list[str],
+    idx: int,
+    stripped_lead: str,
+    *,
+    case_sensitive_short: bool = False,
+) -> str | None:
+    """Return the split-string payload for `env -S/--split-string`, or None."""
+    res = _extract_env_split_with_consumed(
+        tokens, idx, stripped_lead, case_sensitive_short=case_sensitive_short
+    )
+    return res[0] if res is not None else None
+
+
+def _is_wrapper_value_flag(wrapper: str, tok: str) -> bool:
+    """Return True if `tok` is a flag for `wrapper` that consumes the next argument."""
+    val_flags = _PIPE_WRAPPER_VALUE_FLAGS_BY_CMD.get(wrapper, set())
+    return tok in val_flags or (tok.startswith("--") and tok.lower() in val_flags)
+
+
+def _is_wrapper_positional_arg(wrapper: str, tok: str, *, taskset_extra: bool = False) -> bool:
+    """Return True if `tok` is a positional control argument (duration/priority/mask) for `wrapper`."""
+    if wrapper == "timeout":
+        return bool(_TIMEOUT_ARG_RE.fullmatch(tok.lower()))
+    if wrapper == "chrt":
+        return bool(_CHRT_PRIO_RE.fullmatch(tok))
+    if wrapper == "taskset":
+        pat = _TASKSET_MASK_EXTRA_RE if taskset_extra else _TASKSET_MASK_RE
+        return bool(pat.fullmatch(tok))
+    return False
+
+
+def _unwrap_wrapper_prefix(
+    tokens: list[str],
+    wrapper: str,
+    start: int = 0,
+    *,
+    env_eq_any: bool = False,
+    taskset_extra: bool = False,
+    case_sensitive_env_s: bool = False,
+    unquote: bool = True,
+) -> tuple[int, tuple[str, int] | None]:
+    """Skip flags, env assignments, and positional args following `wrapper`.
+
+    Returns `(next_idx, env_split)` where `env_split` is `(payload, consumed)` if an
+    `env -S/--split-string` directive was encountered at `next_idx`, else `None`.
+    """
+    idx = start
+    n = len(tokens)
+    while idx < n:
+        raw = tokens[idx]
+        tok = _unquote_shell_token(raw) if unquote else raw
+        if wrapper == "env":
+            env_split = _extract_env_split_with_consumed(
+                tokens, idx, tok, case_sensitive_short=case_sensitive_env_s
+            )
+            if env_split is not None:
+                return idx, env_split
+        if _ENV_ASSIGN_RE.fullmatch(tok) or (env_eq_any and wrapper == "env" and "=" in tok):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            if _is_wrapper_value_flag(wrapper, tok) and idx + 1 < n:
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if _is_wrapper_positional_arg(wrapper, tok, taskset_extra=taskset_extra):
+            idx += 1
+            continue
+        break
+    return idx, None
+
+
+__all__ = [
+    "_ATTACHED_REDIR_RE",
+    "_BARE_REDIR_OP_RE",
+    "_ENV_ASSIGN_RE",
+    "_PIPE_WRAPPERS",
+    "_PIPE_WRAPPER_VALUE_FLAGS_BY_CMD",
+    "_REDIR_TOKEN_RE",
+    "_extract_embedded_subshells",
+    "_extract_env_split_payload",
+    "_extract_env_split_with_consumed",
+    "_extract_quoted_literals_linear",
+    "_find_matching_group_end",
+    "_is_win_closing_bs_quote",
+    "_is_wrapper_positional_arg",
+    "_is_wrapper_value_flag",
+    "_norm_wrapper_cmd_base",
+    "_split_shell_words_linear",
+    "_split_top_level_amps",
+    "_split_top_level_ops",
+    "_split_top_level_pipes",
+    "_strip_inline_shell_comment",
+    "_unquote_shell_token",
+    "_unwrap_wrapper_prefix",
+]
