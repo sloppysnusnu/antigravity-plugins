@@ -124,18 +124,18 @@ _MODAL_CLASSES: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 _OPPOSITE_PAIRS: list[tuple[set[str], set[str]]] = [
-    ({"fail", "fails", "failed", "failing", "failure"}, {"succeed", "succeeds", "succeeded", "success", "successful"}),
-    ({"enable", "enables", "enabled", "allow", "allows", "allowed", "permit", "accept", "approve"}, {"disable", "disables", "disabled", "disallow", "forbid", "prohibit", "deny", "reject", "refuse"}),
-    ({"increase", "raise", "grow", "rise"}, {"decrease", "reduce", "lower", "shrink", "fall"}),
+    ({"fail", "fails", "failed", "failing", "failure"}, {"succeed", "succeeds", "succeeded", "succeeding", "success", "successful"}),
+    ({"enable", "enables", "enabled", "enabling", "allow", "allows", "allowed", "allowing", "permit", "permitting", "accept", "accepting", "approve", "approving"}, {"disable", "disables", "disabled", "disabling", "disallow", "forbid", "prohibit", "deny", "denying", "reject", "rejecting", "refuse", "refusing", "block", "blocking"}),
+    ({"increase", "increasing", "raise", "raising", "grow", "growing", "rise", "rising"}, {"decrease", "decreasing", "reduce", "reducing", "lower", "lowering", "shrink", "shrinking", "fall", "falling"}),
     ({"before", "prior", "earlier"}, {"after", "later"}),
-    ({"start", "begin"}, {"stop", "halt", "end"}),
-    ({"add", "insert", "include", "includes", "including"}, {"remove", "delete", "exclude", "excludes", "excluding"}),
+    ({"start", "starting", "begin", "beginning"}, {"stop", "stopping", "halt", "halting", "end", "ending"}),
+    ({"add", "adding", "insert", "inserting", "include", "includes", "including"}, {"remove", "removing", "delete", "deleting", "exclude", "excludes", "excluding"}),
     ({"required", "mandatory"}, {"optional"}),
     ({"valid"}, {"invalid"}),
     ({"secure", "safe"}, {"insecure", "unsafe"}),
     ({"public"}, {"private"}),
     ({"internal", "local"}, {"external", "remote"}),
-    ({"read-only", "readonly"}, {"write", "mutate", "edit", "modify"}),
+    ({"read-only", "readonly"}, {"write", "writing", "mutate", "mutating", "edit", "editing", "modify", "modifying"}),
 ]
 _OPP_MAP: dict[str, tuple[int, int]] = {}
 for _idx, (_a, _b) in enumerate(_OPPOSITE_PAIRS):
@@ -157,7 +157,16 @@ def _is_mid_sentence_proper_noun(text: str, index: int, word: str = "") -> bool:
     if not prefix:
         return False
     last = prefix[-1]
-    return last.islower() or last.isdigit() or last in ",(" or last.isupper()
+    if not (last.islower() or last.isdigit() or last in ",(" or last.isupper()):
+        return False
+    # Require an adjacent Title-Case word (not an acronym like "APIs") for multi-word proper noun (e.g. "Pivotal Tracker")
+    end_idx = index + len(word) if word else index + 1
+    after = text[end_idx : min(len(text), end_idx + 40)]
+    if re.match(r"^[ \t]+[A-Z][a-z][A-Za-z0-9_-]*", after):
+        return True
+    if re.search(r"(?<=[\s(])[A-Z][a-z][A-Za-z0-9_-]*$", prefix):
+        return True
+    return False
 
 
 def lint_description(text: str) -> dict[str, Any]:

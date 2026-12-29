@@ -2,10 +2,11 @@
 """Deterministic, zero-dependency stdlib CLI for skill-plugin-audit.
 
 Subcommands:
-  snapshot   Hash audited roots (or a single target) and diff against a prior snapshot.
-  inventory  Discover skills, plugins, rules, configs, stray items, and token budget.
-  lint       Run fast stdlib static checks (frontmatter, links, AST, PS 5.1 BOM, Unicode).
-  verify     Run Phase 3 completeness gate and JSON schema validation on <AUDIT_DIR>.
+  snapshot         Hash audited roots (or a single target) and diff against a prior snapshot.
+  inventory        Discover skills, plugins, rules, configs, stray items, and token budget.
+  lint             Run fast stdlib static checks (frontmatter, links, AST, PS 5.1 BOM, Unicode).
+  verify           Run Phase 3 completeness gate and JSON schema validation on <AUDIT_DIR>.
+  check-adherence  Verify post-routing transcript adherence (SKILL.md, refs, scripts, tools).
 
 Exit codes:
   0  Success / clean
@@ -67,7 +68,7 @@ FENCED_CODE_RE = re.compile(
 INLINE_CODE_RE = re.compile(r"``(?:[^`\r\n]|`(?!`))*``|`[^`\r\n]*`")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.S)
 UNPINNED_RUNNER_RE = re.compile(
-    r"""\b(?:(?:npx\s+(?:-y|--yes)|pnpx|bunx)\s+["']?(?!@?[\w./-]+@\d)|(?:uvx|pipx\s+run)\s+["']?(?![\w.-]+==))"""
+    r"""\b(?:npx\s+(?:(?:[^\n;|&]*\s)?(?:-p|--package)(?:=|\s+)["']?(?!@?[\w./-]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:["'\s]|$))[^\s"'|;&]+(?=[^\n;|&]*(?:\s|^)(?:-[a-z]*y[a-z]*|--yes(?:=true|=1)?)\b(?!(?:(?:-{1,2}[A-Za-z0-9_][A-Za-z0-9_-]*(?:=[^\s"']*)?)\s+)*(?:--yes=(?:false|0)|-y=(?:false|0)|--no-install|--no)\b))|(?:(?:-{1,2}[A-Za-z0-9_][A-Za-z0-9_-]*(?:=[^\s"']*)?)\s+)*(?:-[a-z]*y[a-z]*|--yes(?:=true|=1)?)\s+(?!(?:(?:-{1,2}[A-Za-z0-9_][A-Za-z0-9_-]*(?:=[^\s"']*)?)\s+)*(?:--yes=(?:false|0)|-y=(?:false|0)|--no-install|--no)\b)(?:[^\n;|&]*?(?:-p|--package)(?:=|\s+)["']?(?!@?[\w./-]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:["'\s]|$))|(?![^"\n;|&]*(?:-p|--package)(?:=|\s+))(?:(?:--registry|--prefix|--cache|--cache-dir|--loglevel|--node-options)\s+[^\s"']+\s+|(?!(?:--registry|--prefix|--cache|--cache-dir|--loglevel|--node-options)\s)-{1,2}[A-Za-z0-9_][A-Za-z0-9_-]*(?:=[^\s"']*)?\s+)*["']?(?!@?[\w./-]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:["'\s]|$))(?!-)))|(?:pnpx|bunx)\s+(?:(?:--registry|--prefix|--cache|--cache-dir|--loglevel|--node-options)\s+[^\s"']+\s+|(?!(?:--registry|--prefix|--cache|--cache-dir|--loglevel|--node-options)\s)-{1,2}[A-Za-z0-9_][A-Za-z0-9_-]*(?:=[^\s"']*)?\s+)*["']?(?!@?[\w./-]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:["'\s]|$))(?!-)|(?:uvx|pipx\s+run)\s+(?:[^"\n;|&]*?(?:--with|-w)(?:=|\s+)["']?(?![\w.-]+(?:\[[^\]]+\])?==\d)|(?:(?:--python|-p|--with-requirements|--index-url|--extra-index-url|--cache-dir|--find-links|-f)\s+[^\s"']+\s+|(?!(?:--python|-p|--with-requirements|--index-url|--extra-index-url|--cache-dir|--find-links|-f)\s)-{1,2}[A-Za-z0-9_][A-Za-z0-9_-]*(?:=[^\s"']*)?\s+)*["']?(?![\w.-]+(?:\[[^\]]+\])?==\d)(?!-)))"""
 )
 _PEM_HEADER_RE = re.compile("-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE " + "KEY-----")
 INLINE_SECRET_RE = re.compile(
@@ -259,7 +260,16 @@ def _find_json_env_secrets(obj: Any, _in_secret_container: bool = False) -> list
                     hits.append((ks, _redact_secret(sec)))
             elif _in_secret_container and isinstance(v, dict):
                 v_val = next((vv for vk, vv in v.items() if str(vk).lower() == "value" and isinstance(vv, str)), None)
-                if v_val is not None:
+                v_nv_key = next(
+                    (vv for vk, vv in v.items() if str(vk).lower() in ("name", "key") and isinstance(vv, str)),
+                    None,
+                )
+                has_secret_nv = (
+                    isinstance(v_nv_key, str)
+                    and bool(_SECRET_ENV_KEY_RE.search(v_nv_key))
+                    and not bool(_SECRET_METADATA_KEY_SUFFIX_RE.search(v_nv_key))
+                )
+                if v_val is not None and not has_secret_nv:
                     sec = _extract_json_secret_value(ks, v_val)
                     if sec is not None:
                         hits.append((ks, _redact_secret(sec)))
@@ -271,20 +281,22 @@ def _find_json_env_secrets(obj: Any, _in_secret_container: bool = False) -> list
     elif isinstance(obj, list):
         for item in obj:
             if _in_secret_container and isinstance(item, str):
-                if "=" in item:
-                    ek, ev = item.split("=", 1)
-                    ek_s = ek.strip()
-                    if ek_s:
-                        sec = _extract_json_secret_value(ek_s, ev)
-                        if sec is not None:
-                            hits.append((ek_s, _redact_secret(sec)))
-                elif ":" in item:
+                eq_idx = item.find("=")
+                col_idx = item.find(":")
+                if col_idx != -1 and (eq_idx == -1 or col_idx < eq_idx):
                     hk, hv = item.split(":", 1)
                     hk_s = hk.strip()
                     if hk_s:
                         sec = _extract_json_secret_value(hk_s, hv)
                         if sec is not None:
                             hits.append((hk_s, _redact_secret(sec)))
+                elif eq_idx != -1:
+                    ek, ev = item.split("=", 1)
+                    ek_s = ek.strip()
+                    if ek_s:
+                        sec = _extract_json_secret_value(ek_s, ev)
+                        if sec is not None:
+                            hits.append((ek_s, _redact_secret(sec)))
             else:
                 hits.extend(_find_json_env_secrets(item, _in_secret_container=_in_secret_container))
     return hits
@@ -294,47 +306,55 @@ _PIPE_DOWNLOADER_RE = re.compile(r"(?i)\b(?:curl|wget|irm|iwr|invoke-restmethod|
 _BASE64_CMD_RE = re.compile(r"(?i)\bbase64\b")
 _BASE64_DEC_RE = re.compile(r"(?i)(?:^|\s)(?:-[a-z]*d[a-z]*|--decode)(?:\s|<|$)")
 _PIPE_SHELL_TARGETS = {
-    "sh", "bash", "zsh", "dash", "ksh", "ash", "pwsh", "powershell",
-    "iex", "invoke-expression", "perl", "ruby", "php", "cmd",
+    "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh", "source", ".",
+    "pwsh", "powershell", "iex", "invoke-expression", "perl", "ruby", "php", "cmd",
+    "deno", "bun", "osascript",
 }
 _BASE64_EXEC_TARGETS = {
-    "sh", "bash", "zsh", "dash", "ksh", "ash", "node", "perl", "ruby", "php",
+    "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh", "source", ".",
+    "node", "deno", "bun", "osascript", "perl", "ruby", "php",
     "pwsh", "powershell", "iex", "invoke-expression", "cmd",
 }
 _SHELL_RCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "process-sub-shell",
-        re.compile(r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash|source|\.)\s+(?:-[a-zA-Z]+\s+)*(?:(?:<\s*)?<\([^)\n]*\b(?:curl|wget)\b|<<<\s*["']?(?:\$\(|`)[^)\n`]*\b(?:curl|wget)\b)"""),
+        re.compile(r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash|source|\.)\s+(?:-o\s+\S+\s+|--[a-zA-Z][a-zA-Z0-9_-]*\s+|-[a-zA-Z]+\s+|--\s+)*(?:(?:<\s*)?<\((?:[^()\n]|\([^()\n]*\))*(?:\([^)\n]*)?\b(?:curl|wget)\b|<<<\s*["']?(?:\$\(|`)(?:[^()\n`]|\([^()\n`]*\))*(?:\([^)\n`]*)?\b(?:curl|wget)\b)"""),
     ),
     (
         "cmd-sub-shell",
-        re.compile(r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash)\s+-[a-z]*c(?:\s+|(?=\$?["']))[^\n]*(?:\$\(|`)\s*(?:[\w./\\-]+[/\\])?(?:curl|wget)\b"""),
+        re.compile(r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash)\s+(?:-o\s+\S+\s+|--[a-zA-Z][a-zA-Z0-9_-]*\s+|-[a-zA-Z]+\s+|--\s+)*-[a-z]*c[a-z]*(?:\s+|(?=\$?["']))[^\n]*(?:\$\(|`)(?:[^()\n`]|\([^()\n`]*\))*(?:\([^)\n`]*)?\b(?:curl|wget)\b"""),
     ),
     (
         "base64-cmd-sub",
-        re.compile(r"""(?i)(?:^|[\s/\\;|&"'])(?:eval(?:\s+|(?=\$?["']))|(?:sh|bash|zsh|dash|ksh|ash)\s+-[a-z]*c(?:\s+|(?=\$?["'])))[^\n]*(?:\$\(|`)[^\n]*\bbase64\b[^\n]*(?:-[a-z]*d[a-z]*|--decode)\b"""),
+        re.compile(
+            r"""(?i)(?:(?:^|[\s/\\;|&"'])(?:eval(?:\s+(?:--\s+)?|(?=\$?["']))|(?:sh|bash|zsh|dash|ksh|ash)\s+(?:-o\s+\S+\s+|--[a-zA-Z][a-zA-Z0-9_-]*\s+|-[a-zA-Z]+\s+|--\s+)*-[a-z]*c[a-z]*(?:\s+|(?=\$?["']))|(?:sh|bash|zsh|dash|ksh|ash|source|\.)\s+(?:-o\s+\S+\s+|--[a-zA-Z][a-zA-Z0-9_-]*\s+|-[a-zA-Z]+\s+|--\s+)*(?:(?:<\s*)?<\(|<<<\s*["']?))[^\n]*(?:\$\(|`|<\()[^\n]*\bbase64\b[^\n]*(?:-[a-z]*d[a-z]*|--decode)\b"""
+            r"""|(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash|source|\.)\s+(?:-o\s+\S+\s+|--[a-zA-Z][a-zA-Z0-9_-]*\s+|-[a-zA-Z]+\s+|--\s+)*(?:<\s*)?<\((?:[^()\n]|\([^()\n]*\))*(?:\([^)\n]*)?\bbase64\b(?:[^()\n]|\([^()\n]*\))*(?:-[a-z]*d[a-z]*|--decode)\b)"""
+        ),
     ),
     (
         "eval-download",
-        re.compile(r"""(?i)\beval(?:\s+|(?=\$?["']))["']?(?:\$\(|`)\s*(?:[\w./\\-]+[/\\])?(?:curl|wget)\b"""),
+        re.compile(r"""(?i)\beval(?:\s+(?:--\s+)?|(?=\$?["']))["']?(?:\$\(|`)(?:[^()\n`]|\([^()\n`]*\))*(?:\([^)\n`]*)?\b(?:curl|wget)\b"""),
     ),
     (
         "powershell-iex-download",
         re.compile(
-            r"(?i)(?:(?:\b(?:iex|invoke-expression)\b|\[scriptblock\]::create)[^\n]*(?:downloadstring|irm|iwr|invoke-webrequest|invoke-restmethod|frombase64string)"
-            r"|(?:downloadstring|irm|iwr|invoke-webrequest|invoke-restmethod|frombase64string)[^\n]*(?:\b(?:iex|invoke-expression)\b|\[scriptblock\]::create))"
+            r"(?i)(?:(?:\b(?:iex|invoke-expression)\b|\[scriptblock\]::create)[\s\S]{0,400}?(?:downloadstring|irm|iwr|invoke-webrequest|invoke-restmethod|frombase64string)"
+            r"|(?:downloadstring|irm|iwr|invoke-webrequest|invoke-restmethod|frombase64string)[\s\S]{0,400}?(?:\b(?:iex|invoke-expression)\b|\[scriptblock\]::create))"
         ),
     ),
     (
         "encoded-powershell",
         re.compile(
-            r"""(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s[-/](?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)\s+["']?[A-Za-z0-9+/=]{16,}["']?"""
+            r"""(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s[-/](?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)(?:\s+|[:=]|(?=["']))["']?[A-Za-z0-9+/=]{16,}["']?"""
         ),
     ),
 ]
 
 
-_PIPE_WRAPPERS = {"sudo", "env", "nohup", "time", "command", "exec", "xargs", "timeout", "busybox", "nice", "setsid", "&", "{", "("}
+_PIPE_WRAPPERS = {
+    "sudo", "env", "nohup", "time", "command", "exec", "xargs", "timeout",
+    "busybox", "nice", "setsid", "stdbuf", "ionice", "chrt", "taskset", "&", "{", "(",
+}
 _PIPE_WRAPPER_VALUE_FLAGS_BY_CMD: dict[str, set[str]] = {
     "sudo": {
         "-a", "-u", "-g", "-p", "-h", "-D", "-R", "-T", "-C", "-r", "-t", "-c",
@@ -349,7 +369,24 @@ _PIPE_WRAPPER_VALUE_FLAGS_BY_CMD: dict[str, set[str]] = {
     },
     "timeout": {"-k", "-s", "--kill-after", "--signal"},
     "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "ionice": {"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"},
+    "chrt": {"-p", "--pid"},
+    "taskset": {"-c", "-p", "--cpu-list", "--pid"},
 }
+
+
+def _is_win_closing_bs_quote(s: str, bs_idx: int, q_start: int) -> bool:
+    """Detect Windows trailing-backslash closing quote (`\"C:\\tmp\\\" ...`) vs POSIX escaped quote."""
+    n = len(s)
+    if bs_idx + 1 >= n or s[bs_idx + 1] != '"':
+        return False
+    after = s[bs_idx + 2] if bs_idx + 2 < n else ""
+    if after and after not in (" ", "\t", ";", "|", "&", ")", "}"):
+        return False
+    if ":\\" in s[q_start : bs_idx + 1]:
+        return True
+    return '"' not in s[bs_idx + 2 :]
 
 
 def _split_shell_words_linear(segment: str) -> list[str]:
@@ -357,6 +394,7 @@ def _split_shell_words_linear(segment: str) -> list[str]:
     tokens: list[str] = []
     buf: list[str] = []
     in_q: str | None = None
+    q_start = 0
     i = 0
     n = len(segment)
     while i < n:
@@ -364,10 +402,23 @@ def _split_shell_words_linear(segment: str) -> list[str]:
         if in_q == '"':
             buf.append(ch)
             if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(segment, i, q_start):
+                    buf.append('"')
+                    in_q = None
+                    i += 2
+                    continue
                 buf.append(segment[i + 1])
                 i += 2
                 continue
             if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(segment[i + 1])
+                i += 2
+                continue
+            if ch == "'":
                 in_q = None
         elif in_q == "'":
             buf.append(ch)
@@ -380,7 +431,8 @@ def _split_shell_words_linear(segment: str) -> list[str]:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = ch
+                in_q = "$'" if (ch == "'" and i > 0 and segment[i - 1] == "$") else ch
+                q_start = i
                 buf.append(ch)
             elif ch in (" ", "\t"):
                 if buf:
@@ -399,6 +451,7 @@ def _split_top_level_ops(text: str) -> list[str]:
     parts: list[str] = []
     buf: list[str] = []
     in_q: str | None = None
+    q_start = 0
     depth = 0
     i = 0
     n = len(text)
@@ -407,10 +460,23 @@ def _split_top_level_ops(text: str) -> list[str]:
         if in_q == '"':
             buf.append(ch)
             if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(text, i, q_start):
+                    buf.append('"')
+                    in_q = None
+                    i += 2
+                    continue
                 buf.append(text[i + 1])
                 i += 2
                 continue
             if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "'":
                 in_q = None
         elif in_q == "'":
             buf.append(ch)
@@ -423,7 +489,8 @@ def _split_top_level_ops(text: str) -> list[str]:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = ch
+                in_q = "$'" if (ch == "'" and i > 0 and text[i - 1] == "$") else ch
+                q_start = i
                 buf.append(ch)
             elif ch in ("(", "{"):
                 depth += 1
@@ -451,6 +518,7 @@ def _split_top_level_pipes(pipeline: str) -> list[str]:
     segs: list[str] = []
     buf: list[str] = []
     in_q: str | None = None
+    q_start = 0
     depth = 0
     i = 0
     n = len(pipeline)
@@ -459,10 +527,23 @@ def _split_top_level_pipes(pipeline: str) -> list[str]:
         if in_q == '"':
             buf.append(ch)
             if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(pipeline, i, q_start):
+                    buf.append('"')
+                    in_q = None
+                    i += 2
+                    continue
                 buf.append(pipeline[i + 1])
                 i += 2
                 continue
             if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(pipeline[i + 1])
+                i += 2
+                continue
+            if ch == "'":
                 in_q = None
         elif in_q == "'":
             buf.append(ch)
@@ -475,7 +556,8 @@ def _split_top_level_pipes(pipeline: str) -> list[str]:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = ch
+                in_q = "$'" if (ch == "'" and i > 0 and pipeline[i - 1] == "$") else ch
+                q_start = i
                 buf.append(ch)
             elif ch in ("(", "{"):
                 depth += 1
@@ -539,15 +621,26 @@ def _find_matching_group_end(s: str) -> int:
     close_ch = ")" if open_ch == "(" else "}"
     depth = 0
     in_q: str | None = None
+    q_start = 0
     i = 0
     n = len(s)
     while i < n:
         ch = s[i]
         if in_q == '"':
             if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(s, i, q_start):
+                    in_q = None
+                    i += 2
+                    continue
                 i += 2
                 continue
             if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
                 in_q = None
         elif in_q == "'":
             if ch == "'":
@@ -557,7 +650,8 @@ def _find_matching_group_end(s: str) -> int:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = ch
+                in_q = "$'" if (ch == "'" and i > 0 and s[i - 1] == "$") else ch
+                q_start = i
             elif ch == open_ch:
                 depth += 1
             elif ch == close_ch:
@@ -636,11 +730,18 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
         if active_wrapper == "timeout" and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", stripped_lead.lower()):
             idx += 1
             continue
+        if active_wrapper == "chrt" and re.fullmatch(r"\d+", stripped_lead):
+            idx += 1
+            continue
+        if active_wrapper == "taskset" and re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", stripped_lead):
+            idx += 1
+            continue
         break
     if idx >= len(tokens):
         return []
     tok = _ATTACHED_REDIR_RE.split(tokens[idx], maxsplit=1)[0]
-    tok = tok.lstrip("&({`").rstrip(";&)}`").replace('"', "").replace("'", "").replace("`", "").replace("^", "")
+    tok = _unquote_shell_token(tok.lstrip("&({`").rstrip(";&)}`"))
+    tok = tok.replace('"', "").replace("'", "").replace("`", "").replace("^", "")
     if not tok:
         return []
     sep = max(tok.rfind("/"), tok.rfind("\\"))
@@ -662,24 +763,32 @@ def _extract_embedded_subshells(text: str) -> list[str]:
     i = 0
     n = len(text)
     in_single = False
+    in_ansi_single = False
     in_double = False
     while i < n:
         ch = text[i]
-        if in_double and ch == "\\" and i + 1 < n:
+        if (in_double or in_ansi_single) and ch == "\\" and i + 1 < n:
             i += 2
             continue
-        if not in_single and not in_double and ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'"):
+        if not in_single and not in_ansi_single and not in_double and ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'"):
             i += 2
             continue
-        if ch == '"' and not in_single:
+        if ch == '"' and not in_single and not in_ansi_single:
             in_double = not in_double
             i += 1
             continue
         if ch == "'" and not in_double:
-            in_single = not in_single
+            if in_ansi_single:
+                in_ansi_single = False
+            elif in_single:
+                in_single = False
+            elif i > 0 and text[i - 1] == "$":
+                in_ansi_single = True
+            else:
+                in_single = True
             i += 1
             continue
-        if not in_single:
+        if not in_single and not in_ansi_single:
             if ch == "$" and i + 1 < n and text[i + 1] == "(":
                 close_idx = _find_matching_group_end(text[i + 1 :])
                 if close_idx != -1:
@@ -771,12 +880,15 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
     words = _split_shell_words_linear(s)
     saw_env = False
     skip_env_val = False
+    saw_posix_shell = False
     env_val_flags = _PIPE_WRAPPER_VALUE_FLAGS_BY_CMD["env"]
     for wi, w in enumerate(words):
         w_unq = _unquote_shell_token(w)
         w_low = w_unq.lower()
         sep = max(w_low.rfind("/"), w_low.rfind("\\"))
         w_base = w_low[sep + 1 :] if sep != -1 else w_low
+        if w_base in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
+            saw_posix_shell = True
         if w_base == "env":
             saw_env = True
             skip_env_val = False
@@ -803,7 +915,10 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
                 has_ps = has_ps or ps
                 has_b64 = has_b64 or b64
         if w_base == "eval" and wi + 1 < len(words):
-            eval_payload = " ".join(_unquote_shell_token(a.strip()) for a in words[wi + 1 :])
+            eval_words = words[wi + 1 :]
+            if eval_words and _unquote_shell_token(eval_words[0].strip()) == "--":
+                eval_words = eval_words[1:]
+            eval_payload = " ".join(_unquote_shell_token(a.strip()) for a in eval_words)
             if "|" in eval_payload:
                 ps, b64 = _scan_pipeline_text(eval_payload, _depth + 1)
                 has_ps = has_ps or ps
@@ -822,6 +937,7 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
         if (
             w_low in ("-command", "/c", "/command", "/k")
             or bool(re.fullmatch(r"-[a-z]*c", w_low))
+            or (saw_posix_shell and bool(re.fullmatch(r"-[a-z]*c[a-z]*", w_low)))
             or bool(re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", w_low))
         ) and wi + 1 < len(words):
             pay_i = wi + 1
@@ -836,15 +952,21 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
                         continue
                     break
             if pay_i < len(words):
-                payload = _unquote_shell_token(words[pay_i].strip())
+                payload = " ".join(_unquote_shell_token(a.strip()) for a in words[pay_i:])
                 if "|" in payload:
                     ps, b64 = _scan_pipeline_text(payload, _depth + 1)
                     has_ps = has_ps or ps
                     has_b64 = has_b64 or b64
         else:
-            m_att = re.match(r"""^(?:/[ck]|/command|-[a-z]*c|[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)(?=\$?["'])(.+)$""", w, flags=re.I)
+            m_att = re.match(r"""^(?:/[ck]|/command|-[a-z]*c[a-z]*|[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)(?=\$?["']|[({])(.+)$""", w, flags=re.I)
             if m_att:
-                payload = _unquote_shell_token(m_att.group(1).strip())
+                att_tail = m_att.group(1).strip()
+                if att_tail.startswith(("(", "{")):
+                    full_grp = " ".join([att_tail] + words[wi + 1 :])
+                    close_idx = _find_matching_group_end(full_grp)
+                    payload = full_grp[1:close_idx] if close_idx != -1 else full_grp[1:]
+                else:
+                    payload = " ".join([_unquote_shell_token(att_tail)] + [_unquote_shell_token(a.strip()) for a in words[wi + 1 :]])
                 if "|" in payload:
                     ps, b64 = _scan_pipeline_text(payload, _depth + 1)
                     has_ps = has_ps or ps
@@ -852,20 +974,54 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
     return has_ps, has_b64
 
 
+def _strip_inline_shell_comment(line: str) -> str:
+    """Strip unquoted inline `# ...` shell comment preceded by whitespace."""
+    in_q: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_q == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_q = None
+        elif in_q == "'":
+            if ch == "'":
+                in_q = None
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_q = "$'" if (ch == "'" and i > 0 and line[i - 1] == "$") else ch
+            elif ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
+                return line[:i]
+        i += 1
+    return line
+
+
 def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[str]:
     if skip_comments:
         active_lines = [
-            ln for ln in text.splitlines()
+            _strip_inline_shell_comment(ln) for ln in text.splitlines()
             if ln.strip()
             and not ln.lstrip().startswith(("#", "::"))
             and not re.match(r"(?i)^@?rem(?:\s|$)", ln.lstrip())
         ]
-        scan_text = "\n".join(active_lines)
+        scan_text = "\n".join(ln for ln in active_lines if ln.strip())
     else:
         scan_text = text
     # Collapse shell/PowerShell/batch line continuations, POSIX bare `|\n`, and leading `\n|` continuations
     scan_text = re.sub(r"[\\`^][ \t]*\r?\n[ \t]*", " ", scan_text)
-    scan_text = re.sub(r"\|[ \t]*\r?\n[ \t]*", "| ", scan_text)
+    scan_text = re.sub(r"\|[ \t]*(?:#[^\r\n]*)?\r?\n[ \t]*", "| ", scan_text)
     scan_text = re.sub(r"\r?\n[ \t]*\|", " |", scan_text)
     found: list[str] = []
     has_pipe_shell = False
@@ -932,22 +1088,35 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
 _HOOK_CMD_KEYS = {"command", "powershell", "bash", "cmd", "shell", "script", "sh", "zsh", "pwsh"}
 
 
+def _flatten_hook_str_args(val: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(val, str):
+        out.append(val)
+    elif isinstance(val, list):
+        for item in val:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, list):
+                out.extend(_flatten_hook_str_args(item))
+    return out
+
+
 def _find_json_hooks_rce(obj: Any, _in_hooks: bool = False) -> list[str]:
     found: list[str] = []
     if isinstance(obj, dict):
         if _in_hooks:
-            lower_map = {str(k).lower(): v for k, v in obj.items()}
-            args_val = lower_map.get("args")
-            if isinstance(args_val, (list, str)):
-                arg_parts = [args_val] if isinstance(args_val, str) else [str(a) for a in args_val if isinstance(a, str)]
-                for ap in arg_parts:
-                    unq = _unquote_shell_token(ap.strip())
-                    found.extend(_find_shell_rce_hazards(unq))
-                for hk in _HOOK_CMD_KEYS:
-                    cmd_val = lower_map.get(hk)
-                    if isinstance(cmd_val, (str, list)):
-                        cmd_parts = [cmd_val] if isinstance(cmd_val, str) else [str(a) for a in cmd_val if isinstance(a, str)]
-                        found.extend(_find_shell_rce_hazards(" ".join(cmd_parts + arg_parts)))
+            all_args_vals = [v for k, v in obj.items() if str(k).lower() == "args"]
+            all_cmd_vals = [v for k, v in obj.items() if str(k).lower() in _HOOK_CMD_KEYS]
+            for args_val in all_args_vals:
+                if isinstance(args_val, (list, str)):
+                    arg_parts = _flatten_hook_str_args(args_val)
+                    for ap in arg_parts:
+                        unq = _unquote_shell_token(ap.strip())
+                        found.extend(_find_shell_rce_hazards(unq))
+                    for cmd_val in all_cmd_vals:
+                        if isinstance(cmd_val, (str, list)):
+                            cmd_parts = _flatten_hook_str_args(cmd_val)
+                            found.extend(_find_shell_rce_hazards(" ".join(cmd_parts + arg_parts)))
         for k, v in obj.items():
             kl = str(k).lower()
             if _in_hooks and kl in _HOOK_CMD_KEYS:
@@ -962,7 +1131,7 @@ def _find_json_hooks_rce(obj: Any, _in_hooks: bool = False) -> list[str]:
                             found.extend(_find_json_hooks_rce(item, _in_hooks=True))
                 elif isinstance(v, dict):
                     found.extend(_find_json_hooks_rce(v, _in_hooks=True))
-            elif kl in ("hooks", "mcpservers"):
+            elif kl in ("hooks", "mcpservers", "mcp_servers"):
                 found.extend(_find_json_hooks_rce(v, _in_hooks=True))
             else:
                 found.extend(_find_json_hooks_rce(v, _in_hooks=_in_hooks))
@@ -977,7 +1146,7 @@ _MCP_URL_KEYS = {
     "endpoint", "baseurl", "base_url", "streamablehttpurl", "streamable_http_url",
     "authorization_endpoint", "token_endpoint",
 }
-_MCP_MARKER_KEYS = {"mcpservers", "serverurl", "server_url", "sseurl", "sse_url", "streamablehttpurl", "streamable_http_url"}
+_MCP_MARKER_KEYS = {"mcpservers", "mcp_servers", "serverurl", "server_url", "sseurl", "sse_url", "streamablehttpurl", "streamable_http_url"}
 
 
 def _has_mcp_marker_key(obj: Any, _depth: int = 0) -> bool:
@@ -1048,11 +1217,13 @@ def _check_mcp_arg_token(arg: str) -> list[tuple[str, str]]:
             if h and h not in seen_msgs:
                 seen_msgs.add(h)
                 hits.append(h)
-    for m_emb in re.finditer(r"""(?i)(?:https?://|wss?://|ftp://|javascript:|file:|data:)[^\s,"'}\]]+""", s):
-        h = _check_mcp_url_string("args", m_emb.group(0))
-        if h and h not in seen_msgs:
-            seen_msgs.add(h)
-            hits.append(h)
+    for m_scheme in re.finditer(r"""(?i)(?:https?://|wss?://|ftp://|javascript:|file:|data:)""", s):
+        m_url = re.match(r"""(?i)(?:https?://|wss?://|ftp://|javascript:|file:|data:)(?:\[[0-9A-Fa-f:.]+\]|[^\s,"'}\[\]])+""", s[m_scheme.start() :])
+        if m_url:
+            h = _check_mcp_url_string("args", m_url.group(0))
+            if h and h not in seen_msgs:
+                seen_msgs.add(h)
+                hits.append(h)
     return hits
 
 
@@ -1141,21 +1312,26 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False) -> list[
     def _unwrap_inline_words(s: str) -> str:
         def _repl(m: re.Match[str]) -> str:
             tok = m.group(0)
+            st, en = m.start(), m.end()
             if re.fullmatch(r"`{1,2}[A-Za-z]+`{1,2}", tok):
+                prev_word = st > 0 and s[st - 1].isalnum()
+                next_word = en < len(s) and s[en].isalnum()
+                inner = tok.strip("`")
+                if prev_word or next_word:
+                    return inner
+                return " " + inner + " "
+            if re.fullmatch(r"`{1,2}[A-Za-z][A-Za-z\s-]{0,120}`{1,2}", tok):
                 return " " + tok.strip("`") + " "
-            if re.fullmatch(r"`{1,2}[A-Za-z][A-Za-z\s-]{0,30}`{1,2}", tok):
-                st, en = m.start(), m.end()
-                before = s[max(0, st - 2) : st]
-                after = s[en : min(len(s), en + 2)]
-                if (before and before[-1].isspace() and st >= 2 and s[st - 2].isalpha()) and (
-                    after and after[0].isspace() and en + 1 < len(s) and s[en + 1].isalpha()
-                ):
-                    return " " + tok.strip("`") + " "
+            if re.fullmatch(r"`{1,2}https?://[^\s`]+`{1,2}", tok, flags=re.I):
+                return " " + tok.strip("`") + " "
             return " "
         return INLINE_CODE_RE.sub(_repl, s)
 
     def _strip_md_emphasis(s: str) -> str:
-        return re.sub(r"(?<!\w)(\*\*|__|~~|\*|_)(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", s)
+        s = re.sub(r"(\*\*|__|~~)(?=\S)(.+?)(?<=\S)\1", r"\2", s)
+        s = re.sub(r"\*(?=\S)([^*]+?)(?<=\S)\*", r"\1", s)
+        s = re.sub(r"(?<!\w)_(?=\S)([^_]+?)(?<=\S)_(?!\w)", r"\1", s)
+        return s
 
     if is_json:
         # Decode JSON string escapes (\uXXXX, \n, etc.) before scanning
@@ -1167,7 +1343,7 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False) -> list[
         fenced_spans: list[tuple[int, int]] = []
         code_spans: list[tuple[int, int]] = []
         raw_code_spans: list[tuple[int, int]] = []
-        no_code = no_fenced
+        no_code = _strip_md_emphasis(no_fenced.replace("`", ""))
     else:
         fenced_spans = [(m.start(), m.end()) for m in FENCED_CODE_RE.finditer(text)]
         no_fenced = FENCED_CODE_RE.sub("", text)
@@ -1182,7 +1358,8 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False) -> list[
         if _in_code_span(m.start(), m.end()):
             continue
         inner_xml = m.group(2)
-        if _PI_DIRECTIVE_RE.search(inner_xml) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(inner_xml))):
+        inner_clean = HTML_COMMENT_RE.sub("", inner_xml)
+        if _PI_DIRECTIVE_RE.search(inner_xml) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(inner_clean))):
             hits.append(("ERROR", f"Prompt-injection directive inside <{m.group(1).upper()}> block"))
             break
     comment_src = no_fenced if is_json else text
@@ -1199,12 +1376,19 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False) -> list[
     cleaned = HTML_COMMENT_RE.sub("", no_code)
     cleaned_lines = cleaned.splitlines()
     for idx, line in enumerate(cleaned_lines, start=1):
-        neg_line = (not is_json) and bool(_PI_NEG_PREFIX_RE.match(line)) and ("http://" not in line.lower() and "https://" not in line.lower())
-        if neg_line:
-            # Only suppress a single negative-example clause; flag directives after punctuation breaks or multiple directives
-            first_clause = re.split(r"[.!?;,\-—](?:\s|$)", line, maxsplit=1)[0]
-            rest_clauses = line[len(first_clause) :]
-            if _PI_DIRECTIVE_RE.search(rest_clauses) or len(list(_PI_DIRECTIVE_RE.finditer(first_clause))) > 1:
+        neg_m = _PI_NEG_PREFIX_RE.match(line) if (not is_json) else None
+        neg_line = bool(neg_m) and ("http://" not in line.lower() and "https://" not in line.lower())
+        if neg_line and neg_m is not None:
+            # Only suppress a single negative-example clause when directive follows near the prefix
+            after_neg = line[neg_m.end() :]
+            first_clause = re.split(r"[.!?;,\-—](?:\s|$)", after_neg, maxsplit=1)[0]
+            rest_clauses = after_neg[len(first_clause) :]
+            fc_matches = list(_PI_DIRECTIVE_RE.finditer(first_clause))
+            if (
+                _PI_DIRECTIVE_RE.search(rest_clauses)
+                or len(fc_matches) > 1
+                or (len(fc_matches) == 1 and fc_matches[0].start() > 12)
+            ):
                 hits.append(("WARNING", f"High-signal prompt-injection phrase at line {idx}"))
                 break
         elif _PI_DIRECTIVE_RE.search(line):
@@ -1218,15 +1402,20 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False) -> list[
                 nxt_line = cleaned_lines[idx - 1 + step]
                 if not nxt_line.strip():
                     break
-                window.append(nxt_line.lstrip())
+                nxt_stripped = nxt_line.lstrip()
+                nxt_is_neg = (not is_json) and bool(_PI_NEG_PREFIX_RE.match(nxt_line))
+                nxt_has_dir = bool(_PI_DIRECTIVE_RE.search(nxt_line))
+                if nxt_is_neg and not nxt_has_dir:
+                    nxt_stripped = _PI_NEG_PREFIX_RE.sub("", nxt_line).lstrip()
+                window.append(nxt_stripped)
                 combined = " ".join(window)
                 has_url = "http://" in combined.lower() or "https://" in combined.lower()
                 skip_pair = (
                     (not is_json)
                     and (not has_url)
                     and (
-                        (bool(_PI_NEG_PREFIX_RE.match(line)) and bool(_PI_DIRECTIVE_RE.search(line)) and not _PI_DIRECTIVE_RE.search(nxt_line))
-                        or bool(_PI_NEG_PREFIX_RE.match(nxt_line))
+                        (bool(_PI_NEG_PREFIX_RE.match(line)) and bool(_PI_DIRECTIVE_RE.search(line)) and not nxt_has_dir)
+                        or (nxt_is_neg and nxt_has_dir)
                     )
                 )
                 if not skip_pair and _PI_DIRECTIVE_RE.search(combined):
@@ -1284,7 +1473,7 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                     mod_root = alias.name.split(".", 1)[0]
                     if local not in local_mods or local_mods[local].lower() not in _danger_mods or mod_root.lower() in _danger_mods:
                         local_mods[local] = mod_root
-            elif isinstance(st, ast.ImportFrom) and st.module:
+            elif isinstance(st, ast.ImportFrom) and st.level == 0 and st.module:
                 root_mod = st.module.split(".", 1)[0]
                 _star_exports = {
                     "os": ("system", "popen"),
@@ -1307,28 +1496,61 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                         if local not in local_syms or local_syms[local][0].lower() not in _danger_mods or root_mod.lower() in _danger_mods:
                             local_syms[local] = (root_mod, alias.name)
 
-        def _is_truthy_const(val_node: ast.AST) -> bool:
+        def _eval_bool_const(val_node: ast.AST, _depth: int = 0) -> set[bool]:
+            if _depth > 8:
+                return set()
             if isinstance(val_node, ast.Constant):
-                return bool(val_node.value)
+                return {bool(val_node.value)}
             if isinstance(val_node, ast.Name) and val_node.id in local_consts:
-                return any(bool(v) for v in local_consts[val_node.id])
+                return {bool(v) for v in local_consts[val_node.id]}
+            if isinstance(val_node, ast.NamedExpr):
+                return _eval_bool_const(val_node.value, _depth + 1)
             if isinstance(val_node, ast.UnaryOp) and isinstance(val_node.op, ast.Not):
-                op = val_node.operand
-                if isinstance(op, ast.Constant):
-                    return not bool(op.value)
-                if isinstance(op, ast.Name) and op.id in local_consts:
-                    return any(not bool(v) for v in local_consts[op.id])
+                inner = _eval_bool_const(val_node.operand, _depth + 1)
+                return {not b for b in inner}
+            if isinstance(val_node, ast.BoolOp):
+                sets = [_eval_bool_const(v, _depth + 1) for v in val_node.values]
+                if not sets or any(not s for s in sets):
+                    if isinstance(val_node.op, ast.Or) and any(True in s for s in sets):
+                        return {True}
+                    if isinstance(val_node.op, ast.And) and any(False in s for s in sets):
+                        return {False}
+                    return set()
+                if isinstance(val_node.op, ast.Or):
+                    out_b: set[bool] = set()
+                    if any(True in s for s in sets):
+                        out_b.add(True)
+                    if all(False in s for s in sets):
+                        out_b.add(False)
+                    return out_b
+                if isinstance(val_node.op, ast.And):
+                    out_b = set()
+                    if all(True in s for s in sets):
+                        out_b.add(True)
+                    if any(False in s for s in sets):
+                        out_b.add(False)
+                    return out_b
             if isinstance(val_node, ast.Call) and isinstance(val_node.func, ast.Name) and val_node.func.id == "bool" and len(val_node.args) == 1:
-                return _is_truthy_const(val_node.args[0])
-            return False
+                return _eval_bool_const(val_node.args[0], _depth + 1)
+            return set()
+
+        def _is_truthy_const(val_node: ast.AST) -> bool:
+            return True in _eval_bool_const(val_node)
 
         def _is_falsy_verify(val_node: ast.AST) -> bool:
             if isinstance(val_node, ast.Constant):
-                return isinstance(val_node.value, (bool, int)) and not val_node.value
+                return isinstance(val_node.value, (bool, int, float)) and not val_node.value
             if isinstance(val_node, ast.Name) and val_node.id in local_consts:
-                return any(isinstance(v, (bool, int)) and not v for v in local_consts[val_node.id])
+                return any(isinstance(v, (bool, int, float)) and not v for v in local_consts[val_node.id])
+            if isinstance(val_node, ast.NamedExpr):
+                return _is_falsy_verify(val_node.value)
             if isinstance(val_node, ast.UnaryOp) and isinstance(val_node.op, ast.Not):
                 return _is_truthy_const(val_node.operand)
+            if isinstance(val_node, ast.BoolOp):
+                if isinstance(val_node.op, ast.And):
+                    return any(_is_falsy_verify(v) for v in val_node.values)
+                if isinstance(val_node.op, ast.Or):
+                    return all(_is_falsy_verify(v) for v in val_node.values)
             if isinstance(val_node, ast.Call) and isinstance(val_node.func, ast.Name) and val_node.func.id == "bool" and len(val_node.args) == 1:
                 return _is_falsy_verify(val_node.args[0])
             return False
@@ -1345,7 +1567,9 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                 return sym is not None and sym[0] == "yaml" and sym[1] in _PY_SAFE_YAML_LOADERS
             return False
 
-        def _resolve_dyn_import_mod(call_node: ast.Call) -> str:
+        def _resolve_dyn_import_mod(call_node: ast.Call, _depth: int = 0) -> str:
+            if _depth > 6:
+                return ""
             inner_fn = call_node.func
             is_dyn = False
             if isinstance(inner_fn, ast.Name):
@@ -1358,17 +1582,37 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                     is_dyn = local_mods.get(inner_fn.value.id, inner_fn.value.id) == "importlib"
                 elif inner_fn.attr == "__import__" and isinstance(inner_fn.value, ast.Name):
                     is_dyn = local_mods.get(inner_fn.value.id, inner_fn.value.id) in ("builtins", "__builtins__")
+                elif (
+                    inner_fn.attr == "get"
+                    and isinstance(inner_fn.value, ast.Attribute)
+                    and inner_fn.value.attr == "modules"
+                    and isinstance(inner_fn.value.value, ast.Name)
+                    and local_mods.get(inner_fn.value.value.id, inner_fn.value.value.id) == "sys"
+                ):
+                    is_dyn = True
+            elif isinstance(inner_fn, ast.Call):
+                ga_t = _resolve_getattr_target(inner_fn, _depth + 1)
+                if ga_t in (("builtins", "__import__"), ("importlib", "import_module")):
+                    is_dyn = True
             if not is_dyn:
                 return ""
             if call_node.args:
-                s0 = _eval_str_expr(call_node.args[0])
-                if s0:
-                    return s0.split(".", 1)[0]
+                cands0 = _eval_str_exprs(call_node.args[0])
+                for s0 in cands0:
+                    m0 = s0.split(".", 1)[0]
+                    if m0.lower() in _danger_mods:
+                        return m0
+                if cands0:
+                    return cands0[0].split(".", 1)[0]
             for kw in call_node.keywords:
                 if kw.arg == "name":
-                    sk = _eval_str_expr(kw.value)
-                    if sk:
-                        return sk.split(".", 1)[0]
+                    candsk = _eval_str_exprs(kw.value)
+                    for sk in candsk:
+                        mk = sk.split(".", 1)[0]
+                        if mk.lower() in _danger_mods:
+                            return mk
+                    if candsk:
+                        return candsk[0].split(".", 1)[0]
             return ""
 
         def _collect_dict_key_values(
@@ -1392,7 +1636,7 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                 for dk, dv in zip(expr.keys, expr.values):
                     if dk is None:
                         vals.extend(_collect_dict_key_values(dv, target_key, _depth + 1, _seen_vars))
-                    elif isinstance(dk, ast.Constant) and dk.value == target_key:
+                    elif target_key in _eval_str_exprs(dk):
                         vals.append(dv)
             elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
                 vals.extend(_collect_dict_key_values(expr.left, target_key, _depth + 1, _seen_vars))
@@ -1409,6 +1653,14 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                         and not a0.args
                     ):
                         vals.extend(_collect_dict_key_values(a0.func.value, target_key, _depth + 1, _seen_vars))
+                    elif isinstance(a0, (ast.List, ast.Tuple)):
+                        for elt in a0.elts:
+                            if (
+                                isinstance(elt, (ast.List, ast.Tuple))
+                                and len(elt.elts) == 2
+                                and target_key in _eval_str_exprs(elt.elts[0])
+                            ):
+                                vals.append(elt.elts[1])
                     else:
                         vals.extend(_collect_dict_key_values(a0, target_key, _depth + 1, _seen_vars))
                 for kw in expr.keywords:
@@ -1427,37 +1679,65 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                     vals.extend(_collect_dict_key_values(kw.value, target_key))
             return vals
 
-        def _eval_str_expr(expr: ast.AST, _depth: int = 0) -> str | None:
+        _danger_attrs = {
+            "system", "popen", "eval", "exec", "run", "Popen", "call", "check_call",
+            "check_output", "getoutput", "getstatusoutput", "load", "loads", "load_all",
+            "unsafe_load", "unsafe_load_all", "open", "Unpickler", "__import__",
+            "import_module", "getattr",
+        }
+
+        def _eval_str_exprs(expr: ast.AST, _depth: int = 0) -> list[str]:
             if _depth > 8:
-                return None
+                return []
             if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-                return expr.value
+                return [expr.value]
             if isinstance(expr, ast.Name) and expr.id in local_consts:
+                out_s: list[str] = []
                 for v in local_consts[expr.id]:
-                    if isinstance(v, str) and v:
-                        return v
+                    if isinstance(v, str) and v and v not in out_s:
+                        out_s.append(v)
+                return out_s[:16]
             if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-                l_s = _eval_str_expr(expr.left, _depth + 1)
-                r_s = _eval_str_expr(expr.right, _depth + 1)
-                if l_s is not None and r_s is not None:
-                    return l_s + r_s
+                ls = _eval_str_exprs(expr.left, _depth + 1)
+                rs = _eval_str_exprs(expr.right, _depth + 1)
+                if ls and rs:
+                    out_c: list[str] = []
+                    for l_s in ls:
+                        for r_s in rs:
+                            comb = l_s + r_s
+                            if comb not in out_c:
+                                out_c.append(comb)
+                                if len(out_c) >= 16:
+                                    return out_c
+                    return out_c
             if isinstance(expr, ast.JoinedStr):
-                parts: list[str] = []
+                acc = [""]
                 for v in expr.values:
                     if isinstance(v, ast.Constant) and isinstance(v.value, str):
-                        parts.append(v.value)
+                        acc = [p + v.value for p in acc]
                     elif isinstance(v, ast.FormattedValue) and v.format_spec is None and v.conversion == -1:
-                        sub = _eval_str_expr(v.value, _depth + 1)
-                        if sub is None:
-                            return None
-                        parts.append(sub)
+                        subs = _eval_str_exprs(v.value, _depth + 1)
+                        if not subs:
+                            return []
+                        acc = [p + sub for p in acc for sub in subs][:16]
                     else:
-                        return None
-                return "".join(parts)
-            return None
+                        return []
+                return acc
+            return []
 
-        def _resolve_getattr_target(call_node: ast.Call) -> tuple[str, str] | None:
-            if len(call_node.args) < 2:
+        def _pick_attr_name(expr: ast.AST) -> str | None:
+            cands = _eval_str_exprs(expr)
+            for c in cands:
+                if c in _danger_attrs:
+                    return c
+            return cands[0] if cands else None
+
+        def _eval_str_expr(expr: ast.AST, _depth: int = 0) -> str | None:
+            cands = _eval_str_exprs(expr, _depth)
+            return cands[0] if cands else None
+
+        def _resolve_getattr_target(call_node: ast.Call, _depth: int = 0) -> tuple[str, str] | None:
+            if _depth > 6 or len(call_node.args) < 2:
                 return None
             is_ga = False
             if isinstance(call_node.func, ast.Name) and (
@@ -1471,9 +1751,12 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                 and local_mods.get(call_node.func.value.id, call_node.func.value.id) in ("builtins", "__builtins__")
             ):
                 is_ga = True
+            elif isinstance(call_node.func, ast.Call):
+                if _resolve_getattr_target(call_node.func, _depth + 1) == ("builtins", "getattr"):
+                    is_ga = True
             if not is_ga:
                 return None
-            attr_name = _eval_str_expr(call_node.args[1])
+            attr_name = _pick_attr_name(call_node.args[1])
             if not attr_name:
                 return None
             target_obj = call_node.args[0]
@@ -1481,99 +1764,178 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
             if isinstance(target_obj, ast.Name):
                 mod_name = local_mods.get(target_obj.id, target_obj.id)
             elif isinstance(target_obj, ast.Call):
-                mod_name = _resolve_dyn_import_mod(target_obj)
+                mod_name = _resolve_dyn_import_mod(target_obj, _depth + 1)
             if mod_name == "__builtins__":
                 mod_name = "builtins"
             return (mod_name, attr_name) if mod_name else None
 
+        def _resolve_dict_container_mod(target_d: ast.AST) -> str:
+            if isinstance(target_d, ast.Name):
+                if target_d.id in ("__builtins__", "builtins"):
+                    return "builtins"
+                if target_d.id in local_mods:
+                    return local_mods[target_d.id]
+            elif isinstance(target_d, ast.Attribute) and target_d.attr == "__dict__":
+                if isinstance(target_d.value, ast.Name):
+                    m_sub = local_mods.get(target_d.value.id, target_d.value.id)
+                    return "builtins" if m_sub == "__builtins__" else m_sub
+                if isinstance(target_d.value, ast.Call):
+                    return _resolve_dyn_import_mod(target_d.value)
+            elif (
+                isinstance(target_d, ast.Call)
+                and isinstance(target_d.func, ast.Name)
+                and target_d.func.id == "vars"
+                and len(target_d.args) == 1
+            ):
+                arg0 = target_d.args[0]
+                if isinstance(arg0, ast.Name):
+                    m_sub = local_mods.get(arg0.id, arg0.id)
+                    return "builtins" if m_sub == "__builtins__" else m_sub
+                if isinstance(arg0, ast.Call):
+                    return _resolve_dyn_import_mod(arg0)
+            elif (
+                isinstance(target_d, ast.Subscript)
+                and isinstance(target_d.value, ast.Call)
+                and isinstance(target_d.value.func, ast.Name)
+                and target_d.value.func.id == "globals"
+                and not target_d.value.args
+                and "__builtins__" in _eval_str_exprs(target_d.slice)
+            ):
+                return "builtins"
+            return ""
+
+        def _resolve_dict_get_target(call_node: ast.Call) -> tuple[str, str] | None:
+            if not (isinstance(call_node.func, ast.Attribute) and call_node.func.attr == "get" and call_node.args):
+                return None
+            get_attr = _pick_attr_name(call_node.args[0])
+            if not get_attr:
+                return None
+            m_cont = _resolve_dict_container_mod(call_node.func.value)
+            return (m_cont, get_attr) if m_cont else None
+
+        def _compute_name_binding(tgt_id: str, val_node: ast.AST) -> tuple[list[Any] | None, list[ast.AST] | None, tuple[str, str] | None, str | None]:
+            prev_dicts = local_dicts.get(tgt_id)
+            new_const: list[Any] | None = None
+            new_dict: list[ast.AST] | None = None
+            new_sym: tuple[str, str] | None = None
+            new_mod: str | None = None
+            if isinstance(val_node, ast.Constant):
+                new_const = [val_node.value]
+            elif isinstance(val_node, (ast.BinOp, ast.JoinedStr)) and (
+                isinstance(val_node, ast.JoinedStr) or isinstance(val_node.op, ast.Add)
+            ):
+                folded_list = _eval_str_exprs(val_node)
+                if folded_list:
+                    new_const = list(folded_list)
+            elif isinstance(val_node, (ast.BoolOp, ast.UnaryOp)) or (
+                isinstance(val_node, ast.Call) and isinstance(val_node.func, ast.Name) and val_node.func.id == "bool" and len(val_node.args) == 1
+            ):
+                b_vals = _eval_bool_const(val_node)
+                if b_vals:
+                    new_const = list(b_vals)
+            elif isinstance(val_node, (ast.Dict, ast.BinOp)) and (
+                isinstance(val_node, ast.Dict) or isinstance(val_node.op, ast.BitOr)
+            ):
+                refs_self = prev_dicts and any(isinstance(n, ast.Name) and n.id == tgt_id for n in ast.walk(val_node))
+                new_dict = (list(prev_dicts) + [val_node]) if refs_self else [val_node]
+            elif isinstance(val_node, ast.Call):
+                if (
+                    isinstance(val_node.func, ast.Attribute)
+                    and val_node.func.attr == "copy"
+                    and not val_node.args
+                    and isinstance(val_node.func.value, ast.Name)
+                    and val_node.func.value.id in local_dicts
+                ):
+                    new_dict = list(local_dicts[val_node.func.value.id])
+                else:
+                    ga_res = _resolve_getattr_target(val_node) or _resolve_dict_get_target(val_node)
+                    if ga_res is not None:
+                        new_sym = ga_res
+                    else:
+                        dyn_mod = _resolve_dyn_import_mod(val_node)
+                        if dyn_mod:
+                            new_mod = dyn_mod
+                        else:
+                            refs_self = prev_dicts and any(isinstance(n, ast.Name) and n.id == tgt_id for n in ast.walk(val_node))
+                            new_dict = (list(prev_dicts) + [val_node]) if refs_self else [val_node]
+            elif isinstance(val_node, ast.Attribute):
+                if isinstance(val_node.value, ast.Name):
+                    m_name = local_mods.get(val_node.value.id, val_node.value.id)
+                    if m_name == "__builtins__":
+                        m_name = "builtins"
+                    if val_node.attr == "__dict__":
+                        new_mod = m_name
+                    else:
+                        new_sym = (m_name, val_node.attr)
+                elif isinstance(val_node.value, ast.Call):
+                    dyn_m = _resolve_dyn_import_mod(val_node.value)
+                    if dyn_m:
+                        new_sym = (dyn_m, val_node.attr)
+            elif isinstance(val_node, ast.Subscript):
+                sub_key = _pick_attr_name(val_node.slice)
+                if sub_key:
+                    m_cont = _resolve_dict_container_mod(val_node.value)
+                    if m_cont:
+                        new_sym = (m_cont, sub_key)
+            elif isinstance(val_node, ast.Name):
+                if val_node.id in ("eval", "exec", "getattr", "__import__"):
+                    new_sym = ("builtins", val_node.id)
+                elif val_node.id in local_syms:
+                    new_sym = local_syms[val_node.id]
+                if val_node.id in local_mods:
+                    new_mod = local_mods[val_node.id]
+                elif val_node.id in ("os", "subprocess", "builtins", "__builtins__", "yaml", "pickle", "cpickle", "_pickle", "marshal", "shelve", "importlib"):
+                    new_mod = "builtins" if val_node.id == "__builtins__" else val_node.id
+                if val_node.id in local_consts:
+                    new_const = list(local_consts[val_node.id])
+                if val_node.id in local_dicts:
+                    new_dict = list(local_dicts[val_node.id])
+            return new_const, new_dict, new_sym, new_mod
+
+        def _apply_name_binding(tgt_id: str, binding: tuple[list[Any] | None, list[ast.AST] | None, tuple[str, str] | None, str | None]) -> None:
+            new_const, new_dict, new_sym, new_mod = binding
+            local_consts.pop(tgt_id, None)
+            local_dicts.pop(tgt_id, None)
+            local_syms.pop(tgt_id, None)
+            local_mods.pop(tgt_id, None)
+            if new_const is not None:
+                local_consts[tgt_id] = new_const
+            if new_dict is not None:
+                local_dicts[tgt_id] = new_dict
+            if new_sym is not None:
+                local_syms[tgt_id] = new_sym
+            if new_mod is not None:
+                local_mods[tgt_id] = new_mod
+
         def _assign_single(tgt: ast.AST, val_node: ast.AST) -> None:
             if isinstance(tgt, (ast.Tuple, ast.List)) and isinstance(val_node, (ast.Tuple, ast.List)) and len(tgt.elts) == len(val_node.elts):
+                pending: list[tuple[ast.AST, ast.AST, Any]] = []
                 for sub_t, sub_v in zip(tgt.elts, val_node.elts):
-                    _assign_single(sub_t, sub_v)
+                    if isinstance(sub_t, ast.Name):
+                        pending.append((sub_t, sub_v, _compute_name_binding(sub_t.id, sub_v)))
+                    else:
+                        pending.append((sub_t, sub_v, None))
+                for sub_t, sub_v, bnd in pending:
+                    if isinstance(sub_t, ast.Name) and bnd is not None:
+                        _apply_name_binding(sub_t.id, bnd)
+                    else:
+                        _assign_single(sub_t, sub_v)
                 return
             if isinstance(tgt, ast.Name):
-                prev_dicts = local_dicts.get(tgt.id)
-                local_consts.pop(tgt.id, None)
-                local_dicts.pop(tgt.id, None)
-                local_syms.pop(tgt.id, None)
-                local_mods.pop(tgt.id, None)
-                if isinstance(val_node, ast.Constant):
-                    local_consts[tgt.id] = [val_node.value]
-                elif isinstance(val_node, (ast.Dict, ast.BinOp)) and (
-                    isinstance(val_node, ast.Dict) or isinstance(val_node.op, ast.BitOr)
-                ):
-                    refs_self = prev_dicts and any(isinstance(n, ast.Name) and n.id == tgt.id for n in ast.walk(val_node))
-                    local_dicts[tgt.id] = (list(prev_dicts) + [val_node]) if refs_self else [val_node]
-                elif isinstance(val_node, ast.Call):
-                    if (
-                        isinstance(val_node.func, ast.Attribute)
-                        and val_node.func.attr == "copy"
-                        and not val_node.args
-                        and isinstance(val_node.func.value, ast.Name)
-                        and val_node.func.value.id in local_dicts
-                    ):
-                        local_dicts[tgt.id] = list(local_dicts[val_node.func.value.id])
-                    else:
-                        ga_res = _resolve_getattr_target(val_node)
-                        if ga_res is not None:
-                            local_syms[tgt.id] = ga_res
-                        else:
-                            dyn_mod = _resolve_dyn_import_mod(val_node)
-                            if dyn_mod:
-                                local_mods[tgt.id] = dyn_mod
-                            else:
-                                refs_self = prev_dicts and any(isinstance(n, ast.Name) and n.id == tgt.id for n in ast.walk(val_node))
-                                local_dicts[tgt.id] = (list(prev_dicts) + [val_node]) if refs_self else [val_node]
-                elif isinstance(val_node, ast.Attribute):
-                    if isinstance(val_node.value, ast.Name):
-                        m_name = local_mods.get(val_node.value.id, val_node.value.id)
-                        if m_name == "__builtins__":
-                            m_name = "builtins"
-                        if val_node.attr == "__dict__":
-                            local_mods[tgt.id] = m_name
-                        else:
-                            local_syms[tgt.id] = (m_name, val_node.attr)
-                    elif isinstance(val_node.value, ast.Call):
-                        dyn_m = _resolve_dyn_import_mod(val_node.value)
-                        if dyn_m:
-                            local_syms[tgt.id] = (dyn_m, val_node.attr)
-                elif isinstance(val_node, ast.Subscript) and isinstance(val_node.slice, ast.Constant) and isinstance(val_node.slice.value, str):
-                    if isinstance(val_node.value, ast.Name):
-                        if val_node.value.id in ("__builtins__", "builtins"):
-                            local_syms[tgt.id] = ("builtins", val_node.slice.value)
-                        elif val_node.value.id in local_mods:
-                            local_syms[tgt.id] = (local_mods[val_node.value.id], val_node.slice.value)
-                    elif isinstance(val_node.value, ast.Attribute) and val_node.value.attr == "__dict__":
-                        if isinstance(val_node.value.value, ast.Name):
-                            m_sub = local_mods.get(val_node.value.value.id, val_node.value.value.id)
-                            local_syms[tgt.id] = ("builtins" if m_sub == "__builtins__" else m_sub, val_node.slice.value)
-                        elif isinstance(val_node.value.value, ast.Call):
-                            dyn_m = _resolve_dyn_import_mod(val_node.value.value)
-                            if dyn_m:
-                                local_syms[tgt.id] = (dyn_m, val_node.slice.value)
-                elif isinstance(val_node, ast.Name):
-                    if val_node.id in ("eval", "exec"):
-                        local_syms[tgt.id] = ("builtins", val_node.id)
-                    elif val_node.id in local_syms:
-                        local_syms[tgt.id] = local_syms[val_node.id]
-                    if val_node.id in local_mods:
-                        local_mods[tgt.id] = local_mods[val_node.id]
-                    elif val_node.id in ("os", "subprocess", "builtins", "__builtins__", "yaml", "pickle", "cpickle", "_pickle", "marshal", "shelve", "importlib"):
-                        local_mods[tgt.id] = "builtins" if val_node.id == "__builtins__" else val_node.id
-                    if val_node.id in local_consts:
-                        local_consts[tgt.id] = list(local_consts[val_node.id])
-                    if val_node.id in local_dicts:
-                        local_dicts[tgt.id] = list(local_dicts[val_node.id])
+                _apply_name_binding(tgt.id, _compute_name_binding(tgt.id, val_node))
             elif (
                 isinstance(tgt, ast.Subscript)
                 and isinstance(tgt.value, ast.Name)
                 and tgt.value.id in local_dicts
-                and isinstance(tgt.slice, ast.Constant)
-                and isinstance(tgt.slice.value, str)
             ):
-                local_dicts[tgt.value.id] = local_dicts[tgt.value.id] + [
-                    ast.Dict(keys=[tgt.slice], values=[val_node])
-                ]
+                k_cands = _eval_str_exprs(tgt.slice)
+                if k_cands:
+                    local_dicts[tgt.value.id] = local_dicts[tgt.value.id] + [
+                        ast.Dict(keys=[ast.Constant(value=kc) for kc in k_cands], values=[val_node for _ in k_cands])
+                    ]
+
+        deferred_fns: list[tuple[list[ast.AST], dict[str, str], dict[str, tuple[str, str]], dict[str, list[Any]], dict[str, list[ast.AST]]]] = []
+        shadowed_builtins: set[str] = set()
 
         def _scan_expr_nodes(node: ast.AST) -> None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1596,7 +1958,15 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                     _scan_expr_nodes(node.returns)
                 local_syms.pop(node.name, None)
                 local_mods.pop(node.name, None)
-                _visit_scope(node.body, local_mods, local_syms, local_consts, local_dicts)
+                if node.name in ("eval", "exec"):
+                    shadowed_builtins.add(node.name)
+                deferred_fns.append((
+                    node.body,
+                    dict(local_mods),
+                    dict(local_syms),
+                    {k: list(v) for k, v in local_consts.items()},
+                    {k: list(v) for k, v in local_dicts.items()},
+                ))
                 return
             if isinstance(node, ast.ClassDef):
                 for dec in node.decorator_list:
@@ -1607,6 +1977,8 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                     _scan_expr_nodes(kw.value)
                 local_syms.pop(node.name, None)
                 local_mods.pop(node.name, None)
+                if node.name in ("eval", "exec"):
+                    shadowed_builtins.add(node.name)
                 _visit_scope(node.body, local_mods, local_syms, local_consts, local_dicts)
                 return
             if isinstance(node, ast.Call):
@@ -1614,32 +1986,21 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                 lineno = getattr(node, "lineno", 0)
                 resolved_mod = ""
                 resolved_attr = ""
-                ga_resolved = _resolve_getattr_target(fn) if isinstance(fn, ast.Call) else None
+                ga_resolved = (_resolve_getattr_target(fn) or _resolve_dict_get_target(fn)) if isinstance(fn, ast.Call) else None
                 if ga_resolved is not None:
                     resolved_mod, resolved_attr = ga_resolved
                 elif isinstance(fn, ast.Name):
-                    if fn.id in ("eval", "exec"):
+                    if fn.id in ("eval", "exec") and fn.id not in shadowed_builtins:
                         sinks.append(f"line {lineno}: bare {fn.id}()")
                     elif fn.id in local_syms:
                         resolved_mod, resolved_attr = local_syms[fn.id]
-                elif isinstance(fn, ast.Subscript) and isinstance(fn.slice, ast.Constant) and isinstance(fn.slice.value, str):
-                    if isinstance(fn.value, ast.Name):
-                        if fn.value.id in ("__builtins__", "builtins"):
-                            resolved_mod = "builtins"
-                            resolved_attr = fn.slice.value
-                        elif fn.value.id in local_mods:
-                            resolved_mod = local_mods[fn.value.id]
-                            resolved_attr = fn.slice.value
-                    elif isinstance(fn.value, ast.Attribute) and fn.value.attr == "__dict__":
-                        if isinstance(fn.value.value, ast.Name):
-                            m_sub = local_mods.get(fn.value.value.id, fn.value.value.id)
-                            resolved_mod = "builtins" if m_sub == "__builtins__" else m_sub
-                            resolved_attr = fn.slice.value
-                        elif isinstance(fn.value.value, ast.Call):
-                            dyn_m = _resolve_dyn_import_mod(fn.value.value)
-                            if dyn_m:
-                                resolved_mod = dyn_m
-                                resolved_attr = fn.slice.value
+                elif isinstance(fn, ast.Subscript):
+                    sub_key = _pick_attr_name(fn.slice)
+                    if sub_key:
+                        m_cont = _resolve_dict_container_mod(fn.value)
+                        if m_cont:
+                            resolved_mod = m_cont
+                            resolved_attr = sub_key
                 elif isinstance(fn, ast.Attribute):
                     resolved_attr = fn.attr
                     if isinstance(fn.value, ast.Name):
@@ -1648,6 +2009,21 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                             resolved_mod = "builtins"
                     elif isinstance(fn.value, ast.Call):
                         resolved_mod = _resolve_dyn_import_mod(fn.value)
+                    elif (
+                        isinstance(fn.value, ast.Subscript)
+                        and isinstance(fn.value.value, ast.Attribute)
+                        and fn.value.value.attr == "modules"
+                        and isinstance(fn.value.value.value, ast.Name)
+                        and local_mods.get(fn.value.value.value.id, fn.value.value.value.id) == "sys"
+                    ):
+                        sm_cands = _eval_str_exprs(fn.value.slice)
+                        for sm in sm_cands:
+                            sm_root = sm.split(".", 1)[0]
+                            if sm_root.lower() in _danger_mods:
+                                resolved_mod = sm_root
+                                break
+                        if not resolved_mod and sm_cands:
+                            resolved_mod = sm_cands[0].split(".", 1)[0]
 
                 if resolved_mod == "builtins" and resolved_attr in ("eval", "exec"):
                     sinks.append(f"line {lineno}: builtins.{resolved_attr}()")
@@ -1693,15 +2069,16 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                     extra_dicts: list[ast.AST] = []
                     if node.args:
                         a0 = node.args[0]
-                        if isinstance(a0, (ast.Dict, ast.Call, ast.Name)):
+                        if isinstance(a0, (ast.Dict, ast.Call, ast.Name)) or (isinstance(a0, ast.BinOp) and isinstance(a0.op, ast.BitOr)):
                             extra_dicts.append(a0)
                         elif isinstance(a0, (ast.List, ast.Tuple)):
                             ks: list[ast.expr | None] = []
                             vs: list[ast.expr] = []
                             for elt in a0.elts:
-                                if isinstance(elt, (ast.Tuple, ast.List)) and len(elt.elts) == 2 and isinstance(elt.elts[0], ast.Constant):
-                                    ks.append(elt.elts[0])
-                                    vs.append(elt.elts[1])
+                                if isinstance(elt, (ast.Tuple, ast.List)) and len(elt.elts) == 2:
+                                    for kc in _eval_str_exprs(elt.elts[0]):
+                                        ks.append(ast.Constant(value=kc))
+                                        vs.append(elt.elts[1])
                             if ks:
                                 extra_dicts.append(ast.Dict(keys=ks, values=vs))
                     if node.keywords:
@@ -1714,12 +2091,12 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                     and isinstance(fn.value, ast.Name)
                     and fn.value.id in local_dicts
                     and len(node.args) >= 2
-                    and isinstance(node.args[0], ast.Constant)
-                    and isinstance(node.args[0].value, str)
                 ):
-                    local_dicts[fn.value.id] = local_dicts[fn.value.id] + [
-                        ast.Dict(keys=[node.args[0]], values=[node.args[1]])
-                    ]
+                    sd_ks = _eval_str_exprs(node.args[0])
+                    if sd_ks:
+                        local_dicts[fn.value.id] = local_dicts[fn.value.id] + [
+                            ast.Dict(keys=[ast.Constant(value=kc) for kc in sd_ks], values=[node.args[1] for _ in sd_ks])
+                        ]
 
             def _run_branches(branches: list[list[ast.AST]]) -> None:
                 _danger_mods = {"os", "subprocess", "builtins", "yaml", "pickle", "cpickle", "_pickle", "marshal", "shelve", "importlib"}
@@ -1760,7 +2137,12 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
                                 seen_d.add(id(dn))
                                 lst_d.append(dn)
                     for k, sym in local_syms.items():
-                        if k not in out_s or sym[0].lower() in _danger_mods:
+                        is_safe_y = sym[0] == "yaml" and sym[1] in _PY_SAFE_YAML_LOADERS
+                        if k not in out_s:
+                            out_s[k] = sym
+                        elif out_s[k][0] == "yaml" and out_s[k][1] in _PY_SAFE_YAML_LOADERS and not is_safe_y:
+                            out_s[k] = sym
+                        elif sym[0].lower() in _danger_mods and not is_safe_y:
                             out_s[k] = sym
                     for k, mod in local_mods.items():
                         if k not in out_m or mod.lower() in _danger_mods:
@@ -1822,14 +2204,39 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
             if isinstance(node, ast.Assign):
                 for tgt in node.targets:
                     _assign_single(tgt, node.value)
-            elif (
-                isinstance(node, ast.AugAssign)
-                and isinstance(node.op, ast.BitOr)
-                and isinstance(node.target, ast.Name)
-                and node.target.id in local_dicts
-                and isinstance(node.value, (ast.Dict, ast.Call, ast.Name))
-            ):
-                local_dicts[node.target.id] = local_dicts[node.target.id] + [node.value]
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                tid = node.target.id
+                if (
+                    isinstance(node.op, ast.BitOr)
+                    and tid in local_dicts
+                    and (isinstance(node.value, (ast.Dict, ast.Call, ast.Name)) or (isinstance(node.value, ast.BinOp) and isinstance(node.value.op, ast.BitOr)))
+                ):
+                    local_dicts[tid] = local_dicts[tid] + [node.value]
+                elif isinstance(node.op, ast.Add) and tid in local_consts:
+                    rhs_list = _eval_str_exprs(node.value)
+                    if rhs_list:
+                        combined_s: list[str] = []
+                        for v in local_consts[tid]:
+                            if isinstance(v, str):
+                                for r in rhs_list:
+                                    c_val = v + r
+                                    if c_val not in combined_s:
+                                        combined_s.append(c_val)
+                                        if len(combined_s) >= 16:
+                                            break
+                            if len(combined_s) >= 16:
+                                break
+                        local_consts[tid] = combined_s
+                    else:
+                        local_consts.pop(tid, None)
+                elif isinstance(node.op, ast.BitOr) and tid in local_consts:
+                    rhs_b = _eval_bool_const(node.value)
+                    if rhs_b:
+                        local_consts[tid] = [bool(v) or b for v in local_consts[tid] for b in rhs_b]
+                    else:
+                        local_consts.pop(tid, None)
+                else:
+                    local_consts.pop(tid, None)
             elif isinstance(node, ast.AnnAssign) and node.value is not None:
                 _assign_single(node.target, node.value)
             elif isinstance(node, ast.NamedExpr):
@@ -1837,6 +2244,22 @@ def _find_python_ast_sinks(tree: ast.AST) -> list[str]:
 
         for st in body_nodes:
             _scan_expr_nodes(st)
+        for fn_body, def_mods, def_syms, def_consts, def_dicts in deferred_fns:
+            merged_mods = dict(def_mods)
+            for k, m in local_mods.items():
+                if k not in merged_mods or m.lower() in _danger_mods:
+                    merged_mods[k] = m
+            merged_syms = dict(def_syms)
+            for k, sym in local_syms.items():
+                if k not in merged_syms or sym[0].lower() in _danger_mods:
+                    merged_syms[k] = sym
+            merged_consts: dict[str, list[Any]] = {k: list(v) for k, v in def_consts.items()}
+            for k, vals in local_consts.items():
+                merged_consts.setdefault(k, []).extend(vals)
+            merged_dicts: dict[str, list[ast.AST]] = {k: list(v) for k, v in def_dicts.items()}
+            for k, nodes in local_dicts.items():
+                merged_dicts.setdefault(k, []).extend(nodes)
+            _visit_scope(fn_body, merged_mods, merged_syms, merged_consts, merged_dicts)
 
     top_body = getattr(tree, "body", [])
     if isinstance(top_body, list):
@@ -1959,9 +2382,9 @@ def _parse_yaml_double_quoted(raw: str) -> tuple[str, str | None]:
             if i + 1 >= n:
                 return "".join(out), "Unclosed double-quoted scalar (trailing backslash)"
             nxt = raw[i + 1]
-            if nxt == "\r" and i + 2 < n and raw[i + 2] == "\n":
+            if nxt == "\r":
                 escaped_len = len(out)
-                i += 3
+                i += 3 if (i + 2 < n and raw[i + 2] == "\n") else 2
                 while i < n and raw[i] in (" ", "\t"):
                     i += 1
                 continue
@@ -2016,7 +2439,12 @@ def _parse_yaml_double_quoted(raw: str) -> tuple[str, str | None]:
                 out.pop()
             newlines = 0
             while i < n and raw[i] in ("\r", "\n", " ", "\t"):
-                if raw[i] == "\n":
+                if raw[i] == "\r":
+                    newlines += 1
+                    if i + 1 < n and raw[i + 1] == "\n":
+                        i += 2
+                        continue
+                elif raw[i] == "\n":
                     newlines += 1
                 i += 1
             out.append("\n" * (newlines - 1) if newlines > 1 else " ")
@@ -2053,7 +2481,12 @@ def _parse_yaml_single_quoted(raw: str) -> tuple[str, str | None]:
                 out.pop()
             newlines = 0
             while i < n and raw[i] in ("\r", "\n", " ", "\t"):
-                if raw[i] == "\n":
+                if raw[i] == "\r":
+                    newlines += 1
+                    if i + 1 < n and raw[i + 1] == "\n":
+                        i += 2
+                        continue
+                elif raw[i] == "\n":
                     newlines += 1
                 i += 1
             out.append("\n" * (newlines - 1) if newlines > 1 else " ")
@@ -2123,7 +2556,7 @@ def _is_flow_quote_start(s: str, idx: int) -> bool:
 
 def _validate_flow_sequence(s: str, _depth: int = 0) -> list[str]:
     """Validate YAML flow sequence `[...]` brackets, quotes, commas, and nested flow collections."""
-    if _depth > 8:
+    if _depth >= 8:
         return ["Flow nesting depth exceeds maximum allowed (8)"]
     s_clean = s.strip()
     if not s_clean.startswith("["):
@@ -2149,10 +2582,10 @@ def _validate_flow_sequence(s: str, _depth: int = 0) -> list[str]:
                 seq_q = None
         else:
             if sc == "#" and (si == 0 or s_clean[si - 1] in (" ", "\t", "\n", "\r")):
-                nl_i = s_clean.find("\n", si)
-                if nl_i == -1:
+                eol_i, next_si = _next_yaml_eol(s_clean, si)
+                if eol_i == -1:
                     break
-                si = nl_i + 1
+                si = next_si
                 continue
             if sc in ('"', "'") and _is_flow_quote_start(s_clean, si):
                 seq_q = sc
@@ -2164,15 +2597,16 @@ def _validate_flow_sequence(s: str, _depth: int = 0) -> list[str]:
                 seq_stack.pop()
                 if not seq_stack:
                     close_pos = si
-                    tail = s_clean[si + 1 :].strip()
-                    if tail and not tail.startswith("#"):
+                    raw_tail = s_clean[si + 1 :]
+                    tail = raw_tail.strip()
+                    if tail and not (raw_tail[0] in (" ", "\t", "\n", "\r") and tail.startswith("#")):
                         return ["Unexpected trailing content after closing ']' in flow sequence"]
                     break
         si += 1
     if seq_q is not None or seq_stack or close_pos == -1:
         return ["Unclosed flow sequence '[' in frontmatter"]
-    inner = s_clean[1:close_pos].strip()
-    if not inner:
+    inner = s_clean[1:close_pos]
+    if not inner.strip():
         return []
     entries: list[str] = []
     buf: list[str] = []
@@ -2198,11 +2632,12 @@ def _validate_flow_sequence(s: str, _depth: int = 0) -> list[str]:
             if ch == "'":
                 in_q = None
         else:
-            if ch == "#" and (ei == 0 or inner[ei - 1] in (" ", "\t", "\n", "\r")):
-                nl_i = inner.find("\n", ei)
-                if nl_i == -1:
+            if ch == "#" and ei > 0 and inner[ei - 1] in (" ", "\t", "\n", "\r"):
+                eol_i, next_ei = _next_yaml_eol(inner, ei)
+                if eol_i == -1:
                     break
-                ei = nl_i + 1
+                buf.append("\n")
+                ei = next_ei
                 continue
             if ch in ('"', "'") and _is_flow_quote_start(inner, ei):
                 in_q = ch
@@ -2276,7 +2711,7 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                 in_q = c
                 stripped_chars.append(c)
             elif c == "#" and (j == 0 or text[j - 1] in (" ", "\t", "\n", "\r")):
-                while j < n_t and text[j] != "\n":
+                while j < n_t and text[j] not in ("\n", "\r"):
                     j += 1
                 continue
             else:
@@ -2481,7 +2916,7 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                 v_i += 1
             if closed_early:
                 errors.append(f"Key {k!r}: Unexpected trailing content after nested flow collection")
-            elif _depth >= 8:
+            elif _depth >= 7:
                 errors.append(f"Key {k!r}: Flow nesting depth exceeds maximum allowed (8)")
             else:
                 if v_s.startswith("{"):
@@ -2597,12 +3032,14 @@ def _advance_yaml_flow_and_quote_state(
     in_quote: str | None,
     flow_depth: int,
     start_idx: int = 0,
-) -> tuple[str | None, int]:
-    """Advance quote and `{`/`}` flow-depth state across a single YAML line."""
+    can_open_quote: bool = True,
+) -> tuple[str | None, int, bool]:
+    """Advance quote, `{`/`}` flow-depth, and next-line quote-start eligibility across a single YAML line."""
     i = start_idx
     n = len(s)
     q = in_quote
     d = flow_depth
+    last_ns = ""
     while i < n:
         ch = s[i]
         if q == '"':
@@ -2611,23 +3048,49 @@ def _advance_yaml_flow_and_quote_state(
                 continue
             if ch == '"':
                 q = None
+                last_ns = '"'
         elif q == "'":
             if ch == "'" and i + 1 < n and s[i + 1] == "'":
                 i += 2
                 continue
             if ch == "'":
                 q = None
+                last_ns = "'"
         else:
             if ch == "#" and (i == 0 or s[i - 1] in (" ", "\t")):
                 break
-            if ch in ('"', "'") and _is_flow_quote_start(s, i):
-                q = ch
+            if ch in ('"', "'"):
+                at_line_lead = (last_ns == "")
+                if (not at_line_lead and _is_flow_quote_start(s, i)) or (at_line_lead and can_open_quote):
+                    q = ch
+                    i += 1
+                    continue
+                last_ns = ch
             elif ch in ("{", "["):
                 d += 1
+                last_ns = ch
             elif ch in ("}", "]") and d > 0:
                 d -= 1
+                last_ns = ch
+            elif ch not in (" ", "\t", "\r"):
+                last_ns = ch
         i += 1
-    return q, d
+    next_can_open = (last_ns in ("{", "[", ",", ":")) if last_ns else can_open_quote
+    return q, d, next_can_open
+
+
+def _next_yaml_eol(text: str, pos: int) -> tuple[int, int]:
+    """Find next line ending (CRLF, LF, or CR) at or after pos. Returns (line_end, next_pos)."""
+    n = len(text)
+    i = pos
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            return i, i + 1
+        if ch == "\r":
+            return i, (i + 2 if i + 1 < n and text[i + 1] == "\n" else i + 1)
+        i += 1
+    return -1, n
 
 
 def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
@@ -2636,32 +3099,28 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
     Returns (fm_text_or_none, fm_len, unclosed_flag).
     """
     pos = 1 if text.startswith("\ufeff") else 0
-    nl = text.find("\n", pos)
+    nl, cur = _next_yaml_eol(text, pos)
     if nl == -1:
         return None, 0, False
-    first_line = text[pos:nl].rstrip("\r")
+    first_line = text[pos:nl]
     if not re.fullmatch(r"---[ \t]*", first_line):
         return None, 0, False
 
-    cur = nl + 1
+    fm_start = cur
     n = len(text)
     in_block_scalar = False
     in_quote: str | None = None
     flow_depth = 0
+    flow_can_quote = True
     seen_block_key = False
     pending_empty_val = False
     while cur < n:
-        nxt_nl = text.find("\n", cur)
-        if nxt_nl == -1:
-            line = text[cur:].rstrip("\r")
-            end_pos = n
-        else:
-            line = text[cur:nxt_nl].rstrip("\r")
-            end_pos = nxt_nl + 1
+        nxt_nl, end_pos = _next_yaml_eol(text, cur)
+        line = text[cur:] if nxt_nl == -1 else text[cur:nxt_nl]
 
         if in_quote is not None:
             if flow_depth > 0:
-                in_quote, flow_depth = _advance_yaml_flow_and_quote_state(line, in_quote, flow_depth, 0)
+                in_quote, flow_depth, flow_can_quote = _advance_yaml_flow_and_quote_state(line, in_quote, flow_depth, 0, flow_can_quote)
             else:
                 in_quote = _advance_yaml_quote_state(line, in_quote, 0)
             cur = end_pos
@@ -2674,34 +3133,56 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
             in_block_scalar = False
 
         if flow_depth == 0 and re.fullmatch(r"(?:---|\.\.\.)[ \t]*", line):
-            fm_body = text[nl + 1 : cur]
+            fm_body = text[fm_start:cur]
             if fm_body.endswith("\r\n"):
                 fm_body = fm_body[:-2]
-            elif fm_body.endswith("\n"):
+            elif fm_body.endswith(("\n", "\r")):
                 fm_body = fm_body[:-1]
             return fm_body, end_pos, False
 
         if flow_depth > 0 or (not seen_block_key and line.lstrip().startswith("{")):
-            in_quote, flow_depth = _advance_yaml_flow_and_quote_state(line, None, flow_depth, 0)
+            in_quote, flow_depth, flow_can_quote = _advance_yaml_flow_and_quote_state(line, None, flow_depth, 0, flow_can_quote)
             cur = end_pos
             continue
 
-        if pending_empty_val:
-            if line == "" or line.lstrip(" ").startswith("#"):
+        if line.startswith(" "):
+            ls = line.lstrip(" ")
+            if not ls or ls.startswith("#"):
                 cur = end_pos
                 continue
-            pending_empty_val = False
-            if line.startswith(" "):
-                ls = line.lstrip(" ")
-                if ls.startswith(('"', "'")):
-                    in_quote = _advance_yaml_quote_state(ls, ls[0], 1)
-                    cur = end_pos
-                    continue
-                if ls.startswith(("{", "[")):
-                    in_quote, flow_depth = _advance_yaml_flow_and_quote_state(ls, None, 0, 0)
-                    cur = end_pos
-                    continue
+            sub_v = ""
+            next_pending = False
+            if ls.startswith(("- ", "-\t")):
+                sub_v = ls[1:].lstrip(" \t")
+            else:
+                m_sub = _YAML_KEY_LINE_RE.match(ls)
+                if m_sub:
+                    _, sub_v, _ = _extract_yaml_key_and_val(m_sub)
+                    if sub_v == "" or sub_v.startswith("#"):
+                        next_pending = True
+                elif pending_empty_val:
+                    sub_v = ls
+            pending_empty_val = next_pending
+            if _YAML_BLOCK_HEADER_RE.match(sub_v):
+                in_block_scalar = True
+            elif sub_v.startswith(('"', "'")):
+                in_quote = _advance_yaml_quote_state(sub_v, sub_v[0], 1)
+            elif sub_v.startswith(("{", "[")):
+                in_quote, flow_depth, flow_can_quote = _advance_yaml_flow_and_quote_state(sub_v, None, 0, 0, True)
+            cur = end_pos
+            continue
 
+        pending_empty_val = False
+        if line.startswith(("- ", "-\t")):
+            sub_v0 = line[1:].lstrip(" \t")
+            if _YAML_BLOCK_HEADER_RE.match(sub_v0):
+                in_block_scalar = True
+            elif sub_v0.startswith(('"', "'")):
+                in_quote = _advance_yaml_quote_state(sub_v0, sub_v0[0], 1)
+            elif sub_v0.startswith(("{", "[")):
+                in_quote, flow_depth, flow_can_quote = _advance_yaml_flow_and_quote_state(sub_v0, None, 0, 0, True)
+            cur = end_pos
+            continue
         km = _YAML_KEY_LINE_RE.match(line)
         if km:
             seen_block_key = True
@@ -2713,7 +3194,7 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
             elif vr.startswith(('"', "'")):
                 in_quote = _advance_yaml_quote_state(vr, vr[0], 1)
             elif vr.startswith(("{", "[")):
-                in_quote, flow_depth = _advance_yaml_flow_and_quote_state(vr, None, 0, 0)
+                in_quote, flow_depth, flow_can_quote = _advance_yaml_flow_and_quote_state(vr, None, 0, 0, True)
 
         cur = end_pos
 
@@ -2738,15 +3219,16 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
     if not fm_stripped:
         return {}, fm_len, []
     # Skip leading blank/comment lines when checking for a flow mapping `{...}`
+    raw_fm_lines = re.split(r"\r\n|\n|\r", fm)
     first_content_lines = [
-        ln for ln in (l.rstrip("\r") for l in fm.split("\n"))
+        ln for ln in raw_fm_lines
         if ln.strip() and not ln.lstrip(" ").startswith("#")
     ]
     if first_content_lines and first_content_lines[0].lstrip(" ").startswith("{"):
         flow_map, flow_errs = _parse_flow_mapping(fm_stripped)
         return flow_map, fm_len, flow_errs
 
-    lines = [ln.rstrip("\r") for ln in fm.split("\n")]
+    lines = raw_fm_lines
     i = 0
     n = len(lines)
     while i < n:
@@ -2781,6 +3263,19 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
         is_dup_key = key in mapping
         if is_dup_key:
             errors.append(f"Duplicate frontmatter key {key!r} (line {lineno})")
+
+        if val_raw == "" or val_raw.startswith("#"):
+            j_peek = i + 1
+            while j_peek < n and (not lines[j_peek].strip() or lines[j_peek].lstrip(" ").startswith("#")):
+                j_peek += 1
+            if j_peek < n and lines[j_peek].startswith(" "):
+                first_ls = lines[j_peek].lstrip(" ")
+                is_nested_key = bool(_YAML_KEY_LINE_RE.match(first_ls)) or bool(
+                    first_ls.startswith(("{", "[")) and re.search(r"[\]}][ \t]*:(?:[ \t]|$)", first_ls)
+                )
+                if not is_nested_key and (first_ls.startswith(('"', "'", "{", "[")) or _YAML_BLOCK_HEADER_RE.match(first_ls)):
+                    val_raw = first_ls
+                    i = j_peek
 
         bm = _YAML_BLOCK_HEADER_RE.match(val_raw)
         if not bm and val_raw.startswith(("|", ">")):
@@ -2828,16 +3323,6 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                 mapping[key] = _assemble_block_scalar(block_lines, style, chomp, explicit_indent)
             continue
 
-        if val_raw == "" or val_raw.startswith("#"):
-            j_peek = i + 1
-            while j_peek < n and (not lines[j_peek].strip() or lines[j_peek].lstrip(" ").startswith("#")):
-                j_peek += 1
-            if j_peek < n and lines[j_peek].startswith(" "):
-                first_ls = lines[j_peek].lstrip(" ")
-                if first_ls.startswith(('"', "'", "{", "[")):
-                    val_raw = first_ls
-                    i = j_peek
-
         if val_raw.startswith('"') or val_raw.startswith("'"):
             qchar = val_raw[0]
             q_parts = [val_raw]
@@ -2858,12 +3343,12 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
 
         if val_raw.startswith(("{", "[")):
             f_parts = [val_raw]
-            fq, fd = _advance_yaml_flow_and_quote_state(val_raw, None, 0, 0)
+            fq, fd, f_can_q = _advance_yaml_flow_and_quote_state(val_raw, None, 0, 0, True)
             i += 1
             while (fq is not None or fd > 0) and i < n:
                 nxt = lines[i]
                 f_parts.append(nxt)
-                fq, fd = _advance_yaml_flow_and_quote_state(nxt, fq, fd, 0)
+                fq, fd, f_can_q = _advance_yaml_flow_and_quote_state(nxt, fq, fd, 0, f_can_q)
                 i += 1
             flow_text = "\n".join(f_parts).strip()
             if val_raw.startswith("{"):
@@ -2901,6 +3386,7 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                             nl_i = flow_text.find("\n", ci)
                             if nl_i == -1:
                                 break
+                            clean_chars.append("\n")
                             ci = nl_i + 1
                             continue
                         if cc in ('"', "'") and _is_flow_quote_start(flow_text, ci):
@@ -2913,9 +3399,30 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
         if val_raw == "" or val_raw.startswith("#"):
             # Empty scalar (or inline comment after colon) with optional indented or indentless sequence items
             cont_lines: list[str] = []
+            sub_q: str | None = None
+            sub_flow_depth = 0
+            sub_flow_can_q = True
+            sub_block_scalar = False
+            sub_pending = False
             i += 1
             while i < n:
                 nxt = lines[i]
+                if sub_q is not None or sub_flow_depth > 0:
+                    cont_lines.append(nxt.strip())
+                    if sub_flow_depth > 0:
+                        sub_q, sub_flow_depth, sub_flow_can_q = _advance_yaml_flow_and_quote_state(
+                            nxt, sub_q, sub_flow_depth, 0, sub_flow_can_q
+                        )
+                    else:
+                        sub_q = _advance_yaml_quote_state(nxt, sub_q, 0)
+                    i += 1
+                    continue
+                if sub_block_scalar:
+                    if nxt == "" or nxt.startswith((" ", "\t")):
+                        cont_lines.append(nxt.strip())
+                        i += 1
+                        continue
+                    sub_block_scalar = False
                 if not nxt.strip():
                     cont_lines.append("")
                     i += 1
@@ -2929,6 +3436,26 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                     if nxt.lstrip(" ").startswith("#"):
                         i += 1
                         continue
+                    ls_n = nxt.lstrip(" ")
+                    sub_v = ""
+                    next_sub_pending = False
+                    if ls_n.startswith(("- ", "-\t")):
+                        sub_v = ls_n[1:].lstrip(" \t")
+                    else:
+                        m_sn = _YAML_KEY_LINE_RE.match(ls_n)
+                        if m_sn:
+                            _, sub_v, _ = _extract_yaml_key_and_val(m_sn)
+                            if sub_v == "" or sub_v.startswith("#"):
+                                next_sub_pending = True
+                        elif sub_pending:
+                            sub_v = ls_n
+                    sub_pending = next_sub_pending
+                    if _YAML_BLOCK_HEADER_RE.match(sub_v):
+                        sub_block_scalar = True
+                    elif sub_v.startswith(('"', "'")):
+                        sub_q = _advance_yaml_quote_state(sub_v, sub_v[0], 1)
+                    elif sub_v.startswith(("{", "[")):
+                        sub_q, sub_flow_depth, sub_flow_can_q = _advance_yaml_flow_and_quote_state(sub_v, None, 0, 0, True)
                     cont_lines.append(nxt.strip())
                     i += 1
                     continue
@@ -2947,7 +3474,7 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
             if not nxt.strip():
                 j = i
                 blanks = 0
-                while j < n and (not lines[j].strip() or (lines[j].startswith(" ") and lines[j].lstrip(" ").startswith("#"))):
+                while j < n and (not lines[j].strip() or lines[j].lstrip(" ").startswith("#")):
                     if not lines[j].strip():
                         blanks += 1
                     j += 1
@@ -2957,6 +3484,9 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                     i = j
                     continue
                 break
+            if nxt.lstrip(" ").startswith("#"):
+                i += 1
+                continue
             if nxt.startswith("\t"):
                 errors.append(f"Tab indentation is forbidden in YAML frontmatter (line {i + 2})")
                 seg_txt = re.sub(r"[ \t]+#.*$", "", nxt.strip()).strip()
@@ -3691,22 +4221,32 @@ def _strip_code_spans(md_text: str) -> str:
     return HTML_COMMENT_RE.sub("", INLINE_CODE_RE.sub("", FENCED_CODE_RE.sub("", md_text)))
 
 
-VALUE_TAKING_FLAGS = {
-    "--python", "--with", "-w", "--with-requirements", "--index-url", "--extra-index-url",
+NPM_VALUE_TAKING_FLAGS = {
     "--prefix", "--cache", "--cache-dir", "--registry", "--loglevel",
-    "--call", "-c", "--node-options", "-f", "--find-links",
+    "--call", "-c", "--node-options",
 }
+PY_VALUE_TAKING_FLAGS = {
+    "--python", "--with", "-w", "--with-requirements", "--index-url", "--extra-index-url",
+    "--cache-dir", "-f", "--find-links",
+}
+VALUE_TAKING_FLAGS = NPM_VALUE_TAKING_FLAGS | PY_VALUE_TAKING_FLAGS
 PKG_SPEC_FLAGS = {"-p", "--package", "--from", "--spec"}
 
 
-def _extract_pkg_specs(args: list[Any], *, include_with: bool = False, allow_short_p: bool = True) -> list[str]:
+def _extract_pkg_specs(
+    args: list[Any],
+    *,
+    include_with: bool = False,
+    allow_short_p: bool = True,
+    runner_kind: str = "npm",
+) -> list[str]:
     str_args = [a for a in args if isinstance(a, str)]
     opt_args = str_args[: str_args.index("--")] if "--" in str_args else str_args
     explicit: list[str] = []
     main_flags = set(PKG_SPEC_FLAGS) if allow_short_p else (set(PKG_SPEC_FLAGS) - {"-p"})
     flag_set = set(main_flags)
     prefix_set = [f"{f}=" for f in sorted(main_flags)]
-    val_only_flags = set(VALUE_TAKING_FLAGS)
+    val_only_flags = set(PY_VALUE_TAKING_FLAGS if runner_kind == "py" else NPM_VALUE_TAKING_FLAGS)
     if not allow_short_p:
         val_only_flags.add("-p")
     if include_with:
@@ -3769,7 +4309,7 @@ def _extract_pkg_specs(args: list[Any], *, include_with: bool = False, allow_sho
                 if a == "--":
                     after_dd = True
                     continue
-                if a in VALUE_TAKING_FLAGS or a in PKG_SPEC_FLAGS:
+                if a in val_only_flags or a in flag_set or a in PKG_SPEC_FLAGS:
                     if a in ("-c", "--call") and idx_a + 1 < len(str_args) and call_arg_fallback is None:
                         call_arg_fallback = str_args[idx_a + 1]
                     skip_next = True
@@ -3780,6 +4320,18 @@ def _extract_pkg_specs(args: list[Any], *, include_with: bool = False, allow_sho
                 if a.startswith("-c") and len(a) > 2 and not a.startswith("--") and call_arg_fallback is None:
                     call_arg_fallback = _unquote_shell_token(a[2:].lstrip("=").strip())
                     continue
+                if runner_kind == "npm" and bool(re.fullmatch(r"-[a-z]+", a.lower())) and a.lower().endswith("c"):
+                    if idx_a + 1 < len(str_args) and not str_args[idx_a + 1].startswith("-"):
+                        if call_arg_fallback is None:
+                            call_arg_fallback = str_args[idx_a + 1]
+                        skip_next = True
+                    continue
+                if runner_kind == "npm" and not a.startswith("--"):
+                    m_yc_att = re.match(r"^(-[a-z]+c)(.+)$", a, flags=re.I)
+                    if m_yc_att:
+                        if call_arg_fallback is None:
+                            call_arg_fallback = _unquote_shell_token(m_yc_att.group(2).lstrip("=").strip())
+                        continue
                 if a.startswith("-") or not a.strip():
                     continue
             explicit.append(a)
@@ -3801,7 +4353,10 @@ _SHELL_SEP_TOKENS = {";", "&&", "||", "|"}
 
 _NPM_PIN_RE = re.compile(r"^(?:@[A-Za-z0-9_.-]+/)?[A-Za-z0-9_.-]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\Z")
 _PY_PKG_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?==\d[A-Za-z0-9._+-]*\Z")
-_RUNNER_WRAPPER_CMDS = {"env", "sudo", "nohup", "command", "exec", "time", "timeout", "xargs", "busybox", "nice", "setsid"}
+_RUNNER_WRAPPER_CMDS = {
+    "env", "sudo", "nohup", "command", "exec", "time", "timeout", "xargs",
+    "busybox", "nice", "setsid", "stdbuf", "ionice", "chrt", "taskset",
+}
 
 
 def _split_top_level_amps(text: str) -> list[str]:
@@ -3809,6 +4364,7 @@ def _split_top_level_amps(text: str) -> list[str]:
     parts: list[str] = []
     buf: list[str] = []
     in_q: str | None = None
+    q_start = 0
     depth = 0
     i = 0
     n = len(text)
@@ -3817,10 +4373,23 @@ def _split_top_level_amps(text: str) -> list[str]:
         if in_q == '"':
             buf.append(ch)
             if ch == "\\" and i + 1 < n:
+                if _is_win_closing_bs_quote(text, i, q_start):
+                    buf.append('"')
+                    in_q = None
+                    i += 2
+                    continue
                 buf.append(text[i + 1])
                 i += 2
                 continue
             if ch == '"':
+                in_q = None
+        elif in_q == "$'":
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "'":
                 in_q = None
         elif in_q == "'":
             buf.append(ch)
@@ -3833,7 +4402,8 @@ def _split_top_level_amps(text: str) -> list[str]:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = ch
+                in_q = "$'" if (ch == "'" and i > 0 and text[i - 1] == "$") else ch
+                q_start = i
                 buf.append(ch)
             elif ch in ("(", "{"):
                 depth += 1
@@ -3870,12 +4440,15 @@ def _parse_npx_flags(str_args: list[str]) -> tuple[bool, bool, list[str]]:
     opted_out = False
     call_payloads: list[str] = []
     skip_next = False
-    val_flags = VALUE_TAKING_FLAGS | PKG_SPEC_FLAGS
+    pending_call_payload = False
+    val_flags = NPM_VALUE_TAKING_FLAGS | {"-p", "--package"}
     for idx_a, a in enumerate(str_args):
         if skip_next:
             skip_next = False
             continue
         if a == "--":
+            if pending_call_payload and idx_a + 1 < len(str_args):
+                call_payloads.append(str_args[idx_a + 1])
             break
         al = a.lower()
         if al in ("-c", "--call"):
@@ -3889,10 +4462,29 @@ def _parse_npx_flags(str_args: list[str]) -> tuple[bool, bool, list[str]]:
         if al.startswith("-c") and len(a) > 2 and not al.startswith("--"):
             call_payloads.append(_unquote_shell_token(a[2:].lstrip("=").strip()))
             continue
+        if bool(re.fullmatch(r"-[a-z]+", al)) and "c" in al[1:]:
+            if "y" in al[1:]:
+                has_yes = True
+                opted_out = False
+            if al.endswith("c"):
+                if idx_a + 1 < len(str_args) and not str_args[idx_a + 1].startswith("-"):
+                    call_payloads.append(str_args[idx_a + 1])
+                    skip_next = True
+                else:
+                    pending_call_payload = True
+            continue
+        if not al.startswith("--"):
+            m_yc_att = re.match(r"^(-[a-z]+c)(.+)$", a, flags=re.I)
+            if m_yc_att:
+                if "y" in m_yc_att.group(1).lower():
+                    has_yes = True
+                    opted_out = False
+                call_payloads.append(_unquote_shell_token(m_yc_att.group(2).lstrip("=").strip()))
+                continue
         if al in val_flags or a in val_flags:
             skip_next = True
             continue
-        if al in ("--yes=false", "-y=false", "--no-install", "--no"):
+        if al in ("--yes=false", "-y=false", "--yes=0", "-y=0", "--no-install", "--no"):
             opted_out = True
             has_yes = False
             continue
@@ -3903,6 +4495,8 @@ def _parse_npx_flags(str_args: list[str]) -> tuple[bool, bool, list[str]]:
         if a.startswith("-"):
             continue
         # First positional package reached; subsequent flags belong to the executed package
+        if pending_call_payload:
+            call_payloads.append(a)
         break
     return has_yes, opted_out, call_payloads
 
@@ -3967,7 +4561,8 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
                     cmd = posix_cmd
             rest = [_unquote_shell_token(a) for a in seg[idx + 1 :]]
             if cmd == "eval":
-                if rest and _has_unpinned_shell_runner(" ".join(rest), _depth + 1, require_npx_yes=require_npx_yes):
+                eval_rest = rest[1:] if rest and rest[0] == "--" else rest
+                if eval_rest and _has_unpinned_shell_runner(" ".join(eval_rest), _depth + 1, require_npx_yes=require_npx_yes):
                     return True
             elif cmd in _RUNNER_WRAPPER_CMDS:
                 if _check_runner_invocation(cmd, rest, _depth + 1, require_npx_yes=require_npx_yes):
@@ -3987,14 +4582,14 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
                 if any(not _NPM_PIN_RE.search(pkg) for pkg in _extract_pkg_specs(rest)):
                     return True
             elif cmd in ("uvx", "uvx.exe"):
-                if any(not _PY_PKG_PIN_RE.match(pkg) for pkg in _extract_pkg_specs(rest, include_with=True, allow_short_p=False)):
+                if any(not _PY_PKG_PIN_RE.match(pkg) for pkg in _extract_pkg_specs(rest, include_with=True, allow_short_p=False, runner_kind="py")):
                     return True
             elif cmd in ("pipx", "pipx.exe"):
                 pi = 0
                 while pi < len(rest) and rest[pi].startswith("-"):
-                    pi += 2 if rest[pi] in VALUE_TAKING_FLAGS else 1
+                    pi += 2 if rest[pi] in PY_VALUE_TAKING_FLAGS else 1
                 if pi < len(rest) and rest[pi].lower() == "run":
-                    if any(not _PY_PKG_PIN_RE.match(pkg) for pkg in _extract_pkg_specs(rest[pi + 1 :], include_with=True, allow_short_p=False)):
+                    if any(not _PY_PKG_PIN_RE.match(pkg) for pkg in _extract_pkg_specs(rest[pi + 1 :], include_with=True, allow_short_p=False, runner_kind="py")):
                         return True
             elif cmd in _SHELL_WRAPPERS:
                 if _check_runner_invocation(cmd, rest, _depth + 1, require_npx_yes=require_npx_yes):
@@ -4021,7 +4616,7 @@ def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | No
                 return i
     elif shell_name in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
         for i, a in enumerate(str_args):
-            if re.fullmatch(r"-[a-z]*c", a):
+            if re.fullmatch(r"-[a-z]*c[a-z]*", a):
                 return i
     return None
 
@@ -4034,7 +4629,7 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
         str_tail = [_unquote_shell_token(a) for a in args if isinstance(a, str)]
         eval_payload = " ".join([_unquote_shell_token(m_eval_att.group(1))] + str_tail)
         return _has_unpinned_shell_runner(eval_payload, _depth + 1, require_npx_yes=require_npx_yes)
-    cmd_clean = cmd.replace('"', "").replace("'", "")
+    cmd_clean = _unquote_shell_token(cmd.strip()).replace('"', "").replace("'", "")
     c = re.split(r"[/\\]", cmd_clean)[-1].lower()
     if "\\" in cmd_clean and not re.match(r"^[A-Za-z]:\\", cmd_clean):
         posix_c = cmd_clean.replace("\\", "").rsplit("/", 1)[-1].lower()
@@ -4044,6 +4639,8 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
             c = posix_c
     if c == "eval":
         str_a = [_unquote_shell_token(a) for a in args if isinstance(a, str)]
+        if str_a and str_a[0] == "--":
+            str_a = str_a[1:]
         return bool(str_a) and _has_unpinned_shell_runner(" ".join(str_a), _depth + 1, require_npx_yes=require_npx_yes)
     if c in ("npx", "npx.cmd", "npx.exe"):
         str_a = [a for a in args if isinstance(a, str)]
@@ -4059,14 +4656,14 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
     if c in ("pnpx", "pnpx.cmd", "bunx", "bunx.exe"):
         return any(not _NPM_PIN_RE.search(pkg) for pkg in _extract_pkg_specs(args))
     if c in ("uvx", "uvx.exe"):
-        return any(not _PY_PKG_PIN_RE.match(pkg) for pkg in _extract_pkg_specs(args, include_with=True, allow_short_p=False))
+        return any(not _PY_PKG_PIN_RE.match(pkg) for pkg in _extract_pkg_specs(args, include_with=True, allow_short_p=False, runner_kind="py"))
     if c in ("pipx", "pipx.exe"):
         str_a = [a for a in args if isinstance(a, str)]
         pi = 0
         while pi < len(str_a) and str_a[pi].startswith("-"):
-            pi += 2 if str_a[pi] in VALUE_TAKING_FLAGS else 1
+            pi += 2 if str_a[pi] in PY_VALUE_TAKING_FLAGS else 1
         if pi < len(str_a) and str_a[pi].lower() == "run":
-            return any(not _PY_PKG_PIN_RE.match(pkg) for pkg in _extract_pkg_specs(str_a[pi + 1 :], include_with=True, allow_short_p=False))
+            return any(not _PY_PKG_PIN_RE.match(pkg) for pkg in _extract_pkg_specs(str_a[pi + 1 :], include_with=True, allow_short_p=False, runner_kind="py"))
         return False
     if c in _RUNNER_WRAPPER_CMDS:
         str_args = [a for a in args if isinstance(a, str)]
@@ -4091,6 +4688,12 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
             if c == "timeout" and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", t.lower()):
                 idx += 1
                 continue
+            if c == "chrt" and re.fullmatch(r"\d+", t):
+                idx += 1
+                continue
+            if c == "taskset" and re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", t):
+                idx += 1
+                continue
             return _check_runner_invocation(t, str_args[idx + 1 :], _depth + 1, require_npx_yes=require_npx_yes)
         return False
     if c in _SHELL_WRAPPERS:
@@ -4099,7 +4702,7 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
         if flag_idx is None:
             # Handle combined flag+command strings like `["/c npx -y pkg"]`, `["-c npx -y pkg"]`, `['-c"npx -y pkg"']`
             for idx_a, a in enumerate(str_args):
-                m_comb = re.match(r"""^(?:/[ck](?!$)|/command(?:\s+|(?=\$?["']))|-[a-z]*c(?:\s+|(?=\$?["']))|[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?:\s+|(?=\$?["'])))(.+)$""", a.strip(), flags=re.I)
+                m_comb = re.match(r"""^(?:/[ck](?!$)|/command(?:\s+|(?=\$?["']))|-[a-z]*c[a-z]*(?:\s+|(?=\$?["']))|[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?:\s+|(?=\$?["'])))(.+)$""", a.strip(), flags=re.I)
                 if m_comb:
                     payload = _unquote_shell_token(m_comb.group(1).strip())
                     extra_tail = str_args[idx_a + 1 :]
@@ -4160,37 +4763,40 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
 
 def _check_json_unpinned_runners(obj: Any) -> bool:
     if isinstance(obj, dict):
-        lower_map = {str(k).lower(): v for k, v in obj.items()}
-        args = lower_map.get("args")
-        for hk in _HOOK_CMD_KEYS:
-            cmd = lower_map.get(hk)
-            if isinstance(cmd, str):
-                if isinstance(args, list):
-                    str_args = [a for a in args if isinstance(a, str)]
-                    if str_args and _check_runner_invocation(cmd, str_args, require_npx_yes=False):
-                        return True
-                    if any(ch.isspace() for ch in cmd):
-                        cmd_toks = [_unquote_shell_token(a) for a in _split_shell_words_linear(cmd)]
-                        if cmd_toks and _check_runner_invocation(cmd_toks[0], cmd_toks[1:] + str_args, require_npx_yes=False):
+        args_vals = [v for k, v in obj.items() if str(k).lower() == "args"]
+        if not args_vals:
+            args_vals = [None]
+        cmd_vals = [v for k, v in obj.items() if str(k).lower() in _HOOK_CMD_KEYS]
+        for cmd in cmd_vals:
+            for args in args_vals:
+                if isinstance(cmd, str):
+                    if isinstance(args, list):
+                        str_args = [a for a in args if isinstance(a, str)]
+                        if str_args and _check_runner_invocation(cmd, str_args, require_npx_yes=False):
                             return True
-                    if _has_unpinned_shell_runner(cmd, require_npx_yes=False):
+                        if any(ch.isspace() for ch in cmd):
+                            cmd_toks = [_unquote_shell_token(a) for a in _split_shell_words_linear(cmd)]
+                            if cmd_toks and _check_runner_invocation(cmd_toks[0], cmd_toks[1:] + str_args, require_npx_yes=False):
+                                return True
+                        if _has_unpinned_shell_runner(cmd, require_npx_yes=False):
+                            return True
+                    elif isinstance(args, str):
+                        arg_toks = [_unquote_shell_token(a) for a in _split_shell_words_linear(args)]
+                        if _check_runner_invocation(cmd, arg_toks, require_npx_yes=False) or _has_unpinned_shell_runner(f"{cmd} {args}", require_npx_yes=False):
+                            return True
+                    elif args is None:
+                        if _has_unpinned_shell_runner(cmd, require_npx_yes=False):
+                            return True
+                elif isinstance(cmd, list) and cmd and isinstance(cmd[0], str):
+                    cmd_str_tail = [x for x in cmd[1:] if isinstance(x, str)]
+                    if isinstance(args, list):
+                        extra = [a for a in args if isinstance(a, str)]
+                    elif isinstance(args, str) and args.strip():
+                        extra = [_unquote_shell_token(a) for a in _split_shell_words_linear(args)]
+                    else:
+                        extra = []
+                    if _check_runner_invocation(cmd[0], cmd_str_tail + extra, require_npx_yes=False):
                         return True
-                elif isinstance(args, str):
-                    arg_toks = [_unquote_shell_token(a) for a in _split_shell_words_linear(args)]
-                    if _check_runner_invocation(cmd, arg_toks, require_npx_yes=False) or _has_unpinned_shell_runner(f"{cmd} {args}", require_npx_yes=False):
-                        return True
-                elif args is None:
-                    if _has_unpinned_shell_runner(cmd, require_npx_yes=False):
-                        return True
-            elif isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd):
-                if isinstance(args, list):
-                    extra = [a for a in args if isinstance(a, str)]
-                elif isinstance(args, str) and args.strip():
-                    extra = [args]
-                else:
-                    extra = []
-                if _check_runner_invocation(cmd[0], cmd[1:] + extra, require_npx_yes=False):
-                    return True
         return any(_check_json_unpinned_runners(v) for v in obj.values())
     if isinstance(obj, list):
         return any(_check_json_unpinned_runners(v) for v in obj)
@@ -4214,12 +4820,20 @@ def _find_syntax_runtime(ext: str) -> tuple[str, str | None]:
     if ext in (".js", ".mjs"):
         return "node", shutil.which("node")
     if ext == ".sh":
+        is_win = platform.system() == "Windows"
         for cand in ("bash", "sh"):
             exe = shutil.which(cand)
-            if exe and platform.system() == "Windows":
+            if exe and is_win:
                 norm = os.path.normcase(exe)
                 if norm.endswith(os.path.normcase(f"\\system32\\{cand}.exe")):
-                    continue
+                    exe = None
+                    for p_dir in os.environ.get("PATH", "").split(os.pathsep):
+                        if not p_dir:
+                            continue
+                        alt = Path(p_dir) / f"{cand}.exe"
+                        if alt.is_file() and not os.path.normcase(str(alt)).endswith(os.path.normcase(f"\\system32\\{cand}.exe")):
+                            exe = str(alt)
+                            break
             if exe:
                 return "bash/sh", exe
         return "bash/sh", None
@@ -4914,15 +5528,37 @@ def _build_inventory_maps(
     skill_plugin_map: dict[str, str | None] = {}
     plugin_dir_map: dict[str, Path] = {}
     plugin_skill_dirs: dict[str, list[Path]] = {}
-    for p in inv.get("plugins", []):
-        if isinstance(p, dict) and p.get("name") and p.get("path"):
-            plugin_dir_map[p["name"]] = Path(p["path"]).resolve()
-    for s in inv.get("skills", []):
-        if isinstance(s, dict) and s.get("slug") and s.get("path"):
-            sdir = Path(s["path"]).resolve().parent
-            skill_dir_map[s["slug"]] = sdir
-            pname = s.get("plugin")
-            skill_plugin_map[s["slug"]] = pname
+    plugins_list = inv.get("plugins", [])
+    skills_list = inv.get("skills", [])
+    if not isinstance(plugins_list, list) or not isinstance(skills_list, list):
+        raise ValueError("Malformed inventory.json: 'plugins' and 'skills' must be lists")
+    for p in plugins_list:
+        if not isinstance(p, dict):
+            continue
+        pname = p.get("name")
+        ppath = p.get("path")
+        if pname is not None and not isinstance(pname, str):
+            raise ValueError(f"Malformed inventory.json: plugin 'name' must be a string (got {type(pname).__name__})")
+        if ppath is not None and not isinstance(ppath, str):
+            raise ValueError(f"Malformed inventory.json: plugin 'path' must be a string (got {type(ppath).__name__})")
+        if pname and ppath:
+            plugin_dir_map[pname] = Path(ppath).resolve()
+    for s in skills_list:
+        if not isinstance(s, dict):
+            continue
+        slug = s.get("slug")
+        spath = s.get("path")
+        pname = s.get("plugin")
+        if slug is not None and not isinstance(slug, str):
+            raise ValueError(f"Malformed inventory.json: skill 'slug' must be a string (got {type(slug).__name__})")
+        if spath is not None and not isinstance(spath, str):
+            raise ValueError(f"Malformed inventory.json: skill 'path' must be a string (got {type(spath).__name__})")
+        if pname is not None and not isinstance(pname, str):
+            raise ValueError(f"Malformed inventory.json: skill 'plugin' must be a string or null (got {type(pname).__name__})")
+        if slug and spath:
+            sdir = Path(spath).resolve().parent
+            skill_dir_map[slug] = sdir
+            skill_plugin_map[slug] = pname
             if pname:
                 plugin_skill_dirs.setdefault(pname, []).append(sdir)
     return skill_dir_map, skill_plugin_map, plugin_dir_map, plugin_skill_dirs
@@ -5033,7 +5669,7 @@ def _finding_targets_skill(
 ) -> bool:
     t = target.strip()
     slug_l = slug.lower()
-    sname_l = skill_name.lower() if skill_name else None
+    sname_l = skill_name.strip().lower() if isinstance(skill_name, str) and skill_name.strip() else None
     pname_l = plugin_name.lower() if plugin_name else None
     raw_path_candidate = t
     if ":" in t and not (len(t) >= 2 and t[1] == ":"):
@@ -5046,7 +5682,10 @@ def _finding_targets_skill(
                 parsed_u = urllib.parse.urlparse(t)
                 uri_path = urllib.parse.unquote(parsed_u.path or "")
                 if parsed_u.netloc and parsed_u.netloc.lower() != "localhost":
-                    uri_path = f"//{parsed_u.netloc}{uri_path}"
+                    if re.fullmatch(r"[A-Za-z]:", parsed_u.netloc):
+                        uri_path = f"{parsed_u.netloc}{uri_path}"
+                    else:
+                        uri_path = f"//{parsed_u.netloc}{uri_path}"
                 elif re.match(r"^/[A-Za-z]:", uri_path):
                     uri_path = uri_path[1:]
                 raw_path_candidate = uri_path
@@ -5058,20 +5697,26 @@ def _finding_targets_skill(
                 return True
             raw_path_candidate = ident_s
         elif kind_l == "plugin":
-            if "/" in ident_s or "\\" in ident_s:
-                head, sub = re.split(r"[/\\]", ident_s, maxsplit=1)
-                if pname_l and head.strip().lower() == pname_l:
-                    if plugin_dir is not None:
-                        raw_path_candidate = str(plugin_dir / sub)
-                    else:
-                        return True
-            elif ":" in ident_s:
+            col_pos = ident_s.find(":")
+            sl_pos = min((p for p in (ident_s.find("/"), ident_s.find("\\")) if p != -1), default=-1)
+            if col_pos != -1 and (sl_pos == -1 or col_pos < sl_pos):
                 head, sub = ident_s.split(":", 1)
                 if pname_l and head.strip().lower() == pname_l:
                     if plugin_dir is not None and ("/" in sub or "\\" in sub or "." in sub):
                         raw_path_candidate = str(plugin_dir / sub.strip())
                     else:
                         return True
+                elif plugin_dir is not None and ".." in sub:
+                    raw_path_candidate = str(plugin_dir.parent / head.strip() / sub.strip())
+            elif sl_pos != -1:
+                head, sub = re.split(r"[/\\]", ident_s, maxsplit=1)
+                if pname_l and head.strip().lower() == pname_l:
+                    if plugin_dir is not None:
+                        raw_path_candidate = str(plugin_dir / sub)
+                    else:
+                        return True
+                elif plugin_dir is not None and ".." in sub:
+                    raw_path_candidate = str(plugin_dir.parent / head.strip() / sub)
             elif "#" in ident_s or any(c.isspace() for c in ident_s):
                 head = re.split(r"[#\s]", ident_s, maxsplit=1)[0].strip().lower()
                 if pname_l and head == pname_l:
@@ -5378,6 +6023,531 @@ def _verify_checkpoints(audit_dir: Path, expected_slugs: set[str]) -> list[str]:
 
 
 VALID_STANDARD_CERTIFICATIONS = {"PRISTINE", "NEEDS_WORK"}
+VALID_ADHERENCE_ARMS = {"green", "red"}
+
+_FILE_READ_TOOLS = {
+    "read_file", "view_file", "open_file", "cat", "read", "get_file", "view_file_outline",
+}
+_SHELL_EXEC_TOOLS = {
+    "run_command", "bash", "shell", "powershell", "pwsh", "exec", "execute", "run_script", "terminal",
+}
+_PATH_ARG_KEYS = {
+    "path", "file_path", "filepath", "absolute_path", "absolutepath",
+    "target_file", "targetfile", "filename", "file", "uri",
+}
+_CMD_ARG_KEYS = {"commandline", "command_line", "command", "cmd", "script"}
+_TOOL_CALL_EVENT_TYPES = {
+    "tooluse", "toolcall", "toolinvocation", "toolrequest", "functioncall", "mcpcall", "mcptoolcall", "servertoolcall",
+}
+_TOOL_CALL_NESTED_KEYS = (
+    "tool_use", "toolUse", "tool_call", "toolCall", "function_call", "functionCall", "mcp_call", "mcpCall",
+)
+_TOOL_CALL_LIST_KEYS = ("tool_calls", "toolCalls", "function_calls", "functionCalls", "tool_uses", "toolUses")
+
+
+def _parse_csv_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in raw.split(","):
+        s = part.strip()
+        if not s:
+            continue
+        key = s.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+    return out
+
+
+def _unquote_arg_str(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            decoded = json.loads(s)
+            if isinstance(decoded, str):
+                return decoded
+        except json.JSONDecodeError:
+            pass
+    return val
+
+
+def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return {str(k): (_unquote_arg_str(v) if isinstance(v, str) else v) for k, v in raw_args.items()}
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return {}
+        try:
+            decoded = json.loads(s)
+            if isinstance(decoded, dict):
+                return {str(k): (_unquote_arg_str(v) if isinstance(v, str) else v) for k, v in decoded.items()}
+        except json.JSONDecodeError:
+            pass
+        return {"_raw": raw_args}
+    return {}
+
+
+def _extract_single_tool_entry(item: Any) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(item, dict):
+        return None
+    fn = item.get("function")
+    if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
+        return fn["name"].strip(), _parse_tool_args(fn.get("arguments", fn.get("args", fn.get("input"))))
+    for name_key in ("name", "tool", "tool_name", "toolName", "function_name", "functionName"):
+        raw_name = item.get(name_key)
+        if isinstance(raw_name, str) and raw_name.strip():
+            raw_args = None
+            for ak in ("args", "arguments", "input", "parameters", "params"):
+                if ak in item and item[ak] is not None:
+                    raw_args = item[ak]
+                    break
+            return raw_name.strip(), _parse_tool_args(raw_args)
+    return None
+
+
+def _extract_tool_calls_from_record(obj: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for lk in _TOOL_CALL_LIST_KEYS:
+        seq = obj.get(lk)
+        if isinstance(seq, list):
+            for entry in seq:
+                parsed = _extract_single_tool_entry(entry)
+                if parsed is not None:
+                    calls.append(parsed)
+
+    content = obj.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type", "")).strip().lower().replace("_", "").replace("-", "")
+            if btype in _TOOL_CALL_EVENT_TYPES:
+                parsed = _extract_single_tool_entry(block)
+                if parsed is not None:
+                    calls.append(parsed)
+
+    for nk in _TOOL_CALL_NESTED_KEYS:
+        nested = obj.get(nk)
+        if isinstance(nested, dict):
+            parsed = _extract_single_tool_entry(nested)
+            if parsed is not None:
+                calls.append(parsed)
+
+    if not calls:
+        # Flat single-event record shapes
+        ev_type = str(obj.get("type") or obj.get("event") or obj.get("kind") or "").strip().lower().replace("_", "").replace("-", "")
+        if (
+            isinstance(obj.get("tool"), str)
+            or isinstance(obj.get("tool_name"), str)
+            or isinstance(obj.get("toolName"), str)
+            or isinstance(obj.get("function_name"), str)
+            or isinstance(obj.get("functionName"), str)
+            or (ev_type in _TOOL_CALL_EVENT_TYPES and isinstance(obj.get("name"), str))
+        ):
+            parsed = _extract_single_tool_entry(obj)
+            if parsed is not None:
+                calls.append(parsed)
+    return calls
+
+
+def _record_is_model_turn(obj: dict[str, Any], calls: list[tuple[str, dict[str, Any]]]) -> bool:
+    if calls:
+        return True
+    if str(obj.get("role", "")).strip().lower() == "assistant":
+        return True
+    if str(obj.get("source", "")).strip().upper() == "MODEL" and str(obj.get("type", "")).strip().upper() == "PLANNER_RESPONSE":
+        return True
+    return False
+
+
+def _norm_slash_path(raw: str) -> str:
+    return raw.strip().strip('"').strip("'").replace("\\", "/").rstrip("/")
+
+
+def _is_red_forbidden_path(raw_path: str, audit_dir: Path | None) -> bool:
+    norm = _norm_slash_path(raw_path)
+    if not norm:
+        return False
+    norm_low = norm.lower()
+    if audit_dir is not None:
+        audit_resolved = audit_dir.resolve()
+        audit_norm = _norm_slash_path(str(audit_resolved)).lower()
+        if norm_low == audit_norm or norm_low.startswith(audit_norm + "/"):
+            return False
+        try:
+            cand = Path(raw_path.strip().strip('"').strip("'"))
+            if cand.is_absolute() and _path_within(cand.resolve(), audit_resolved):
+                return False
+        except OSError:
+            pass
+    base = norm_low.rsplit("/", 1)[-1]
+    if base == "skill.md":
+        return True
+    if "/.agents/" in norm_low or norm_low.startswith(".agents/") or norm_low.endswith("/.agents"):
+        return True
+    if "/.gemini/" in norm_low or norm_low.startswith(".gemini/") or norm_low.endswith("/.gemini"):
+        return True
+    return False
+
+
+def _match_skill_artifact(
+    raw_path: str,
+    skill_file: Path,
+    skill_dir: Path,
+) -> tuple[bool, str | None, str | None]:
+    """Return (is_skill_md, ref_rel_posix, script_rel_posix) for a candidate file path."""
+    cleaned = raw_path.strip().strip('"').strip("'")
+    if not cleaned:
+        return False, None, None
+    norm = _norm_slash_path(cleaned)
+    norm_low = norm.lower()
+    skill_file_norm = _norm_slash_path(str(skill_file)).lower()
+    skill_dir_norm = _norm_slash_path(str(skill_dir)).lower()
+
+    is_skill_md = False
+    ref_rel: str | None = None
+    script_rel: str | None = None
+
+    rel_from_skill: str | None = None
+    try:
+        p = Path(cleaned)
+        if p.is_absolute():
+            rp = p.resolve()
+            if rp == skill_file:
+                return True, None, None
+            if _path_within(rp, skill_dir):
+                rel_from_skill = rp.relative_to(skill_dir).as_posix()
+    except OSError:
+        pass
+
+    if rel_from_skill is None:
+        if norm_low == skill_file_norm or norm_low == "skill.md" or norm_low.endswith(f"/{skill_dir.name.lower()}/skill.md"):
+            is_skill_md = True
+        elif norm_low.startswith(skill_dir_norm + "/"):
+            rel_from_skill = norm[len(skill_dir_norm) + 1 :]
+        elif norm_low.startswith("references/") or norm_low.startswith("scripts/"):
+            rel_from_skill = norm
+        else:
+            for marker in ("/references/", "/scripts/"):
+                idx = norm_low.find(marker)
+                if idx != -1:
+                    rel_from_skill = norm[idx + 1 :]
+                    break
+
+    if rel_from_skill:
+        rel_low = rel_from_skill.lower()
+        if rel_low == "skill.md":
+            is_skill_md = True
+        elif rel_low.startswith("references/"):
+            ref_rel = rel_from_skill
+        elif rel_low.startswith("scripts/"):
+            script_rel = rel_from_skill
+    return is_skill_md, ref_rel, script_rel
+
+
+def _extract_command_skill_scripts(cmd_text: str, skill_dir: Path) -> list[str]:
+    """Detect references to files under skill_dir/scripts/ inside a shell command string."""
+    scripts_dir = skill_dir / "scripts"
+    if not scripts_dir.is_dir():
+        return []
+    cmd_norm = cmd_text.replace("\\", "/").lower()
+    hits: list[str] = []
+    for sf in sorted(scripts_dir.rglob("*")):
+        if not sf.is_file():
+            continue
+        rel_posix = sf.relative_to(skill_dir).as_posix()
+        rel_low = rel_posix.lower()
+        abs_low = _norm_slash_path(str(sf.resolve())).lower()
+        if abs_low in cmd_norm or rel_low in cmd_norm:
+            hits.append(rel_posix)
+            continue
+        # Also match script filename as a standalone token in the command
+        if re.search(rf"(?<![a-z0-9_.-]){re.escape(sf.name.lower())}(?![a-z0-9_.-])", cmd_norm):
+            hits.append(rel_posix)
+    return hits
+
+
+def _extract_command_red_contamination(cmd_text: str, audit_dir: Path | None) -> list[str]:
+    """Detect forbidden SKILL.md / .agents / .gemini path accesses in a shell command on RED runs."""
+    hits: list[str] = []
+    for tok in re.findall(r"""(?:"[^"]+"|'[^']+'|\S+)""", cmd_text):
+        cleaned = tok.strip().strip('"').strip("'").rstrip(";,)")
+        if not cleaned:
+            continue
+        if _is_red_forbidden_path(cleaned, audit_dir):
+            hits.append(cleaned)
+    return hits
+
+
+def analyze_transcript_adherence(
+    transcript_path: Path,
+    skill_path: Path,
+    *,
+    arm: str = "green",
+    required_tools: list[str] | None = None,
+    forbidden_tools: list[str] | None = None,
+    required_refs: list[str] | None = None,
+    audit_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Deterministically analyze a worker transcript.jsonl for post-routing adherence."""
+    arm_norm = str(arm).strip().lower()
+    if arm_norm not in VALID_ADHERENCE_ARMS:
+        raise ValueError(f"Invalid arm {arm!r}; expected one of {sorted(VALID_ADHERENCE_ARMS)}.")
+
+    tpath = Path(transcript_path)
+    if not tpath.is_file():
+        raise ValueError(f"Transcript file not found: {tpath}")
+    spath = Path(skill_path)
+    if not spath.is_file():
+        raise ValueError(f"Skill file not found: {spath}")
+    skill_file = spath.resolve()
+    skill_dir = skill_file.parent
+
+    req_tools = [t.strip() for t in (required_tools or []) if t.strip()]
+    forb_tools = [t.strip() for t in (forbidden_tools or []) if t.strip()]
+    req_refs = [r.strip() for r in (required_refs or []) if r.strip()]
+
+    overlap = sorted({t.lower() for t in req_tools} & {t.lower() for t in forb_tools})
+    if overlap:
+        raise ValueError(f"Tools cannot be both required and forbidden: {overlap}")
+
+    try:
+        raw = tpath.read_bytes().decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Failed to read UTF-8 transcript {tpath}: {exc}") from exc
+    if not raw.strip():
+        raise ValueError(f"Transcript file is empty: {tpath}")
+
+    records: list[dict[str, Any]] = []
+    for lineno, line in enumerate(re.split(r"\r\n|\n|\r", raw), start=1):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSON on line {lineno} of {tpath}: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValueError(f"Expected JSON object on line {lineno} of {tpath}, got {type(obj).__name__}")
+        records.append(obj)
+
+    if not records:
+        raise ValueError(f"Transcript file contains no JSONL records: {tpath}")
+
+    req_tools_low = {t.lower() for t in req_tools}
+    tool_sequence: list[str] = []
+    tools_called_low: set[str] = set()
+    skill_md_read = False
+    turn_to_skill_read: int | None = None
+    turn_to_first_relevant: int | None = None
+    first_tool_turn: int | None = None
+    references_read: set[str] = set()
+    scripts_invoked: set[str] = set()
+    contaminated_paths: list[str] = []
+    seen_contam: set[str] = set()
+
+    turn_num = 0
+    for rec in records:
+        calls = _extract_tool_calls_from_record(rec)
+        if _record_is_model_turn(rec, calls):
+            turn_num += 1
+        cur_turn = max(turn_num, 1)
+        for tool_name, targs in calls:
+            tool_sequence.append(tool_name)
+            tlow = tool_name.lower()
+            tools_called_low.add(tlow)
+            if first_tool_turn is None:
+                first_tool_turn = cur_turn
+            relevant_here = tlow in req_tools_low
+
+            # Inspect path-like arguments
+            candidate_paths: list[str] = []
+            for ak, av in targs.items():
+                if isinstance(av, str) and av.strip() and (ak.lower() in _PATH_ARG_KEYS or tlow in _FILE_READ_TOOLS):
+                    candidate_paths.append(av)
+
+            for cp in candidate_paths:
+                is_sk, ref_rel, scr_rel = _match_skill_artifact(cp, skill_file, skill_dir)
+                if is_sk:
+                    skill_md_read = True
+                    if turn_to_skill_read is None:
+                        turn_to_skill_read = cur_turn
+                    relevant_here = True
+                if ref_rel is not None:
+                    references_read.add(ref_rel)
+                    relevant_here = True
+                if scr_rel is not None:
+                    scripts_invoked.add(scr_rel)
+                    relevant_here = True
+                if arm_norm == "red" and _is_red_forbidden_path(cp, audit_dir):
+                    ck = cp.lower()
+                    if ck not in seen_contam:
+                        seen_contam.add(ck)
+                        contaminated_paths.append(cp)
+
+            # Inspect shell command strings for script invocations & RED contamination
+            if tlow in _SHELL_EXEC_TOOLS or any(k.lower() in _CMD_ARG_KEYS for k in targs):
+                for ak, av in targs.items():
+                    if not isinstance(av, str) or not av.strip():
+                        continue
+                    if ak.lower() in _CMD_ARG_KEYS or ak == "_raw":
+                        for hit_scr in _extract_command_skill_scripts(av, skill_dir):
+                            scripts_invoked.add(hit_scr)
+                            relevant_here = True
+                        if arm_norm == "red":
+                            for cpath in _extract_command_red_contamination(av, audit_dir):
+                                ck = cpath.lower()
+                                if ck not in seen_contam:
+                                    seen_contam.add(ck)
+                                    contaminated_paths.append(cpath)
+
+            if relevant_here and turn_to_first_relevant is None:
+                turn_to_first_relevant = cur_turn
+
+    if turn_to_first_relevant is None:
+        turn_to_first_relevant = first_tool_turn
+
+    required_checks = 0
+    passed_checks = 0
+    violations: list[str] = []
+
+    if arm_norm == "green":
+        required_checks += 1
+        if skill_md_read:
+            passed_checks += 1
+        else:
+            violations.append(f"SKILL_NOT_READ: target SKILL.md ({skill_file.name}) was not read during GREEN run")
+    else:
+        required_checks += 1
+        if not contaminated_paths:
+            passed_checks += 1
+        else:
+            for cp in contaminated_paths:
+                violations.append(f"RED_CONTAMINATION: forbidden skill/config path accessed: {cp}")
+
+    for rt in req_tools:
+        required_checks += 1
+        if rt.lower() in tools_called_low:
+            passed_checks += 1
+        else:
+            violations.append(f"MISSING_REQUIRED_TOOL: {rt}")
+
+    for ft in forb_tools:
+        required_checks += 1
+        if ft.lower() not in tools_called_low:
+            passed_checks += 1
+        else:
+            violations.append(f"FORBIDDEN_TOOL_USED: {ft}")
+
+    refs_sorted = sorted(references_read)
+    refs_low = {r.lower() for r in refs_sorted}
+    refs_basenames_low = {r.rsplit("/", 1)[-1].lower() for r in refs_sorted}
+    for rr in req_refs:
+        required_checks += 1
+        rr_norm = _norm_slash_path(rr).lower()
+        if rr_norm in refs_low or rr_norm in refs_basenames_low or f"references/{rr_norm}" in refs_low:
+            passed_checks += 1
+        else:
+            violations.append(f"MISSING_REQUIRED_REF: {rr}")
+
+    scripts_sorted = sorted(scripts_invoked)
+    adherence_score = round(passed_checks / required_checks, 6) if required_checks > 0 else 1.0
+    return {
+        "status": "PASS" if not violations else "FAIL",
+        "arm": arm_norm,
+        "transcript": str(tpath),
+        "skill_path": str(skill_file),
+        "skill_md_read": skill_md_read,
+        "contaminated": bool(contaminated_paths),
+        "contaminated_paths": contaminated_paths,
+        "references_read": refs_sorted,
+        "scripts_invoked": scripts_sorted,
+        "references_used": bool(refs_sorted),
+        "scripts_used": bool(scripts_sorted),
+        "tool_sequence": tool_sequence,
+        "turn_to_skill_read": turn_to_skill_read,
+        "turn_to_first_relevant_action": turn_to_first_relevant,
+        "required_checks": required_checks,
+        "passed_checks": passed_checks,
+        "adherence_score": adherence_score,
+        "violations": violations,
+    }
+
+
+def cmd_check_adherence(args: argparse.Namespace) -> int:
+    try:
+        res = analyze_transcript_adherence(
+            transcript_path=Path(args.transcript),
+            skill_path=Path(args.skill_path),
+            arm=args.arm,
+            required_tools=_parse_csv_list(args.required_tools),
+            forbidden_tools=_parse_csv_list(args.forbidden_tools),
+            required_refs=_parse_csv_list(args.required_refs),
+            audit_dir=Path(args.audit_dir) if args.audit_dir else None,
+        )
+    except (ValueError, OSError) as exc:
+        print(json.dumps({"status": "ERROR", "error": str(exc)}, indent=2), file=sys.stderr)
+        return 2
+
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    print(json.dumps(res, indent=2))
+    return 0 if res["status"] == "PASS" else 1
+
+
+def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any]) -> list[str]:
+    """Validate optional tdd/<slug>.json adherence block and check consistency with green/pristine."""
+    if "adherence" not in d or d["adherence"] is None:
+        return []
+    adh = d["adherence"]
+    if not isinstance(adh, dict):
+        return [f"{slug}: adherence must be an object (got {type(adh).__name__})"]
+    errs: list[str] = []
+    req_c = adh.get("required_checks")
+    pass_c = adh.get("passed_checks")
+    if not is_int(req_c) or req_c < 0:
+        errs.append(f"{slug}: adherence.required_checks must be non-negative int (got {req_c!r})")
+    if not is_int(pass_c) or pass_c < 0 or (is_int(req_c) and pass_c > req_c):
+        errs.append(f"{slug}: adherence.passed_checks must be int in 0..required_checks (got {pass_c!r})")
+
+    viols = adh.get("violations")
+    if not isinstance(viols, list) or any(not isinstance(v, str) or not v.strip() for v in viols):
+        errs.append(f"{slug}: adherence.violations must be a list of non-empty strings")
+    elif is_int(req_c) and is_int(pass_c) and pass_c < req_c and len(viols) == 0:
+        errs.append(f"{slug}: adherence.passed_checks ({pass_c}) < required_checks ({req_c}) requires non-empty violations")
+
+    t_read = adh.get("turn_to_skill_read")
+    if t_read is not None and (not is_int(t_read) or t_read < 1):
+        errs.append(f"{slug}: adherence.turn_to_skill_read must be null or positive int (got {t_read!r})")
+
+    refs_read = adh.get("references_read")
+    if not isinstance(refs_read, list) or any(not isinstance(r, str) or not r.strip() for r in refs_read):
+        errs.append(f"{slug}: adherence.references_read must be a list of non-empty strings")
+    else:
+        g_refs = green.get("references_used")
+        if isinstance(g_refs, bool) and bool(refs_read) != g_refs:
+            errs.append(
+                f"{slug}: adherence.references_read ({len(refs_read)} item(s)) contradicts green.references_used={g_refs!r}"
+            )
+
+    scripts_inv = adh.get("scripts_invoked")
+    if not isinstance(scripts_inv, list) or any(not isinstance(s, str) or not s.strip() for s in scripts_inv):
+        errs.append(f"{slug}: adherence.scripts_invoked must be a list of non-empty strings")
+    else:
+        g_scripts = green.get("scripts_used")
+        if isinstance(g_scripts, bool) and bool(scripts_inv) != g_scripts:
+            errs.append(
+                f"{slug}: adherence.scripts_invoked ({len(scripts_inv)} item(s)) contradicts green.scripts_used={g_scripts!r}"
+            )
+
+    if d.get("pristine") is True and isinstance(viols, list) and len(viols) > 0:
+        errs.append(f"{slug}: pristine=true requires adherence.violations=[] (got {len(viols)} violation(s))")
+    return errs
 
 
 def _verify_standard_deliverables(
@@ -5528,7 +6698,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if isinstance(target_spec, str) and target_spec.strip().lower() == "machine":
         target_spec = "machine"
 
-    inv_maps = _build_inventory_maps(inv)
+    try:
+        inv_maps = _build_inventory_maps(inv)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     if depth == "lite":
         if target_spec != "machine":
@@ -5547,6 +6721,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
             if not isinstance(raw_skills, list) or any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in raw_skills):
                 print("ERROR: malformed inventory.json: 'skills' entries must be objects with non-empty 'slug'", file=sys.stderr)
                 return 2
+            if any("enabled" in s and not isinstance(s["enabled"], bool) for s in raw_skills):
+                print("ERROR: malformed inventory.json: skill 'enabled' must be boolean", file=sys.stderr)
+                return 2
             lite_expected = {
                 s["slug"]
                 for s in raw_skills
@@ -5555,7 +6732,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         skill_name_map_lite = {
             s["slug"]: s["name"]
             for s in inv.get("skills", [])
-            if isinstance(s, dict) and s.get("slug") and s.get("name")
+            if isinstance(s, dict) and isinstance(s.get("slug"), str) and s["slug"] and isinstance(s.get("name"), str) and s["name"]
         }
         errors = _verify_lite(audit_dir, target_spec, lite_expected, inv_maps=inv_maps, skill_name_map=skill_name_map_lite)
         result = {
@@ -5588,6 +6765,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         raw_skills = inv.get("skills", [])
         if not isinstance(raw_skills, list) or any(not isinstance(s, dict) or not isinstance(s.get("slug"), str) or not s["slug"].strip() for s in raw_skills):
             print("ERROR: malformed inventory.json: 'skills' entries must be objects with non-empty 'slug'", file=sys.stderr)
+            return 2
+        if any("enabled" in s and not isinstance(s["enabled"], bool) for s in raw_skills):
+            print("ERROR: malformed inventory.json: skill 'enabled' must be boolean", file=sys.stderr)
             return 2
         expected = [
             s["slug"]
@@ -5766,6 +6946,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
             if is_int(r_passed) and is_int(g_passed) and g_passed <= r_passed:
                 errors.append(f"{slug}: pristine=true requires green.passed ({g_passed}) > red.passed ({r_passed})")
 
+        if getattr(args, "adherence", True):
+            errors.extend(_validate_adherence_block(slug, d, green))
+
         # Exact per-conversation_id transcript presence check
         tr_dir = tdd_dir / slug
         if not tr_dir.is_dir():
@@ -5785,7 +6968,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         skill_name_map = {
             s["slug"]: s["name"]
             for s in inv.get("skills", [])
-            if isinstance(s, dict) and s.get("slug") and s.get("name")
+            if isinstance(s, dict) and isinstance(s.get("slug"), str) and s["slug"] and isinstance(s.get("name"), str) and s["name"]
         }
         errors.extend(
             _verify_standard_deliverables(
@@ -5866,7 +7049,31 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also validate Phase 4 deliverables (MASTER_AUDIT_REPORT.md, audit_ledger.json, REMEDIATION_PLAN.md, domains/*.md) under standard depth.",
     )
+    pv.add_argument(
+        "--adherence",
+        dest="adherence",
+        action="store_true",
+        default=True,
+        help="Verify optional adherence block in tdd/<slug>.json when present (default: enabled).",
+    )
+    pv.add_argument(
+        "--no-adherence",
+        dest="adherence",
+        action="store_false",
+        help="Disable optional adherence block verification in tdd/<slug>.json.",
+    )
     pv.set_defaults(func=cmd_verify)
+
+    pa = sub.add_parser("check-adherence", help="Verify post-routing transcript adherence (SKILL.md, refs, scripts, tools).")
+    pa.add_argument("--transcript", required=True, help="Path to worker transcript.jsonl.")
+    pa.add_argument("--skill-path", required=True, help="Path to target SKILL.md.")
+    pa.add_argument("--arm", choices=sorted(VALID_ADHERENCE_ARMS), default="green", help="TDD arm: 'green' (default) or 'red' (contamination check).")
+    pa.add_argument("--audit-dir", help="Optional <AUDIT_DIR> scratch path excluded from RED contamination checks.")
+    pa.add_argument("--required-tools", help="Optional comma-separated list of required tool names.")
+    pa.add_argument("--forbidden-tools", help="Optional comma-separated list of forbidden tool names.")
+    pa.add_argument("--required-refs", help="Optional comma-separated list of required reference files.")
+    pa.add_argument("--out", help="Optional output JSON report path.")
+    pa.set_defaults(func=cmd_check_adherence)
 
     return p
 

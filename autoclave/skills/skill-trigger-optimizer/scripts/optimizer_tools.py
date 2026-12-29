@@ -207,6 +207,13 @@ def strip_negative_clauses(text: str) -> str:
                 out.append(f" ({kept}) " if kept else " ")
                 i = j
                 continue
+            if depth != 0 and _NEG_PHRASE_RE.search(text[i:j]):
+                inner = text[i + 1 : j]
+                kept = re.sub(r"(?i)(?:^|\s+)(?:not\s+for|do\s+not\s+use|don['’]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b[^;.]*", " ", inner)
+                kept = _INSTEAD_TAIL_RE.sub(" ", kept).strip(" ;,.-—")
+                out.append(f" ({kept}" if kept else " ")
+                i = j
+                continue
         out.append(text[i])
         i += 1
     cleaned = "".join(out)
@@ -470,11 +477,19 @@ def render_catalog_for_rep(
     rep_index: int,
 ) -> list[dict[str, Any]]:
     """Render catalog for a given rep: rep 1 alphabetical; rep >= 2 paired deterministic shuffle."""
-    if overrides:
-        known_keys = {entry["slug"] for entry in catalog} | {entry["name"] for entry in catalog}
-        unknown = sorted(k for k in overrides if k not in known_keys)
-        if unknown:
-            raise ValueError(f"Unknown override key(s) not found in catalog: {unknown}")
+    if overrides is not None:
+        if not isinstance(overrides, dict):
+            raise ValueError("overrides must be a JSON object mapping slug/name to description string.")
+        for ok, ov in overrides.items():
+            if not isinstance(ov, str):
+                raise ValueError(f"Override value for {ok!r} must be a string (got {type(ov).__name__}).")
+        if overrides:
+            known_keys = {entry["slug"] for entry in catalog} | {entry["name"] for entry in catalog}
+            unknown = sorted(k for k in overrides if k not in known_keys)
+            if unknown:
+                raise ValueError(f"Unknown override key(s) not found in catalog: {unknown}")
+    else:
+        overrides = {}
     items: list[dict[str, Any]] = []
     for entry in catalog:
         slug = entry["slug"]
@@ -521,7 +536,7 @@ def _count_transcript_tool_events(node: Any) -> int:
             if kl == "tool":
                 if isinstance(v, list) and v:
                     count += len(v)
-                elif (isinstance(v, str) and v.strip()) or (isinstance(v, dict) and bool(v)):
+                elif v is True or (isinstance(v, str) and v.strip()) or (isinstance(v, dict) and bool(v)):
                     count += 1
             elif kl in (
                 "tool_name", "toolname", "tool_use_id", "tooluseid",
@@ -535,11 +550,14 @@ def _count_transcript_tool_events(node: Any) -> int:
                 "tool_calls", "toolcalls", "function_calls", "functioncalls",
                 "tool_results", "toolresults", "tool_outputs", "tooloutputs",
                 "function_responses", "functionresponses", "tool_uses", "tooluses",
+                "tool_invocations", "toolinvocations", "mcp_calls", "mcpcalls",
+                "mcp_results", "mcpresults",
             ) and v:
                 count += len(v) if isinstance(v, list) else 1
             elif kl in (
                 "tool_call", "toolcall", "tool_use", "tooluse", "tool_result", "toolresult",
-                "tool_request", "toolrequest", "functioncall", "function_call",
+                "tool_request", "toolrequest", "tool_invocation", "toolinvocation",
+                "functioncall", "function_call",
                 "functionresponse", "function_response", "function_result", "functionresult",
                 "mcp_call", "mcpcall", "mcp_result", "mcpresult",
             ) and v:
@@ -586,11 +604,40 @@ def _norm_route(val: Any) -> str:
     return s if s else "NONE"
 
 
+def _parse_csv_skills(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+
+def _validate_skill_str_list(val: Any, label: str) -> list[str]:
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise ValueError(f"{label} must be a list of strings (got {type(val).__name__}).")
+    out: list[str] = []
+    for item in val:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{label} must contain only non-empty strings (got {item!r}).")
+        out.append(item.strip())
+    return out
+
+
+def _as_finite_float(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        raise ValueError(f"Invalid numeric {label}: {val!r}.")
+    return float(val)
+
+
 def score_batch(
     mode: str,
     target_names: list[str],
     queries: list[dict[str, Any]],
     results: list[dict[str, Any]],
+    *,
+    max_turns: int = 3,
+    acceptable_skills: list[str] | None = None,
+    trajectory_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Score a batch of routing results without ever coercing ERROR into a passing negative."""
     if mode not in ("single", "pair"):
@@ -599,13 +646,24 @@ def score_batch(
         raise ValueError("target_names must be non-empty.")
     if not queries:
         raise ValueError("queries must be non-empty.")
+    if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
+        raise ValueError(f"max_turns must be a positive integer (got {max_turns!r}).")
+    base_acceptable = _validate_skill_str_list(acceptable_skills, "acceptable_skills")
+
+    has_any_trajectory = any(isinstance(r, dict) and r.get("trajectory") is not None for r in results)
+    use_traj = has_any_trajectory if trajectory_enabled is None else bool(trajectory_enabled)
+
     target_set = {t.lower() for t in target_names}
     by_qid: dict[str, list[dict[str, Any]]] = {}
     for q in queries:
         qid = q.get("id")
         if not qid or qid in by_qid:
             raise ValueError(f"Duplicate or missing query id in eval_set: {qid!r}")
+        if "acceptable_skills" in q and q["acceptable_skills"] is not None:
+            _validate_skill_str_list(q["acceptable_skills"], f"query {qid!r} acceptable_skills")
         by_qid[qid] = []
+    if not isinstance(results, list) or any(not isinstance(r, dict) for r in results):
+        raise ValueError("results must be a list of JSON objects.")
     for r in results:
         qid = r.get("query_id")
         if qid not in by_qid:
@@ -621,6 +679,12 @@ def score_batch(
     run_fp_count = 0
     per_query: list[dict[str, Any]] = []
 
+    ep_sum = 0.0
+    reach_sum = 0.0
+    mrr_sum = 0.0
+    pos_run_total = 0
+    redundancy_sum = 0.0
+
     for q in queries:
         qid = q["id"]
         q_runs = by_qid.get(qid, [])
@@ -632,6 +696,10 @@ def score_batch(
                 raise ValueError(
                     f"Query {qid!r} must have boolean 'should_trigger' when 'expected' is omitted (got {st!r})."
                 )
+            if mode == "pair" and st:
+                raise ValueError(
+                    f"Query {qid!r} in pair mode with should_trigger=True must specify explicit 'expected' target."
+                )
             expected = target_names[0] if st else "NONE"
         exp_lower = expected.lower()
         if exp_lower != "none" and exp_lower not in target_set:
@@ -639,11 +707,20 @@ def score_batch(
                 f"Query {qid!r} has invalid expected={expected!r}; must be 'NONE' or one of {target_names}."
             )
         is_positive = exp_lower in target_set
+        q_acc_list = base_acceptable + _validate_skill_str_list(q.get("acceptable_skills"), f"query {qid!r} acceptable_skills")
+        q_acc_set = {s.lower() for s in q_acc_list}
+        overlap_acc = sorted(q_acc_set & target_set)
+        if overlap_acc:
+            raise ValueError(f"Query {qid!r} acceptable_skills must not contain target skill(s): {overlap_acc}")
 
         q_errors = 0
         q_valid = 0
         q_correct_runs = 0
         q_fp_runs = 0
+        q_ep_sum = 0.0
+        q_reach_sum = 0.0
+        q_mrr_sum = 0.0
+        q_red_sum = 0.0
         seen_reps: set[Any] = set()
         if not q_runs:
             q_errors += 1
@@ -660,7 +737,7 @@ def score_batch(
                 rep_s = str(rep_id).strip()
                 if not rep_s:
                     rep_key = None
-                elif rep_s.isdigit():
+                elif rep_s.isascii() and rep_s.isdigit():
                     rep_key = str(int(rep_s))
                 else:
                     rep_key = rep_s
@@ -674,14 +751,39 @@ def score_batch(
                 q_errors += 1
                 error_count += 1
                 continue
+
+            has_traj_field = "trajectory" in r and r["trajectory"] is not None
+            raw_traj: list[str] | None = None
+            if has_traj_field:
+                rt = r["trajectory"]
+                if not isinstance(rt, list) or any(not isinstance(x, str) or not x.strip() for x in rt):
+                    q_errors += 1
+                    error_count += 1
+                    continue
+                raw_traj = [x.strip() for x in rt]
+
             raw_route = r.get("routed_to")
-            if not isinstance(raw_route, str) or not raw_route.strip():
+            if raw_route is None and (trajectory_enabled is not False) and raw_traj is not None:
+                bounded_tmp = raw_traj[:max_turns]
+                filt_tmp = [s for s in bounded_tmp if s.lower() not in q_acc_set and s.lower() != "none"]
+                routed = filt_tmp[0] if filt_tmp else "NONE"
+            elif isinstance(raw_route, str) and raw_route.strip():
+                routed = _norm_route(raw_route)
+                if trajectory_enabled is not False and raw_traj is not None:
+                    bounded_chk = raw_traj[:max_turns]
+                    filt_chk = [s.lower() for s in bounded_chk if s.lower() not in q_acc_set and s.lower() != "none"]
+                    traj_hit_target = any(s in target_set for s in filt_chk)
+                    if (routed.lower() == "none" and traj_hit_target) or (routed.lower() in target_set and not traj_hit_target):
+                        q_errors += 1
+                        error_count += 1
+                        continue
+            else:
                 q_errors += 1
                 error_count += 1
                 continue
+
             q_valid += 1
             run_total += 1
-            routed = _norm_route(raw_route)
             r_lower = routed.lower()
 
             if is_positive:
@@ -699,6 +801,30 @@ def score_batch(
                 else:
                     q_correct_runs += 1
                     run_correct += 1
+
+            if use_traj:
+                seq_src = raw_traj if raw_traj is not None else ([] if r_lower == "none" else [routed])
+                bounded = seq_src[:max_turns]
+                filtered_seq = [s for s in bounded if s.lower() not in q_acc_set and s.lower() != "none"]
+                if is_positive:
+                    ep_val = 1.0 if (filtered_seq and filtered_seq[0].lower() == exp_lower) else 0.0
+                    hit_idx = next((idx for idx, s in enumerate(filtered_seq, start=1) if s.lower() == exp_lower), None)
+                    reach_val = 1.0 if hit_idx is not None else 0.0
+                    mrr_val = (1.0 / hit_idx) if hit_idx is not None else 0.0
+                    red_val = float(max(0, len(filtered_seq) - 1))
+                    pos_run_total += 1
+                    mrr_sum += mrr_val
+                    q_mrr_sum += mrr_val
+                else:
+                    ep_val = 1.0 if (not filtered_seq or filtered_seq[0].lower() not in target_set) else 0.0
+                    reach_val = 1.0 if all(s.lower() not in target_set for s in filtered_seq) else 0.0
+                    red_val = float(len(filtered_seq))
+                ep_sum += ep_val
+                reach_sum += reach_val
+                redundancy_sum += red_val
+                q_ep_sum += ep_val
+                q_reach_sum += reach_val
+                q_red_sum += red_val
 
         if q_valid == 0:
             passed = False
@@ -719,19 +845,23 @@ def score_batch(
 
         if passed:
             query_passed += 1
-        per_query.append(
-            {
-                "query_id": qid,
-                "expected": expected,
-                "valid_runs": q_valid,
-                "correct_runs": q_correct_runs,
-                "fp_runs": q_fp_runs,
-                "errors": q_errors,
-                "passed": passed,
-            }
-        )
+        pq_entry: dict[str, Any] = {
+            "query_id": qid,
+            "expected": expected,
+            "valid_runs": q_valid,
+            "correct_runs": q_correct_runs,
+            "fp_runs": q_fp_runs,
+            "errors": q_errors,
+            "passed": passed,
+        }
+        if use_traj:
+            pq_entry["entrypoint_accuracy"] = round(q_ep_sum / q_valid, 6) if q_valid > 0 else 0.0
+            pq_entry["trajectory_reachability"] = round(q_reach_sum / q_valid, 6) if q_valid > 0 else 0.0
+            pq_entry["step_mrr"] = (round(q_mrr_sum / q_valid, 6) if q_valid > 0 else 0.0) if is_positive else None
+            pq_entry["skill_redundancy"] = round(q_red_sum / q_valid, 6) if q_valid > 0 else 0.0
+        per_query.append(pq_entry)
 
-    return {
+    out: dict[str, Any] = {
         "mode": mode,
         "query_passed": query_passed,
         "query_total": len(queries),
@@ -744,47 +874,107 @@ def score_batch(
         "fail_fast": error_count > 1,
         "per_query": per_query,
     }
+    if use_traj:
+        out["max_turns"] = max_turns
+        out["entrypoint_accuracy"] = round(ep_sum / run_total, 6) if run_total > 0 else 0.0
+        out["trajectory_reachability"] = round(reach_sum / run_total, 6) if run_total > 0 else 0.0
+        out["step_mrr"] = round(mrr_sum / pos_run_total, 6) if pos_run_total > 0 else 0.0
+        out["skill_redundancy"] = round(redundancy_sum / run_total, 6) if run_total > 0 else 0.0
+    return out
 
 
-def select_train_finalist(candidates: list[dict[str, Any]]) -> dict[str, Any]:
-    """Select 1 train finalist by (error_count > 0 ASC, fp_count ASC, run_fp_count ASC, passed DESC, total_desc_len ASC)."""
+def _strict_nonneg_int(val: Any, field: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"Invalid {field}: expected non-negative integer (got {val!r})")
+    return val
+
+
+def select_train_finalist(
+    candidates: list[dict[str, Any]],
+    *,
+    use_trajectory: bool = False,
+) -> dict[str, Any]:
+    """Select 1 train finalist by (error_count > 0 ASC, fp_count ASC, run_fp_count ASC, passed DESC, [trajectory_reachability DESC, step_mrr DESC], total_desc_len ASC)."""
     if not candidates:
         raise ValueError("Cannot select finalist from empty candidate list.")
     seen_modes: set[str] = set()
+    missing_mode = 0
+    seen_denoms: dict[str, set[int]] = {"query_total": set(), "run_total": set()}
+    missing_denoms: dict[str, int] = {"query_total": 0, "run_total": 0}
     for c in candidates:
-        ec = c.get("error_count", 0)
-        if isinstance(ec, bool) or int(ec) < 0:
-            raise ValueError(f"Invalid negative/boolean error_count in candidate: {ec!r}")
+        _strict_nonneg_int(c.get("error_count", 0), "error_count")
+        if "train_fp_count" not in c and "fp_count" not in c:
+            raise ValueError("Candidate missing required 'fp_count' (or 'train_fp_count').")
+        if "train_passed" not in c and "query_passed" not in c:
+            raise ValueError("Candidate missing required 'query_passed' (or 'train_passed').")
+        fp_val = c["train_fp_count"] if "train_fp_count" in c else c["fp_count"]
+        _strict_nonneg_int(fp_val, "fp_count")
+        _strict_nonneg_int(c.get("run_fp_count", 0), "run_fp_count")
+        passed_val = c["train_passed"] if "train_passed" in c else c["query_passed"]
+        _strict_nonneg_int(passed_val, "passed")
+        _strict_nonneg_int(c["total_desc_len"], "total_desc_len")
+        for dkey in ("query_total", "run_total"):
+            if dkey in c and c[dkey] is not None:
+                dval = _strict_nonneg_int(c[dkey], dkey)
+                if dval <= 0:
+                    raise ValueError(f"Invalid non-positive {dkey} in candidate: {dval}")
+                seen_denoms[dkey].add(dval)
+            else:
+                missing_denoms[dkey] += 1
         if "mode" in c and c["mode"] is not None:
             if c["mode"] not in ("single", "pair"):
                 raise ValueError(f"Invalid mode in candidate: {c['mode']!r}")
             seen_modes.add(c["mode"])
-    if len(seen_modes) > 1:
-        raise ValueError(f"Mismatched candidate modes in train selection: {sorted(seen_modes)}")
-    if all(int(c.get("error_count", 0)) > 0 for c in candidates):
+        else:
+            missing_mode += 1
+        if use_trajectory:
+            if c.get("trajectory_reachability") is None:
+                raise ValueError("Candidate missing required 'trajectory_reachability' with use_trajectory=True.")
+            if c.get("step_mrr") is None:
+                raise ValueError("Candidate missing required 'step_mrr' with use_trajectory=True.")
+            _as_finite_float(c["trajectory_reachability"], "trajectory_reachability")
+            _as_finite_float(c["step_mrr"], "step_mrr")
+    if len(seen_modes) > 1 or (seen_modes and missing_mode > 0):
+        raise ValueError(f"Mismatched or partially missing candidate modes in train selection: {sorted(seen_modes)}")
+    for dkey in ("query_total", "run_total"):
+        if len(seen_denoms[dkey]) > 1 or (seen_denoms[dkey] and missing_denoms[dkey] > 0):
+            raise ValueError(f"Mismatched or partially missing {dkey} in train selection: {sorted(seen_denoms[dkey])}")
+    if all(_strict_nonneg_int(c.get("error_count", 0), "error_count") > 0 for c in candidates):
         raise ValueError("All training candidates have unresolved evaluation errors; cannot select a finalist.")
 
-    def _key(c: dict[str, Any]) -> tuple[bool, int, int, int, int]:
-        has_err = int(c.get("error_count", 0)) > 0
+    def _key(c: dict[str, Any]) -> tuple[Any, ...]:
+        has_err = _strict_nonneg_int(c.get("error_count", 0), "error_count") > 0
         fp = c["train_fp_count"] if "train_fp_count" in c else c["fp_count"]
         run_fp = int(c.get("run_fp_count", 0))
         passed = c["train_passed"] if "train_passed" in c else c["query_passed"]
+        if use_trajectory:
+            reach = float(c.get("trajectory_reachability", 0.0) or 0.0)
+            mrr = float(c.get("step_mrr", 0.0) or 0.0)
+            return (has_err, int(fp), run_fp, -int(passed), -reach, -mrr, int(c["total_desc_len"]))
         return (has_err, int(fp), run_fp, -int(passed), int(c["total_desc_len"]))
 
     return min(candidates, key=_key)
 
 
-def evaluate_holdout_gate(baseline: dict[str, Any], finalist: dict[str, Any]) -> dict[str, Any]:
-    """Confirmatory held-out test gate: 0 FP regression + strictly better binary or continuous accuracy (shorter breaks ties)."""
-    b_ec = baseline.get("error_count", 0)
-    f_ec = finalist.get("error_count", 0)
-    if isinstance(b_ec, bool) or int(b_ec) < 0:
-        return {"accepted": False, "reason": f"Invalid baseline error_count: {b_ec!r}."}
-    if isinstance(f_ec, bool) or int(f_ec) < 0:
-        return {"accepted": False, "reason": f"Invalid finalist error_count: {f_ec!r}."}
-    if int(b_ec) > 0:
+def evaluate_holdout_gate(
+    baseline: dict[str, Any],
+    finalist: dict[str, Any],
+    *,
+    use_trajectory: bool = False,
+) -> dict[str, Any]:
+    """Confirmatory held-out test gate: 0 FP regression + strictly better binary or continuous accuracy (optional trajectory tie-breakers, then shorter)."""
+    try:
+        b_ec = _strict_nonneg_int(baseline.get("error_count", 0), "baseline error_count")
+        f_ec = _strict_nonneg_int(finalist.get("error_count", 0), "finalist error_count")
+        b_fp = _strict_nonneg_int(baseline["fp_count"], "baseline fp_count")
+        f_fp = _strict_nonneg_int(finalist["fp_count"], "finalist fp_count")
+        b_rfp = _strict_nonneg_int(baseline["run_fp_count"], "baseline run_fp_count")
+        f_rfp = _strict_nonneg_int(finalist["run_fp_count"], "finalist run_fp_count")
+    except (KeyError, ValueError) as exc:
+        return {"accepted": False, "reason": str(exc)}
+    if b_ec > 0:
         return {"accepted": False, "reason": "Baseline has unresolved worker errors on held-out test."}
-    if int(f_ec) > 0:
+    if f_ec > 0:
         return {"accepted": False, "reason": "Finalist has unresolved worker errors on held-out test."}
     if "mode" in baseline or "mode" in finalist:
         b_mode, f_mode = baseline.get("mode"), finalist.get("mode")
@@ -802,7 +992,11 @@ def evaluate_holdout_gate(baseline: dict[str, Any], finalist: dict[str, Any]) ->
                 "accepted": False,
                 "reason": f"Denominator key {denom} missing on one side: baseline={baseline.get(denom)} vs finalist={finalist.get(denom)}.",
             }
-        b_denom, f_denom = int(baseline[denom]), int(finalist[denom])
+        try:
+            b_denom = _strict_nonneg_int(baseline[denom], f"baseline {denom}")
+            f_denom = _strict_nonneg_int(finalist[denom], f"finalist {denom}")
+        except ValueError as exc:
+            return {"accepted": False, "reason": str(exc)}
         if b_denom <= 0 or f_denom <= 0:
             return {
                 "accepted": False,
@@ -813,18 +1007,24 @@ def evaluate_holdout_gate(baseline: dict[str, Any], finalist: dict[str, Any]) ->
                 "accepted": False,
                 "reason": f"Denominator mismatch on {denom}: baseline={b_denom} vs finalist={f_denom}.",
             }
-    if int(finalist["fp_count"]) > int(baseline["fp_count"]) or int(finalist["run_fp_count"]) > int(baseline["run_fp_count"]):
+    if f_fp > b_fp or f_rfp > b_rfp:
         return {
             "accepted": False,
             "reason": (
-                f"FP regression blocked: query FP {baseline['fp_count']}->{finalist['fp_count']}, "
-                f"run FP {baseline['run_fp_count']}->{finalist['run_fp_count']}."
+                f"FP regression blocked: query FP {b_fp}->{f_fp}, "
+                f"run FP {b_rfp}->{f_rfp}."
             ),
         }
 
-    f_qp, b_qp = int(finalist["query_passed"]), int(baseline["query_passed"])
-    f_rc, b_rc = int(finalist["run_correct"]), int(baseline["run_correct"])
-    f_len, b_len = int(finalist["total_desc_len"]), int(baseline["total_desc_len"])
+    try:
+        f_qp = _strict_nonneg_int(finalist["query_passed"], "finalist query_passed")
+        b_qp = _strict_nonneg_int(baseline["query_passed"], "baseline query_passed")
+        f_rc = _strict_nonneg_int(finalist["run_correct"], "finalist run_correct")
+        b_rc = _strict_nonneg_int(baseline["run_correct"], "baseline run_correct")
+        f_len = _strict_nonneg_int(finalist["total_desc_len"], "finalist total_desc_len")
+        b_len = _strict_nonneg_int(baseline["total_desc_len"], "baseline total_desc_len")
+    except (KeyError, ValueError) as exc:
+        return {"accepted": False, "reason": str(exc)}
 
     if f_qp > b_qp:
         return {"accepted": True, "reason": f"Higher held-out query pass ({b_qp}->{f_qp}) with 0 FP regression."}
@@ -834,6 +1034,44 @@ def evaluate_holdout_gate(baseline: dict[str, Any], finalist: dict[str, Any]) ->
         return {"accepted": True, "reason": f"Tied query pass ({f_qp}), higher continuous run accuracy ({b_rc}->{f_rc})."}
     if f_rc < b_rc:
         return {"accepted": False, "reason": f"Tied query pass ({f_qp}), lower continuous run accuracy ({b_rc}->{f_rc})."}
+    if f_fp < b_fp:
+        return {"accepted": True, "reason": f"Tied accuracy, lower query FP ({b_fp}->{f_fp})."}
+    if f_rfp < b_rfp:
+        return {"accepted": True, "reason": f"Tied accuracy, lower run FP ({b_rfp}->{f_rfp})."}
+    if use_trajectory:
+        for tkey in ("trajectory_reachability", "step_mrr"):
+            if baseline.get(tkey) is None or finalist.get(tkey) is None:
+                return {
+                    "accepted": False,
+                    "reason": f"Missing {tkey} on baseline or finalist with use_trajectory=True.",
+                }
+        try:
+            f_tr = _as_finite_float(finalist["trajectory_reachability"], "finalist trajectory_reachability")
+            b_tr = _as_finite_float(baseline["trajectory_reachability"], "baseline trajectory_reachability")
+            f_mrr = _as_finite_float(finalist["step_mrr"], "finalist step_mrr")
+            b_mrr = _as_finite_float(baseline["step_mrr"], "baseline step_mrr")
+        except ValueError as exc:
+            return {"accepted": False, "reason": str(exc)}
+        if f_tr > b_tr:
+            return {
+                "accepted": True,
+                "reason": f"Tied accuracy, higher trajectory_reachability ({b_tr}->{f_tr}).",
+            }
+        if f_tr < b_tr:
+            return {
+                "accepted": False,
+                "reason": f"Tied accuracy, lower trajectory_reachability ({b_tr}->{f_tr}).",
+            }
+        if f_mrr > b_mrr:
+            return {
+                "accepted": True,
+                "reason": f"Tied accuracy and reachability, higher step_mrr ({b_mrr}->{f_mrr}).",
+            }
+        if f_mrr < b_mrr:
+            return {
+                "accepted": False,
+                "reason": f"Tied accuracy and reachability, lower step_mrr ({b_mrr}->{f_mrr}).",
+            }
     if f_len < b_len:
         return {"accepted": True, "reason": f"Tied scores, shorter description wins ({b_len}->{f_len} chars)."}
     return {"accepted": False, "reason": "No improvement over baseline on held-out test."}
@@ -858,16 +1096,39 @@ def cmd_score(args: argparse.Namespace) -> int:
     queries = [q for q in eval_data.get("queries", []) if not args.split or q.get("split") == args.split]
     target_entries = eval_data.get("targets", [])
     targets = [t["name"] for t in target_entries]
-    summary = score_batch(eval_data.get("mode", "single"), targets, queries, results)
-    if args.desc_len is not None:
-        total_desc_len = int(args.desc_len)
+    max_turns = args.max_turns if args.max_turns is not None else eval_data.get("max_turns", 3)
+    eval_acc = eval_data.get("acceptable_skills")
+    if eval_acc is not None:
+        eval_acc = _validate_skill_str_list(eval_acc, "eval_set.acceptable_skills")
     else:
-        if overrides:
-            known_targets = {t.get("slug", "") for t in target_entries} | {t.get("name", "") for t in target_entries}
-            known_targets.discard("")
-            unknown_ov = sorted(k for k in overrides if k not in known_targets)
-            if unknown_ov:
-                raise ValueError(f"Unknown override key(s) not matching any target: {unknown_ov}")
+        eval_acc = []
+    acc_skills = eval_acc + _parse_csv_skills(args.acceptable_skills)
+    summary = score_batch(
+        eval_data.get("mode", "single"),
+        targets,
+        queries,
+        results,
+        max_turns=max_turns,
+        acceptable_skills=acc_skills,
+        trajectory_enabled=args.trajectory,
+    )
+    if args.desc_len is not None:
+        total_desc_len = _strict_nonneg_int(args.desc_len, "--desc-len")
+    else:
+        if overrides is not None:
+            if not isinstance(overrides, dict):
+                raise ValueError("overrides must be a JSON object mapping slug/name to description string.")
+            for ok, ov in overrides.items():
+                if not isinstance(ov, str):
+                    raise ValueError(f"Override value for {ok!r} must be a string (got {type(ov).__name__}).")
+            if overrides:
+                known_targets = {t.get("slug", "") for t in target_entries} | {t.get("name", "") for t in target_entries}
+                known_targets.discard("")
+                unknown_ov = sorted(k for k in overrides if k not in known_targets)
+                if unknown_ov:
+                    raise ValueError(f"Unknown override key(s) not matching any target: {unknown_ov}")
+        else:
+            overrides = {}
         total_desc_len = 0
         for t in target_entries:
             desc = overrides.get(t.get("slug", ""), overrides.get(t.get("name", ""), t.get("baseline_description", "")))
@@ -882,17 +1143,18 @@ def cmd_score(args: argparse.Namespace) -> int:
 
 
 def cmd_select(args: argparse.Namespace) -> int:
+    use_traj = bool(getattr(args, "trajectory", False))
     if args.mode == "train":
         if not args.candidates:
             raise ValueError("--candidates is required for --mode train.")
         cands = json.loads(Path(args.candidates).read_text(encoding="utf-8-sig"))
-        print(json.dumps(select_train_finalist(cands), indent=2))
+        print(json.dumps(select_train_finalist(cands, use_trajectory=use_traj), indent=2))
         return 0
     if not args.baseline or not args.finalist:
         raise ValueError("--baseline and --finalist are required for --mode holdout.")
     base = json.loads(Path(args.baseline).read_text(encoding="utf-8-sig"))
     fin = json.loads(Path(args.finalist).read_text(encoding="utf-8-sig"))
-    decision = evaluate_holdout_gate(base, fin)
+    decision = evaluate_holdout_gate(base, fin, use_trajectory=use_traj)
     print(json.dumps(decision, indent=2))
     return 0 if decision["accepted"] else 1
 
@@ -915,7 +1177,7 @@ def _format_yaml_description_lines(new_desc: str, eol: str) -> list[str]:
         or "#" in cleaned
         or '"' in cleaned
         or "'" in cleaned
-        or cleaned.startswith(("-", "?", ":", "[", "{", ">", "|", "*", "&", "!", "%", "@", "`"))
+        or cleaned.startswith(("-", "?", ":", "[", "]", "{", "}", ",", ">", "|", "*", "&", "!", "%", "@", "`"))
     )
     if not needs_block:
         return [f"description: {cleaned}{eol}"]
@@ -939,8 +1201,10 @@ def replace_frontmatter_description(
     """Line-by-line indentation state machine to replace YAML frontmatter description safely."""
     if not isinstance(new_desc, str) or not new_desc.strip():
         raise ValueError("Replacement description cannot be empty.")
-    if any(ch in new_desc.strip() for ch in _LINE_BREAK_CHARS):
+    if any(ch in new_desc for ch in _LINE_BREAK_CHARS):
         raise ValueError("Replacement description must be a single logical string without embedded line breaks.")
+    if "\x00" in new_desc:
+        raise ValueError("Replacement description must not contain NUL bytes.")
     if audit_mod is None:
         audit_mod = load_audit_tools()
 
@@ -953,7 +1217,7 @@ def replace_frontmatter_description(
             if unclosed:
                 raise ValueError("Missing closing YAML frontmatter delimiter '---' or '...'.")
             raise ValueError("Missing opening YAML frontmatter delimiter '---'.")
-        fm_block_lines = re.findall(r"[^\n]*\n|[^\n]+", body_text[:fm_len])
+        fm_block_lines = re.findall(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+", body_text[:fm_len])
         opening_line = fm_block_lines[0]
         closing_line = fm_block_lines[-1]
         fm_lines = fm_block_lines[1:-1]
@@ -973,19 +1237,22 @@ def replace_frontmatter_description(
         closing_line = lines[closing_idx]
         fm_lines = lines[1:closing_idx]
         tail_text = "".join(lines[closing_idx + 1 :])
-    eol = "\r\n" if opening_line.endswith("\r\n") else "\n"
+    eol = "\r\n" if opening_line.endswith("\r\n") else ("\r" if opening_line.endswith("\r") else "\n")
     new_fm: list[str] = []
     i = 0
     replaced = False
     in_quote: str | None = None
     flow_depth = 0
+    flow_can_quote = True
     while i < len(fm_lines):
         line = fm_lines[i]
         line_noeol = line.rstrip("\r\n")
         if in_quote is not None or flow_depth > 0:
             if hasattr(audit_mod, "_advance_yaml_flow_and_quote_state"):
                 if flow_depth > 0:
-                    in_quote, flow_depth = audit_mod._advance_yaml_flow_and_quote_state(line_noeol, in_quote, flow_depth, 0)
+                    in_quote, flow_depth, flow_can_quote = audit_mod._advance_yaml_flow_and_quote_state(
+                        line_noeol, in_quote, flow_depth, 0, flow_can_quote
+                    )
                 else:
                     in_quote = audit_mod._advance_yaml_quote_state(line_noeol, in_quote, 0)
             new_fm.append(line)
@@ -1031,7 +1298,7 @@ def replace_frontmatter_description(
                 if vr_other.startswith(('"', "'")):
                     in_quote = audit_mod._advance_yaml_quote_state(vr_other, vr_other[0], 1)
                 elif vr_other.startswith(("{", "[")):
-                    in_quote, flow_depth = audit_mod._advance_yaml_flow_and_quote_state(vr_other, None, 0, 0)
+                    in_quote, flow_depth, flow_can_quote = audit_mod._advance_yaml_flow_and_quote_state(vr_other, None, 0, 0, True)
         new_fm.append(line)
         i += 1
 
@@ -1255,6 +1522,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--split", choices=["train", "test"], help="Filter queries by split")
     p_sc.add_argument("--overrides", help="Optional JSON mapping slug/name -> candidate description (computes total_desc_len)")
     p_sc.add_argument("--desc-len", type=int, help="Optional explicit total_desc_len override")
+    p_sc.add_argument("--trajectory", dest="trajectory", action="store_true", default=None, help="Enable multi-step trajectory metrics")
+    p_sc.add_argument("--no-trajectory", dest="trajectory", action="store_false", help="Disable multi-step trajectory metrics even when trajectory fields exist")
+    p_sc.add_argument("--max-turns", type=int, default=None, help="Maximum turns considered for trajectory metrics (default: eval_set.max_turns or 3)")
+    p_sc.add_argument("--acceptable-skills", default=None, help="Optional comma-separated neutral helper/router skills stripped before trajectory scoring")
     p_sc.add_argument("--out", help="Optional path to write score JSON")
     p_sc.set_defaults(func=cmd_score)
 
@@ -1267,6 +1538,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sel.add_argument("--candidates", help="Train candidates JSON (for --mode train)")
     p_sel.add_argument("--baseline", help="Baseline holdout summary JSON (for --mode holdout)")
     p_sel.add_argument("--finalist", help="Finalist holdout summary JSON (for --mode holdout)")
+    p_sel.add_argument("--trajectory", action="store_true", default=False, help="Use trajectory_reachability and step_mrr as tie-breakers after FP and accuracy gates")
     p_sel.set_defaults(func=cmd_select)
 
     p_diff = sub.add_parser("diff", help="Emit unified diff for a candidate description.")

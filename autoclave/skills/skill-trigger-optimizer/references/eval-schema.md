@@ -55,21 +55,28 @@ JSON object mapping target `slug` (or `name`) to its candidate `description` (om
   >
   > **User Request:**
   > `<query.prompt>`
-- **Transcript check**: Run `python -B <SKILL_DIR>/scripts/optimizer_tools.py verify-transcript --path <appDataDir>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`. Any `read_file` tool call, corrupt JSONL, timeout, or unparseable route MUST be recorded as `"status": "ERROR"` (never `"NONE"`).
+- **Transcript check**:
+  - Single-turn routing workers: run `python -B <SKILL_DIR>/scripts/optimizer_tools.py verify-transcript --path <appDataDir>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`. Any tool call (`read_file_count > 0`), corrupt/empty JSONL, timeout, or unparseable route MUST be recorded as `"status": "ERROR"` (never `"NONE"`).
+  - Multi-step trajectory runs: record ordered skill invocations in `"trajectory"` (bounded by `max_turns`, default `3`) and verify post-routing execution transcripts with `skill-plugin-audit`'s `audit_tools.py check-adherence`.
 
 ## 4. `<OPT_DIR>/results_<arm>.json` (Input to `score`)
+Single-turn results require `routed_to`. Multi-step trajectory runs may also include an optional `"trajectory"` list (`<= max_turns`, default `3`); neutral helper/router skills listed in `eval_set.json`'s optional `"acceptable_skills"` (top-level or per-query) or `--acceptable-skills <csv>` are stripped before computing `entrypoint_accuracy`, `trajectory_reachability`, `step_mrr`, and `skill_redundancy` (pass `--no-trajectory` to disable):
 ```json
 [
-  {"query_id": "q01", "rep": 1, "status": "OK", "routed_to": "example-skill", "conversation_id": "uuid-1"},
+  {"query_id": "q01", "rep": 1, "status": "OK", "routed_to": "example-skill", "trajectory": ["helper-router", "example-skill"], "conversation_id": "uuid-1"},
   {"query_id": "q02", "rep": 1, "status": "ERROR", "routed_to": null, "conversation_id": "uuid-2"}
 ]
 ```
+- `entrypoint_accuracy`: Turn-1 exact match on the `acceptable_skills`-filtered sequence.
+- `trajectory_reachability`: Expected skill reached within `max_turns` (for `NONE`, zero target skills triggered within `max_turns`).
+- `step_mrr`: `1 / step_index` (1-indexed) on first hit across positive runs, `0.0` on miss.
+- `skill_redundancy`: `max(0, len(filtered_seq) - 1)` on positives; `len(filtered_seq)` on `NONE`.
 
 ## 5. `<OPT_DIR>/train_candidates.json` (Input to `select --mode train`)
-Array of `score --split train --overrides <ov.json>` outputs (each augmented with `"id"`). `select --mode train` accepts `fp_count`/`query_passed` directly (as well as `train_fp_count`/`train_passed`); callers should omit baseline `iter 0` from `--candidates` unless comparing it against candidates:
+Array of `score --split train --overrides <ov.json>` outputs (each augmented with `"id"`). `select --mode train` accepts `fp_count`/`query_passed` directly (as well as `train_fp_count`/`train_passed`); callers should omit baseline `iter 0` from `--candidates` unless comparing it against candidates. Pass `--trajectory` to `select --mode train|holdout` to use `trajectory_reachability` and `step_mrr` as tie-breakers after the `0` FP regression and accuracy gates:
 ```json
 [
-  {"id": "iter-1", "fp_count": 0, "query_passed": 11, "total_desc_len": 210}
+  {"id": "iter-1", "fp_count": 0, "query_passed": 11, "trajectory_reachability": 1.0, "step_mrr": 0.916667, "total_desc_len": 210}
 ]
 ```
 

@@ -130,11 +130,20 @@ Requires globally unique non-empty `conversation_ids`, `red.contaminated_count =
     "loopholes": [],
     "conversation_ids": ["id8", "id9", "id10"]
   },
+  "adherence": {
+    "required_checks": 2,
+    "passed_checks": 2,
+    "violations": [],
+    "turn_to_skill_read": 1,
+    "references_read": ["references/schemas.md"],
+    "scripts_invoked": []
+  },
   "verdict": "PASS_STRONG|PASS_REDUNDANT|PARTIAL_NOISY|FAIL_INEFFECTIVE",
   "pristine": true,
   "disposition": "KEEP|TIGHTEN|SPLIT|MERGE|DEMOTE_TO_RULE|RETIRE"
 }
 ```
+(`adherence` is optional for backwards compatibility and populated from `audit_tools.py check-adherence`. When present and `--no-adherence` is not set, `verify` enforces that `bool(adherence.references_read) == green.references_used`, `bool(adherence.scripts_invoked) == green.scripts_used`, and `adherence.violations == []` when `pristine: true`.)
 
 ## 5. `<AUDIT_DIR>/checkpoints/<lead-slug>.json` (`standard` + `machine` only)
 ```json

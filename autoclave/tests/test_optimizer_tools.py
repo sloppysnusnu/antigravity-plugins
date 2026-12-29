@@ -1226,5 +1226,385 @@ class TestNineHeliumFixes(unittest.TestCase):
             )
 
 
+class TestMultiStepTrajectoryMetrics(unittest.TestCase):
+    def test_single_turn_backwards_compatibility_and_no_trajectory_off_switch(self):
+        import optimizer_tools
+
+        queries = [
+            {"id": "q1", "expected": "skill-a"},
+            {"id": "q2", "expected": "NONE"},
+        ]
+        single_results = [
+            {"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "skill-a"},
+            {"query_id": "q2", "rep": 1, "status": "OK", "routed_to": "NONE"},
+        ]
+        s_single = optimizer_tools.score_batch("single", ["skill-a"], queries, single_results)
+        self.assertNotIn("entrypoint_accuracy", s_single)
+        self.assertNotIn("trajectory_reachability", s_single)
+        self.assertNotIn("step_mrr", s_single)
+        self.assertNotIn("skill_redundancy", s_single)
+
+        # Explicit off switch suppresses trajectory metrics even when trajectory field is present
+        traj_results = [
+            {"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "skill-a", "trajectory": ["skill-a"]},
+            {"query_id": "q2", "rep": 1, "status": "OK", "routed_to": "NONE", "trajectory": []},
+        ]
+        s_off = optimizer_tools.score_batch(
+            "single", ["skill-a"], queries, traj_results, trajectory_enabled=False
+        )
+        self.assertNotIn("trajectory_reachability", s_off)
+        self.assertEqual(s_off["query_passed"], 2)
+
+    def test_trajectory_metrics_acceptable_skills_max_turns_mrr_and_none_redundancy(self):
+        import optimizer_tools
+
+        queries = [
+            {"id": "q_turn1", "expected": "skill-a"},      # helper stripped -> hit at step 1 (MRR 1.0, red 0)
+            {"id": "q_turn2", "expected": "skill-a"},      # hit at step 2 (MRR 0.5, red 1)
+            {"id": "q_bound", "expected": "skill-a"},      # hit at turn 4 > max_turns=3 -> miss (MRR 0.0)
+            {"id": "q_none_clean", "expected": "NONE"},    # helper stripped -> filtered [] (red 0)
+            {"id": "q_none_noisy", "expected": "NONE"},    # 2 non-target skills -> filtered len 2 (red 2)
+        ]
+        results = [
+            {"query_id": "q_turn1", "rep": 1, "status": "OK", "routed_to": "skill-a", "trajectory": ["router-helper", "skill-a"]},
+            {"query_id": "q_turn2", "rep": 1, "status": "OK", "routed_to": "other-x", "trajectory": ["other-x", "skill-a"]},
+            {"query_id": "q_bound", "rep": 1, "status": "OK", "routed_to": "other-1", "trajectory": ["other-1", "other-2", "other-3", "skill-a"]},
+            {"query_id": "q_none_clean", "rep": 1, "status": "OK", "routed_to": "NONE", "trajectory": ["router-helper"]},
+            {"query_id": "q_none_noisy", "rep": 1, "status": "OK", "routed_to": "other-1", "trajectory": ["other-1", "other-2"]},
+        ]
+        s = optimizer_tools.score_batch(
+            "single",
+            ["skill-a"],
+            queries,
+            results,
+            max_turns=3,
+            acceptable_skills=["router-helper"],
+        )
+        by_q = {pq["query_id"]: pq for pq in s["per_query"]}
+        # q_turn1: acceptable skill stripped -> step 1 exact match
+        self.assertEqual(by_q["q_turn1"]["entrypoint_accuracy"], 1.0)
+        self.assertEqual(by_q["q_turn1"]["trajectory_reachability"], 1.0)
+        self.assertEqual(by_q["q_turn1"]["step_mrr"], 1.0)
+        self.assertEqual(by_q["q_turn1"]["skill_redundancy"], 0.0)
+        # q_turn2: off-by-one check -> step_index=2 -> step_mrr=0.5, redundancy=1
+        self.assertEqual(by_q["q_turn2"]["entrypoint_accuracy"], 0.0)
+        self.assertEqual(by_q["q_turn2"]["trajectory_reachability"], 1.0)
+        self.assertEqual(by_q["q_turn2"]["step_mrr"], 0.5)
+        self.assertEqual(by_q["q_turn2"]["skill_redundancy"], 1.0)
+        # q_bound: skill-a at turn 4 exceeds max_turns=3 -> miss
+        self.assertEqual(by_q["q_bound"]["trajectory_reachability"], 0.0)
+        self.assertEqual(by_q["q_bound"]["step_mrr"], 0.0)
+        self.assertEqual(by_q["q_bound"]["skill_redundancy"], 2.0)
+        # q_none_clean vs q_none_noisy: NONE redundancy = len(filtered_seq)
+        self.assertIsNone(by_q["q_none_clean"]["step_mrr"])
+        self.assertEqual(by_q["q_none_clean"]["skill_redundancy"], 0.0)
+        self.assertEqual(by_q["q_none_noisy"]["skill_redundancy"], 2.0)
+        self.assertEqual(by_q["q_none_noisy"]["trajectory_reachability"], 1.0)
+
+        # Aggregate checks: step_mrr averaged over 3 positive runs = (1.0 + 0.5 + 0.0) / 3 = 0.5
+        self.assertEqual(s["step_mrr"], 0.5)
+        self.assertEqual(s["trajectory_reachability"], 0.8)  # 4/5
+        self.assertEqual(s["entrypoint_accuracy"], 0.6)      # 3/5 (q_turn1 + 2 clean NONEs)
+        self.assertEqual(s["skill_redundancy"], 1.0)         # (0 + 1 + 2 + 0 + 2) / 5
+
+        # Increasing max_turns to 4 reaches q_bound at step 4 (step_mrr = 0.25)
+        s4 = optimizer_tools.score_batch(
+            "single", ["skill-a"], queries, results, max_turns=4, acceptable_skills=["router-helper"]
+        )
+        by_q4 = {pq["query_id"]: pq for pq in s4["per_query"]}
+        self.assertEqual(by_q4["q_bound"]["trajectory_reachability"], 1.0)
+        self.assertEqual(by_q4["q_bound"]["step_mrr"], 0.25)
+
+        # Fail-fast on invalid max_turns and malformed trajectory
+        with self.assertRaises(ValueError):
+            optimizer_tools.score_batch("single", ["skill-a"], queries[:1], results[:1], max_turns=0)
+        bad_traj = [{"query_id": "q_turn1", "rep": 1, "status": "OK", "routed_to": "skill-a", "trajectory": "not-a-list"}]
+        s_bad = optimizer_tools.score_batch("single", ["skill-a"], queries[:1], bad_traj)
+        self.assertEqual(s_bad["error_count"], 1)
+
+    def test_select_train_and_holdout_trajectory_tie_breakers_preserve_fp_gate(self):
+        import optimizer_tools
+
+        # Train: 0 FP beats higher reachability; on FP + passed tie, reachability then step_mrr beats shorter len
+        cands = [
+            {"id": "c_fp", "fp_count": 1, "run_fp_count": 1, "query_passed": 12, "trajectory_reachability": 1.0, "step_mrr": 1.0, "total_desc_len": 50},
+            {"id": "c_low_reach", "fp_count": 0, "run_fp_count": 0, "query_passed": 10, "trajectory_reachability": 0.7, "step_mrr": 0.9, "total_desc_len": 80},
+            {"id": "c_hi_reach_lo_mrr", "fp_count": 0, "run_fp_count": 0, "query_passed": 10, "trajectory_reachability": 0.9, "step_mrr": 0.6, "total_desc_len": 90},
+            {"id": "c_hi_reach_hi_mrr", "fp_count": 0, "run_fp_count": 0, "query_passed": 10, "trajectory_reachability": 0.9, "step_mrr": 0.85, "total_desc_len": 120},
+        ]
+        # Without --trajectory: shorter description wins among 0-FP tied candidates
+        self.assertEqual(optimizer_tools.select_train_finalist(cands, use_trajectory=False)["id"], "c_low_reach")
+        # With --trajectory: 0-FP gate preserved, then higher reachability + higher step_mrr wins
+        self.assertEqual(optimizer_tools.select_train_finalist(cands, use_trajectory=True)["id"], "c_hi_reach_hi_mrr")
+
+        # Holdout: FP regression still blocked even when trajectory_reachability improves
+        base = {
+            "error_count": 0, "fp_count": 0, "run_fp_count": 0,
+            "query_passed": 6, "query_total": 8, "run_correct": 18, "run_total": 24,
+            "trajectory_reachability": 0.75, "step_mrr": 0.6, "total_desc_len": 100,
+        }
+        fp_reg = dict(base, fp_count=1, run_fp_count=1, trajectory_reachability=1.0, step_mrr=1.0)
+        self.assertFalse(optimizer_tools.evaluate_holdout_gate(base, fp_reg, use_trajectory=True)["accepted"])
+
+        # Holdout: tied accuracy -> higher trajectory_reachability wins when use_trajectory=True
+        fin_reach = dict(base, trajectory_reachability=0.9, total_desc_len=120)
+        self.assertFalse(optimizer_tools.evaluate_holdout_gate(base, fin_reach, use_trajectory=False)["accepted"])
+        self.assertTrue(optimizer_tools.evaluate_holdout_gate(base, fin_reach, use_trajectory=True)["accepted"])
+
+        # Holdout: tied accuracy & reachability -> higher step_mrr wins when use_trajectory=True
+        fin_mrr = dict(base, step_mrr=0.85, total_desc_len=120)
+        self.assertTrue(optimizer_tools.evaluate_holdout_gate(base, fin_mrr, use_trajectory=True)["accepted"])
+
+        # CLI smoke test for score --max-turns --acceptable-skills and select --trajectory
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = root / "eval.json"
+            ev.write_text(json.dumps({
+                "mode": "single",
+                "max_turns": 3,
+                "acceptable_skills": ["helper"],
+                "targets": [{"slug": "s", "name": "s", "baseline_description": "Use when testing."}],
+                "queries": [{"id": "q1", "split": "test", "expected": "s"}],
+            }), encoding="utf-8")
+            res = root / "res.json"
+            res.write_text(json.dumps([
+                {"query_id": "q1", "rep": 1, "status": "OK", "trajectory": ["helper", "s"]},
+            ]), encoding="utf-8")
+            out = root / "score.json"
+            rc = optimizer_tools.main(["score", "--eval-set", str(ev), "--results", str(res), "--split", "test", "--out", str(out)])
+            self.assertEqual(rc, 0)
+            scored = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(scored["entrypoint_accuracy"], 1.0)
+            self.assertEqual(scored["step_mrr"], 1.0)
+
+    def test_harden_r1_optimizer_regressions(self):
+        import optimizer_tools
+
+        # 1. _count_transcript_tool_events catches tool_invocations, tool_invocation, mcp_calls, mcp_results
+        for payload in (
+            {"tool_invocations": [{"name": "read_file"}]},
+            {"tool_invocation": {"name": "read_file"}},
+            {"mcp_calls": [{"name": "read_file"}]},
+            {"mcp_results": [{"content": "ok"}]},
+        ):
+            self.assertGreater(optimizer_tools._count_transcript_tool_events(payload), 0, payload)
+
+        # 2. select_train_finalist & evaluate_holdout_gate reject float error_count and negative fp_count
+        with self.assertRaises(ValueError):
+            optimizer_tools.select_train_finalist([
+                {"id": "a", "error_count": 0.5, "fp_count": 0, "query_passed": 12, "total_desc_len": 100},
+                {"id": "b", "error_count": 0, "fp_count": 0, "query_passed": 10, "total_desc_len": 100},
+            ])
+        base = {"error_count": 0, "fp_count": 0, "run_fp_count": 0, "query_passed": 5, "run_correct": 15, "total_desc_len": 100}
+        self.assertFalse(optimizer_tools.evaluate_holdout_gate(base, dict(base, error_count=0.9, query_passed=7, run_correct=21))["accepted"])
+        self.assertFalse(optimizer_tools.evaluate_holdout_gate(base, dict(base, fp_count=-1, query_passed=7, run_correct=21))["accepted"])
+
+        # 3. score_batch rejects omitted expected with should_trigger=True in pair mode
+        with self.assertRaises(ValueError):
+            optimizer_tools.score_batch(
+                "pair",
+                ["skill-a", "skill-b"],
+                [{"id": "q1", "split": "train", "should_trigger": True}],
+                [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "skill-a"}],
+            )
+
+    def test_harden_r2_optimizer_regressions(self):
+        import desc_hygiene
+        import optimizer_tools
+
+        # 1. evaluate_holdout_gate requires trajectory key parity when use_trajectory=True
+        base_no_traj = {"error_count": 0, "fp_count": 0, "run_fp_count": 0, "query_passed": 5, "run_correct": 15, "total_desc_len": 100}
+        fin_with_traj = dict(base_no_traj, trajectory_reachability=0.5, step_mrr=0.5, total_desc_len=150)
+        self.assertFalse(optimizer_tools.evaluate_holdout_gate(base_no_traj, fin_with_traj, use_trajectory=True)["accepted"])
+
+        # 2. desc_hygiene flags isolated Title Case slop words
+        slop = desc_hygiene.lint_description("Use when building Robust, Seamless, Vibrant tools.")
+        self.assertEqual(len(slop["slop_findings"]), 3)
+
+        # 3. select_train_finalist & evaluate_holdout_gate reject bool in numeric count fields
+        with self.assertRaises(ValueError):
+            optimizer_tools.select_train_finalist([
+                {"id": "a", "error_count": 0, "fp_count": 0, "run_fp_count": 0, "query_passed": True, "total_desc_len": 50},
+            ])
+        self.assertFalse(
+            optimizer_tools.evaluate_holdout_gate(
+                dict(base_no_traj, query_total=True, run_total=True),
+                dict(base_no_traj, query_total=1, run_total=1, total_desc_len=50),
+            )["accepted"]
+        )
+
+        # 4. replace_frontmatter_description rejects trailing newline like check_candidate_hard
+        with self.assertRaises(ValueError):
+            optimizer_tools.replace_frontmatter_description("---\nname: demo\ndescription: old\n---\n", "Use when testing.\n")
+
+    def test_harden_r3_optimizer_regressions(self):
+        import optimizer_tools
+
+        # 1. select_train_finalist raises ValueError (not KeyError) when fp_count or query_passed is omitted
+        with self.assertRaises(ValueError):
+            optimizer_tools.select_train_finalist([{"query_passed": 10, "total_desc_len": 100}])
+        with self.assertRaises(ValueError):
+            optimizer_tools.select_train_finalist([{"fp_count": 0, "total_desc_len": 100}])
+
+        # 2. render_catalog_for_rep rejects non-string override values
+        with self.assertRaises(ValueError):
+            optimizer_tools.render_catalog_for_rep(
+                [{"slug": "s1", "name": "s1", "description": "Use when foo."}],
+                {"s1": None},
+                "q1",
+                1,
+            )
+
+        # 3. select_train_finalist(..., use_trajectory=True) rejects missing trajectory metrics
+        with self.assertRaises(ValueError):
+            optimizer_tools.select_train_finalist(
+                [{"id": "a", "fp_count": 0, "query_passed": 10, "total_desc_len": 100}],
+                use_trajectory=True,
+            )
+
+        # 4. evaluate_holdout_gate credits strict run_fp_count reduction on tied accuracy
+        base = {"mode": "pair", "query_total": 9, "run_total": 27, "error_count": 0, "fp_count": 1, "run_fp_count": 2, "query_passed": 6, "run_correct": 18, "total_desc_len": 200}
+        fin = dict(base, run_fp_count=0)
+        self.assertTrue(optimizer_tools.evaluate_holdout_gate(base, fin)["accepted"])
+
+    def test_harden_r4_optimizer_regressions(self):
+        import optimizer_tools
+
+        # 1. replace_frontmatter_description rejects NUL byte
+        with self.assertRaises(ValueError):
+            optimizer_tools.replace_frontmatter_description(
+                "---\nname: foo\ndescription: Use when old.\n---\nBody\n",
+                "Use when testing\x00bad.",
+            )
+
+        # 2. score_batch handles Unicode superscript digit in rep without crashing
+        res = optimizer_tools.score_batch(
+            "single",
+            ["foo"],
+            [{"id": "q1", "expected": "foo"}],
+            [{"query_id": "q1", "rep": "\u00b2", "status": "OK", "routed_to": "foo"}],
+        )
+        self.assertEqual(res["query_passed"], 1)
+
+        # 3. cmd_score rejects negative --desc-len
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ev = root / "eval.json"
+            ev.write_text(json.dumps({
+                "mode": "single",
+                "targets": [{"slug": "s", "name": "s", "baseline_description": "Use when testing."}],
+                "queries": [{"id": "q1", "split": "test", "expected": "s"}],
+            }), encoding="utf-8")
+            rf = root / "res.json"
+            rf.write_text(json.dumps([{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "s"}]), encoding="utf-8")
+            rc_neg = optimizer_tools.main(["score", "--eval-set", str(ev), "--results", str(rf), "--desc-len", "-5"])
+            self.assertEqual(rc_neg, 1)
+
+    def test_harden_r5_optimizer_regressions(self):
+        import desc_hygiene
+        import optimizer_tools
+
+        # 1. score_batch with trajectory_enabled=False does NOT infer routed_to from trajectory
+        res = optimizer_tools.score_batch(
+            "single",
+            ["a"],
+            [{"id": "q1", "expected": "a"}],
+            [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": None, "trajectory": ["a"]}],
+            trajectory_enabled=False,
+        )
+        self.assertEqual(res["error_count"], 1)
+        self.assertEqual(res["query_passed"], 0)
+
+        # 2. score_batch rejects non-list or non-dict results with ValueError
+        with self.assertRaises(ValueError):
+            optimizer_tools.score_batch("single", ["a"], [{"id": "q1", "expected": "a"}], [None])
+        with self.assertRaises(ValueError):
+            optimizer_tools.score_batch("single", ["a"], [{"id": "q1", "expected": "a"}], {"query_id": "q1"})
+
+        # 3. select_train_finalist rejects mixed tagged/untagged mode
+        with self.assertRaises(ValueError):
+            optimizer_tools.select_train_finalist([
+                {"id": "a", "mode": "single", "fp_count": 0, "query_passed": 10, "total_desc_len": 100},
+                {"id": "b", "fp_count": 0, "query_passed": 11, "total_desc_len": 100},
+            ])
+
+        # 4. desc_hygiene flags Title Case slop before acronyms like APIs
+        hy = desc_hygiene.check_description_hygiene("Use when building Seamless APIs.", "Use when building Seamless APIs.")
+        self.assertGreater(hy["slop_score"], 0)
+
+    def test_harden_r6_optimizer_regressions(self):
+        import desc_hygiene
+        import optimizer_tools
+
+        # 1. replace_frontmatter_description handles bare-CR (\r) line endings
+        upd = optimizer_tools.replace_frontmatter_description(
+            "---\rname: foo\rdescription: old\r---\r# Body\r",
+            "Use when testing bare CR.",
+        )
+        self.assertIn("description: Use when testing bare CR.\r", upd)
+
+        # 2. desc_hygiene flags Title Case slop after sentence-start words and acronyms
+        self.assertGreater(desc_hygiene.lint_description("Use Seamless editing for YAML files.")["slop_score"], 0)
+        self.assertGreater(desc_hygiene.lint_description("Use when editing JSON APIs Seamless mode.")["slop_score"], 0)
+
+    def test_harden_r8_optimizer_regressions(self):
+        import desc_hygiene
+        import optimizer_tools
+
+        # 1. _format_yaml_description_lines wraps leading ], }, , in block scalar
+        for ch in ("]", "}", ","):
+            lines = optimizer_tools._format_yaml_description_lines(f"{ch} Use when x", "\n")
+            self.assertTrue(lines[0].startswith("description: >-"), ch)
+
+        # 2. desc_hygiene detects -ing verb polarity flips
+        hy = desc_hygiene.check_description_hygiene("Use when adding files.", "Use when removing files.")
+        self.assertTrue(any(w["code"] == "OPPOSITE_WORD" for w in hy["check_warnings"]))
+
+        # 3. strip_negative_clauses strips 'not for ...' inside unclosed paren
+        stripped = optimizer_tools.strip_negative_clauses("Use when debugging Python (unclosed paren not for JS; use js-debug instead")
+        self.assertNotIn("JS", stripped)
+
+        # 4. _count_transcript_tool_events counts boolean tool: True
+        self.assertGreater(optimizer_tools._count_transcript_tool_events({"tool": True}), 0)
+
+    def test_harden_r9_optimizer_regressions(self):
+        import optimizer_tools
+
+        # 1. falsy non-dict overrides raises ValueError (not AttributeError)
+        for bad_ov in ([], "", 0, False):
+            with self.assertRaises(ValueError):
+                optimizer_tools.render_catalog_for_rep(
+                    [{"slug": "a", "name": "a", "description": "Use when A."}],
+                    bad_ov,
+                    "q1",
+                    1,
+                )
+
+        # 2. score_batch rejects target skill in acceptable_skills & contradictory routed_to vs trajectory
+        with self.assertRaises(ValueError):
+            optimizer_tools.score_batch(
+                "single",
+                ["a"],
+                [{"id": "q1", "expected": "a"}],
+                [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "a", "trajectory": ["a"]}],
+                acceptable_skills=["a"],
+            )
+        s_contra = optimizer_tools.score_batch(
+            "single",
+            ["a"],
+            [{"id": "q1", "expected": "NONE"}],
+            [{"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "NONE", "trajectory": ["a"]}],
+        )
+        self.assertEqual(s_contra["error_count"], 1)
+        self.assertEqual(s_contra["query_passed"], 0)
+
+        # 3. select_train_finalist rejects mismatched query_total
+        with self.assertRaises(ValueError):
+            optimizer_tools.select_train_finalist([
+                {"id": "a", "query_total": 12, "fp_count": 0, "query_passed": 10, "total_desc_len": 100},
+                {"id": "b", "query_total": 10, "fp_count": 0, "query_passed": 10, "total_desc_len": 90},
+            ])
+
+
 if __name__ == "__main__":
     unittest.main()
