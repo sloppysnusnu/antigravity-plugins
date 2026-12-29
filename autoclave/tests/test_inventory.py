@@ -670,6 +670,62 @@ class TestInventoryAndSnapshots(unittest.TestCase):
                 snap = inventory.collect_hashes([root], target_label="plugin:plug", follow_root_links=True)
             self.assertEqual(snap["file_count"], 1)
 
+    def test_harden_cross_os_windows_diff_and_skills_case(self):
+        import os
+        from unittest.mock import patch
+
+        # Windows snapshot diff must fold case and slashes even if simulated on a non-Windows host
+        pre = {
+            "os": "Windows",
+            "target": "machine",
+            "files": {"C:/Users/Demo/SKILL.md": "aaa"},
+            "symlinks": {},
+            "skipped_dirs": [],
+        }
+        post = {
+            "os": "Windows",
+            "target": "machine",
+            "files": {"c:\\users\\demo\\skill.md": "aaa"},
+            "symlinks": {},
+            "skipped_dirs": [],
+        }
+        diff = inventory._diff_snapshots(pre, post)
+        self.assertEqual(diff["added"], [])
+        self.assertEqual(diff["deleted"], [])
+        self.assertEqual(diff["modified"], [])
+
+        # scan_inventory emits candidate_roots including non-existent harness roots
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            inv, _ = inventory.scan_inventory(home, [])
+            self.assertIn("candidate_roots", inv)
+            self.assertGreaterEqual(len(inv["candidate_roots"]), len(inv["roots_scanned"]))
+
+            # Follow symlinked skill dir even when parent dir differs in case on Windows normcase
+            root = Path(tmp) / "plug"
+            skills_dir = root / "Skills"
+            target_skill = Path(tmp) / "ext_skill"
+            target_skill.mkdir(parents=True)
+            (target_skill / "SKILL.md").write_text("---\nname: ext\ndescription: x\n---\n", encoding="utf-8")
+            link_path = skills_dir / "ext"
+            link_path.mkdir(parents=True)
+            orig_link = inventory.is_link_or_junction
+            with (
+                patch.object(inventory.os.path, "normcase", side_effect=lambda s: str(s).lower()),
+                patch.object(inventory, "is_link_or_junction", side_effect=lambda p: Path(p) == link_path or orig_link(p)),
+                patch.object(Path, "resolve", autospec=True, side_effect=lambda self, strict=False: target_skill if self == link_path else Path(os.path.abspath(str(self)))),
+            ):
+                snap = inventory.collect_hashes([root], target_label="plugin:plug")
+            self.assertIn(str(target_skill / "SKILL.md"), snap["files"])
+
+    def test_harden_r2_diff_snapshots_rejects_non_string_values(self):
+        with self.assertRaises(ValueError):
+            inventory._diff_snapshots(
+                {"os": "Linux", "target": "machine", "files": {"a": None}, "symlinks": {}, "skipped_dirs": []},
+                {"os": "Linux", "target": "machine", "files": {"a": "None"}, "symlinks": {}, "skipped_dirs": []},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

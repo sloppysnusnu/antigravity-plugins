@@ -590,6 +590,7 @@ def scan_inventory(
         "harnesses": list(parsed_harnesses),
         "workspace": ws_resolved_str,
         "roots_scanned": [str(p) for p in roots.values() if p.exists()],
+        "candidate_roots": [str(p) for p in roots.values()],
         "skills": skills,
         "plugins": plugins,
         "plugin_errors": plugin_errors,
@@ -699,7 +700,7 @@ def collect_hashes(
                     skipped_dirs.append(str(full_d))
                 elif is_link_or_junction(full_d):
                     symlinks[str(full_d)] = _read_link_target(full_d)
-                    if follow_skill_dir_links and dp.name == "skills":
+                    if follow_skill_dir_links and os.path.normcase(dp.name) == "skills":
                         try:
                             target_d = full_d.resolve(strict=True)
                         except (OSError, RuntimeError):
@@ -788,15 +789,21 @@ def _diff_snapshots(pre: dict[str, Any], post: dict[str, Any]) -> dict[str, Any]
     pre_skipped_raw = pre.get("skipped_dirs", [])
     post_skipped_raw = post.get("skipped_dirs", [])
 
-    norm = os.path.normcase if (pre.get("os") == "Windows" or post.get("os") == "Windows") else (lambda s: s)
+    norm = (
+        (lambda s: s.replace("/", "\\").lower())
+        if (pre.get("os") == "Windows" or post.get("os") == "Windows")
+        else (lambda s: s)
+    )
 
     def _norm_map(d: dict[str, Any]) -> dict[str, tuple[str, str]]:
         out: dict[str, tuple[str, str]] = {}
         for k, v in d.items():
-            nk = norm(str(k))
-            if nk in out and out[nk][0] != str(k):
-                raise ValueError(f"Case-colliding snapshot keys: {out[nk][0]!r} vs {str(k)!r}")
-            out[nk] = (str(k), str(v))
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ValueError(f"Malformed snapshot entry: key={k!r}, value={v!r} (expected strings)")
+            nk = norm(k)
+            if nk in out and out[nk][0] != k:
+                raise ValueError(f"Case-colliding snapshot keys: {out[nk][0]!r} vs {k!r}")
+            out[nk] = (k, v)
         return out
 
     pre_files_m = _norm_map(pre_files_raw)

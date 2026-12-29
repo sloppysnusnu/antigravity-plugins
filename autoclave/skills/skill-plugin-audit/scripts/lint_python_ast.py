@@ -368,6 +368,8 @@ def _loader_is_safe(state: _ScopeState, lv: ast.AST) -> bool:
 def _eval_str_exprs(state: _ScopeState, expr: ast.AST, _depth: int = 0) -> list[str]:
     if _depth > 8:
         return []
+    if isinstance(expr, ast.NamedExpr):
+        return _eval_str_exprs(state, expr.value, _depth + 1)
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
         return [expr.value]
     if isinstance(expr, ast.Name) and expr.id in state.consts:
@@ -511,6 +513,16 @@ def _collect_dict_key_values(
     elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
         vals.extend(_collect_dict_key_values(state, expr.left, target_key, _depth + 1, _seen_vars))
         vals.extend(_collect_dict_key_values(state, expr.right, target_key, _depth + 1, _seen_vars))
+    elif isinstance(expr, ast.Subscript) and isinstance(expr.value, (ast.List, ast.Tuple)) and isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, int) and not isinstance(expr.slice.value, bool):
+        idx = expr.slice.value
+        if -len(expr.value.elts) <= idx < len(expr.value.elts):
+            vals.extend(_collect_dict_key_values(state, expr.value.elts[idx], target_key, _depth + 1, _seen_vars))
+    elif isinstance(expr, ast.BoolOp):
+        for bv in expr.values:
+            vals.extend(_collect_dict_key_values(state, bv, target_key, _depth + 1, _seen_vars))
+    elif isinstance(expr, ast.IfExp):
+        vals.extend(_collect_dict_key_values(state, expr.body, target_key, _depth + 1, _seen_vars))
+        vals.extend(_collect_dict_key_values(state, expr.orelse, target_key, _depth + 1, _seen_vars))
     elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy" and not expr.args:
         vals.extend(_collect_dict_key_values(state, expr.func.value, target_key, _depth + 1, _seen_vars))
     elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "dict":
@@ -743,7 +755,7 @@ def _resolve_dict_container_mod(state: _ScopeState, target_d: ast.AST) -> str:
 
 
 def _resolve_dict_get_target(state: _ScopeState, call_node: ast.Call) -> tuple[str, str] | None:
-    if not (isinstance(call_node.func, ast.Attribute) and call_node.func.attr == "get" and call_node.args):
+    if not (isinstance(call_node.func, ast.Attribute) and call_node.func.attr in ("get", "setdefault", "pop") and call_node.args):
         return None
     get_attr = _pick_attr_name(state, call_node.args[0])
     if not get_attr:
@@ -830,8 +842,11 @@ def _collect_comp_walrus_targets(node: ast.AST) -> set[str]:
 
 
 def _resolve_dict_callable_sym(state: _ScopeState, dict_node: ast.AST, key: str) -> tuple[str, str] | None:
-    """Resolve `d[key]` or `d.get(key)` when `d` is a tracked dict storing function/method references."""
-    if not (isinstance(dict_node, ast.Name) and dict_node.id in state.dicts):
+    """Resolve `d[key]` or `d.get(key)` when `d` is a tracked or inline dict storing function/method references."""
+    if isinstance(dict_node, ast.Name):
+        if dict_node.id not in state.dicts:
+            return None
+    elif not isinstance(dict_node, (ast.Dict, ast.BinOp, ast.Subscript, ast.BoolOp, ast.IfExp, ast.Call)):
         return None
     fallback: tuple[str, str] | None = None
     for val in _collect_dict_key_values(state, dict_node, key):
@@ -890,7 +905,7 @@ def _resolve_call_target(state: _ScopeState, fn: ast.AST) -> tuple[str, str, str
             unwrapped = _unwrap_globals_sym(state, g_attr)
             if unwrapped is not None:
                 return unwrapped
-            if not (isinstance(fn, ast.Call) and isinstance(fn.func, ast.Attribute) and fn.func.attr in ("get", "setdefault") and len(fn.args) >= 2):
+            if not (isinstance(fn, ast.Call) and isinstance(fn.func, ast.Attribute) and fn.func.attr in ("get", "setdefault", "pop") and len(fn.args) >= 2):
                 return "", "", None
         elif g_attr in _DANGER_ATTRS or (m_cont, g_attr) in (
             ("builtins", "eval"),
@@ -902,17 +917,17 @@ def _resolve_call_target(state: _ScopeState, fn: ast.AST) -> tuple[str, str, str
             return m_cont, g_attr, None
         elif not (isinstance(fn, ast.Call) and (
             (len(fn.args) >= 3 and _is_getattr_call_node(fn))
-            or (isinstance(fn.func, ast.Attribute) and fn.func.attr in ("get", "setdefault") and len(fn.args) >= 2)
+            or (isinstance(fn.func, ast.Attribute) and fn.func.attr in ("get", "setdefault", "pop") and len(fn.args) >= 2)
         )):
             return m_cont, g_attr, None
-    # Check tracked dict entry before falling back to `.get()`/`.setdefault()` default argument
-    if isinstance(fn, ast.Call) and isinstance(fn.func, ast.Attribute) and fn.func.attr in ("get", "setdefault") and fn.args:
+    # Check tracked dict entry before falling back to `.get()`/`.setdefault()`/`.pop()` default argument
+    if isinstance(fn, ast.Call) and isinstance(fn.func, ast.Attribute) and fn.func.attr in ("get", "setdefault", "pop") and fn.args:
         g_key = _pick_attr_name(state, fn.args[0])
         if g_key:
             dict_sym = _resolve_dict_callable_sym(state, fn.func.value, g_key)
             if dict_sym is not None:
                 return dict_sym[0], dict_sym[1], None
-    if isinstance(fn, ast.Call) and isinstance(fn.func, ast.Attribute) and fn.func.attr in ("get", "setdefault") and len(fn.args) >= 2:
+    if isinstance(fn, ast.Call) and isinstance(fn.func, ast.Attribute) and fn.func.attr in ("get", "setdefault", "pop") and len(fn.args) >= 2:
         def_arg = fn.args[1]
         while isinstance(def_arg, ast.NamedExpr):
             def_arg = def_arg.value
@@ -1037,8 +1052,18 @@ def _compute_name_binding(state: _ScopeState, tgt_id: str, val_node: ast.AST) ->
         b_vals = _eval_bool_const(state, val_node)
         if b_vals:
             new_const = list(b_vals)
-    elif isinstance(val_node, (ast.Dict, ast.BinOp)) and (
-        isinstance(val_node, ast.Dict) or isinstance(val_node.op, ast.BitOr)
+        if isinstance(val_node, ast.BoolOp):
+            refs_self = prev_dicts and any(isinstance(n, ast.Name) and n.id == tgt_id for n in ast.walk(val_node))
+            new_dict = (list(prev_dicts) + [val_node]) if refs_self else [val_node]
+    elif (
+        isinstance(val_node, (ast.Dict, ast.BinOp, ast.IfExp, ast.BoolOp))
+        and (not isinstance(val_node, ast.BinOp) or isinstance(val_node.op, ast.BitOr))
+    ) or (
+        isinstance(val_node, ast.Subscript)
+        and isinstance(val_node.value, (ast.List, ast.Tuple))
+        and isinstance(val_node.slice, ast.Constant)
+        and isinstance(val_node.slice.value, int)
+        and not isinstance(val_node.slice.value, bool)
     ):
         refs_self = prev_dicts and any(isinstance(n, ast.Name) and n.id == tgt_id for n in ast.walk(val_node))
         new_dict = (list(prev_dicts) + [val_node]) if refs_self else [val_node]
@@ -1619,11 +1644,17 @@ class _PythonSinkAnalyzer:
             while isinstance(fn, ast.NamedExpr):
                 fn = fn.value
             lineno = getattr(node, "lineno", 0)
+            self._scan_node(node.func, state, deferred_fns)
             resolved_mod, resolved_attr, bare_sink = _resolve_call_target(state, fn)
+            for arg in node.args:
+                self._scan_node(arg, state, deferred_fns)
+            for kw in node.keywords:
+                self._scan_node(kw.value, state, deferred_fns)
             if bare_sink is not None:
                 self.sinks.append(f"line {lineno}: bare {bare_sink}()")
             _check_call_sinks(state, node, resolved_mod, resolved_attr, lineno, self.sinks)
             _apply_dict_method_mutation(state, node, fn)
+            return
 
         if isinstance(node, ast.If):
             self._scan_node(node.test, state, deferred_fns)

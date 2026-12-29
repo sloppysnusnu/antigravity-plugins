@@ -52,6 +52,12 @@ _RULE_DESCRIPTIONS: dict[str, str] = {
     "MCP_SHELL_EXEC_FROM_ARGS": "MCP server command/args invokes shell or eval with unvalidated interpolation or wildcards.",
     "MCP_APP_UNSAFE_HTML": "MCP App template contains unescaped '" + _CLOSING_SCRIPT_TAG + "' or permissive CSP ('unsafe-inline' + 'connect-" + "src *').",
     "MCP_STDIO_NO_CLEAN_SHUTDOWN": "Stdio MCP server spawns an HTTP listener without a stdin end/close teardown handler.",
+    "MCP_TOOL_RUG_PULL": "Pinned MCP tool description, input schema, annotations, or definition changed since baseline.",
+    "MCP_SERVER_CONFIG_DRIFT": "Pinned MCP server command, args, transport, URL, or env/header metadata changed since baseline.",
+    "PINNED_FILE_MODIFIED": "Pinned file content (or canonical JSON) changed since baseline.",
+    "PINNED_ITEM_REMOVED": "Pinned file, MCP tool, or MCP server was removed since baseline.",
+    "UNPINNED_NEW_MCP_TOOL": "New MCP tool definition detected that is not present in the pin lockfile.",
+    "UNPINNED_NEW_MCP_SERVER": "New MCP server entry detected that is not present in the pin lockfile.",
 }
 
 

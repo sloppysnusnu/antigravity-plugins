@@ -11,6 +11,7 @@ sys.dont_write_bytecode = True
 
 _MCP_URL_KEYS = {
     "url", "serverurl", "server_url", "httpurl", "http_url", "sseurl", "sse_url",
+    "wsurl", "ws_url", "websocketurl", "websocket_url", "wssurl", "wss_url",
     "endpoint", "baseurl", "base_url", "streamablehttpurl", "streamable_http_url",
     "authorization_endpoint", "token_endpoint",
 }
@@ -43,7 +44,7 @@ _CLOSING_SCRIPT_TAG = "<" + "/script"
 _MCP_CLOSING_SCRIPT_RE = re.compile(r"(?i)" + re.escape(_CLOSING_SCRIPT_TAG))
 _MCP_UNSAFE_INLINE_RE = re.compile(r"(?i)unsafe-inline")
 _MCP_ORIGIN_DISABLED_RE = re.compile(
-    r"""(?i)(?:allowed_?hosts\s*[:=]\s*\[\s*["']\*["']\s*\]|enableDnsRebindingProtection\s*[:=]\s*false\b)"""
+    r"""(?i)(?:allowed_?(?:hosts|origins)\s*[:=]\s*(?:["']\*["']|[\[\(\{][^\]\)\}\n]*["']\*["'][^\]\)\}\n]*[\]\)\}])|enableDnsRebindingProtection\s*[:=]\s*false\b)"""
 )
 _MCP_UNESCAPED_CLOSING_SCRIPT_IN_QUOTE_RE = re.compile(
     r"""(?i)(["'`])(?:\\["'`\\]|(?!\1)[^\n])*?""" + _CLOSING_SCRIPT_TAG + r"""(?:\\["'`\\]|(?!\1)[^\n])*?\1"""

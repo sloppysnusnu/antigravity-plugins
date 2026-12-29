@@ -634,6 +634,21 @@ class TestOptimizerYaml(unittest.TestCase):
             )
         self.assertIn("Duplicate top-level 'description:' key", str(ctx.exception))
 
+    def test_harden_flow_mapping_empty_description_space(self):
+        from lib import yaml_frontmatter as yf
+
+        raw = "---\n{name: s, description:, other: 1}\n---\nbody\n"
+        upd = optimizer_tools.replace_frontmatter_description(raw, "Use when testing.")
+        parsed, _, errs = yf.parse_frontmatter_mapping(upd)
+        self.assertEqual(errs, [])
+        self.assertEqual(parsed["description"], "Use when testing.")
+
+        raw_hash = '---\n{"description":#tag, "name": "foo"}\n---\nbody\n'
+        upd_hash = optimizer_tools.replace_frontmatter_description(raw_hash, "Use when testing.")
+        parsed_hash, _, errs_hash = yf.parse_frontmatter_mapping(upd_hash)
+        self.assertEqual(errs_hash, [])
+        self.assertEqual(parsed_hash["description"], "Use when testing.")
+
 
 if __name__ == "__main__":
     unittest.main()

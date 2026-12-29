@@ -452,6 +452,13 @@ class TestYamlFrontmatter(unittest.TestCase):
             _, _, errs = audit_tools.parse_frontmatter_mapping(raw)
             self.assertTrue(errs, raw)
 
+    def test_harden_flow_mapping_depth_cap(self):
+        from lib.yaml_frontmatter import flow
+
+        for sample in ("[[[[[[[[{a: 1}]]]]]]]]", "[[[[[[[[{}]]]]]]]]"):
+            errs = flow._validate_flow_sequence(sample)
+            self.assertTrue(any("depth" in e.lower() for e in errs), (sample, errs))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -295,7 +295,8 @@ def _modals_of(text: str) -> set[str]:
 
 
 def _opposites_of(text: str) -> dict[int, set[int]]:
-    words = _WORD_RE.findall(text.lower())
+    masked = _NON_MODAL_IDIOM_RE.sub(" __sep__ __sep__ ", text)
+    words = _WORD_RE.findall(masked.lower())
     sides_by_pair: dict[int, set[int]] = {}
     for idx, w in enumerate(words):
         if w not in _OPP_MAP:

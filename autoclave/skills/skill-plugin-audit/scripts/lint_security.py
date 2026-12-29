@@ -683,10 +683,33 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
         found.append("pipe-to-shell")
     if has_b64_exec:
         found.append("base64-shell-exec")
+    def _case_word_step(blob: str, idx: int, limit: int, case_depth: int) -> tuple[int, int]:
+        """Advance past an identifier word in command position and update `case`/`esac` nesting depth."""
+        j_w = idx
+        while j_w < limit and (blob[j_w].isalnum() or blob[j_w] == "_"):
+            j_w += 1
+        word = blob[idx:j_w]
+        if word == "case":
+            prev_i = idx - 1
+            while prev_i >= 0 and blob[prev_i] in (" ", "\t"):
+                prev_i -= 1
+            in_cmd_pos = prev_i < 0 or blob[prev_i] in (";", "&", "|", "(", "{", "\n", "\r")
+            if not in_cmd_pos:
+                pk = prev_i
+                while pk >= 0 and (blob[pk].isalnum() or blob[pk] == "_"):
+                    pk -= 1
+                if blob[pk + 1 : prev_i + 1] in ("then", "do", "else", "elif"):
+                    in_cmd_pos = True
+            if in_cmd_pos:
+                case_depth += 1
+        elif word == "esac" and case_depth > 0:
+            case_depth -= 1
+        return j_w, case_depth
+
     def _iter_subshell_spans_linear(
         text_blob: str, start_idx: int, end_idx: int | None = None, *, first_only: bool = False
     ) -> list[str]:
-        """Extract `$(...)`, `` `...` ``, and `<(...)` spans linearly while respecting quotes inside `$(...)`."""
+        """Extract `$(...)`, `` `...` ``, and `<(...)` spans linearly while respecting quotes and nested `case ... esac`."""
         spans: list[str] = []
         n_t = len(text_blob) if end_idx is None else min(len(text_blob), end_idx)
         i_t = start_idx
@@ -695,6 +718,7 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
             if (ch == "$" or ch == "<") and i_t + 1 < n_t and text_blob[i_t + 1] == "(":
                 j_t = i_t + 2
                 depth = 1
+                case_stack: list[int] = [0]
                 in_q: str | None = None
                 while j_t < n_t and depth > 0:
                     cj = text_blob[j_t]
@@ -713,9 +737,18 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
                             continue
                         if cj in ("'", '"'):
                             in_q = cj
+                        elif (cj.isalpha() or cj == "_") and (j_t == 0 or not (text_blob[j_t - 1].isalnum() or text_blob[j_t - 1] == "_")):
+                            j_t, case_stack[-1] = _case_word_step(text_blob, j_t, n_t, case_stack[-1])
+                            continue
                         elif cj == "(":
+                            case_stack.append(0)
                             depth += 1
                         elif cj == ")":
+                            if case_stack[-1] > 0:
+                                j_t += 1
+                                continue
+                            if len(case_stack) > 1:
+                                case_stack.pop()
                             depth -= 1
                     j_t += 1
                 end_span = j_t - 1 if depth == 0 else j_t
@@ -748,6 +781,7 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
         in_q: str | None = None
         in_bt = False
         depth = 0
+        case_stack: list[int] = [0]
         while i_l < n_l:
             ch = line[i_l]
             if in_q == "'":
@@ -773,9 +807,18 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
                     in_q = ch
                 elif ch == "`":
                     in_bt = True
+                elif (ch.isalpha() or ch == "_") and (i_l == 0 or not (line[i_l - 1].isalnum() or line[i_l - 1] == "_")):
+                    i_l, case_stack[-1] = _case_word_step(line, i_l, n_l, case_stack[-1])
+                    continue
                 elif ch == "(":
+                    case_stack.append(0)
                     depth += 1
                 elif ch == ")" and depth > 0:
+                    if case_stack[-1] > 0:
+                        i_l += 1
+                        continue
+                    if len(case_stack) > 1:
+                        case_stack.pop()
                     depth -= 1
                 elif depth == 0 and ch in (";", "|", "&"):
                     if ch == "|" and i_l > 0 and line[i_l - 1] == ">":

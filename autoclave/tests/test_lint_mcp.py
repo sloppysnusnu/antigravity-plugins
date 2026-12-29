@@ -1010,6 +1010,59 @@ class TestLintMcp(unittest.TestCase):
             for f in uni:
                 self.assertNotIn("line", f, f)
 
+    def test_harden_mcp_unicode_url_origin_ws_and_script_html(self):
+        # 1. Invisible Unicode / BOM / ZWJ prefixes must not bypass URL checks
+        for raw_url in (
+            "\u200bjavascript:alert(1)",
+            "\ufeffhttp://evil.com/mcp",
+            "\u200bhttp://evil.com/mcp",
+            "\u200cws://evil.com/mcp",
+            "\u200dvbscript:msgbox(1)",
+        ):
+            self.assertIsNotNone(lint_mcp._check_mcp_url_string("url", raw_url), repr(raw_url))
+
+        # 2. allowed_origins = ["*"] must still trigger missing Origin/Host validation warning
+        js_wildcard_origin = (
+            'import { createServer } from "http";\n'
+            'const allowed_origins = ["*"];\n'
+            'const s = createServer((req, res) => res.end("ok"));\n'
+            's.listen(3000, "127.0.0.1");\n'
+        )
+        hits = lint_mcp._find_mcp_code_wildcard_and_origin_issues(js_wildcard_origin, ".js")
+        self.assertTrue(any("Origin/Host" in m for _, m, _ in hits), hits)
+
+        # 3. WebSocket URL keys are checked for cleartext transport
+        for key in ("ws_url", "wsUrl", "websocket_url", "wss_url"):
+            ws_hits = lint_mcp._find_mcp_transport_issues({key: "ws://evil.com/x"})
+            self.assertTrue(ws_hits, key)
+
+        # 4. Nested </script> and string-contained /* comment markers must not hide unsafe HTML
+        self.assertTrue(
+            lint_mcp._find_mcp_app_unsafe_html(
+                'const html = "<script>const a = \\"</script>\\";</script>";',
+                ".js",
+            )
+        )
+        self.assertTrue(
+            lint_mcp._find_mcp_app_unsafe_html(
+                'const s = "<script>const a = \\"/*\\"; const b = ${userInput}; // */</script>";',
+                ".js",
+            )
+        )
+        # </script> appearing before <script> must be flagged even when counts tie
+        self.assertTrue(lint_mcp._find_mcp_app_unsafe_html('const x = "</script><script>";', ".js"))
+        self.assertTrue(lint_mcp._find_mcp_app_unsafe_html('const html = `<script>const x = "</script><script>";</script>`;', ".js"))
+
+        # Mixed wildcard lists and tuple/set wildcards for allowed_hosts / allowed_origins
+        for ext, snippet in (
+            (".js", 'const s = createServer(); const allowed_hosts = ["localhost", "*"];'),
+            (".py", 'app = FastAPI()\nallowed_origins = ("*",)'),
+            (".py", 'app = FastAPI()\nallowed_origins = {"*"}'),
+            (".py", 'app = FastAPI()\nallowed_origins = ["https://a.com", "*"]'),
+        ):
+            w_hits = lint_mcp._find_mcp_code_wildcard_and_origin_issues(snippet, ext)
+            self.assertTrue(any("Origin/Host" in m for _, m, _ in w_hits), (snippet, w_hits))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -197,6 +197,8 @@ def _validate_flow_sequence(s: str, _depth: int = 0) -> list[str]:
 
 def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], list[str]]:
     """Parse a YAML flow mapping `{k: v, ...}` (string-first, nested-collection & comment aware)."""
+    if _depth >= 8:
+        return {}, ["Flow nesting depth exceeds maximum allowed (8)"]
     # Strip `# comment` outside quotes while preserving quote state across lines
     stripped_chars: list[str] = []
     in_q: str | None = None

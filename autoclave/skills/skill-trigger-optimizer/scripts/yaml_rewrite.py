@@ -300,7 +300,7 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
             while v_start < sn:
                 if seg[v_start] in " \t\r\n":
                     v_start += 1
-                elif seg[v_start] == "#":
+                elif seg[v_start] == "#" and v_start > colon_rel + 1 and seg[v_start - 1] in " \t\r\n":
                     while v_start < sn and seg[v_start] not in "\r\n":
                         v_start += 1
                 else:
@@ -341,6 +341,8 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
     cleaned = " ".join(new_desc.strip().split())
     scalar = json.dumps(cleaned, ensure_ascii=False)
     vs, ve = desc_val_span
+    if vs == ve and vs > 0 and fm_content[vs - 1] == ":":
+        scalar = " " + scalar
     return fm_content[:vs] + scalar + fm_content[ve:]
 
 

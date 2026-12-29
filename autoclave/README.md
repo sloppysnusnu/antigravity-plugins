@@ -9,7 +9,22 @@ Skills-only Antigravity plugin for auditing installed customizations and optimiz
 
 ## Multi-Harness Support
 
-Both skills default to `--harness antigravity` (exact backwards compatibility). Pass `--harness <csv|all>` (`antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`, or `all`) and optional `--workspace <dir>` to `audit_tools.py` (`snapshot`, `inventory`, `lint`, `verify`) and `optimizer_tools.py prepare` to scan or optimize across multiple harnesses with path deduplication and cross-harness collision checks.
+Both skills default to `--harness antigravity` (exact backwards compatibility). Pass `--harness <csv|all>` (`antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`, or `all`) and optional `--workspace <dir>` to `audit_tools.py` (`snapshot`, `pin`, `inventory`, `lint`, `verify`) and `optimizer_tools.py prepare` to scan or optimize across multiple harnesses with path deduplication and cross-harness collision checks.
+
+## Opt-In TOFU Hash-Pinning
+
+Pin MCP tool schemas, secret-safe server config metadata, and skill/rule/hook file hashes across sessions without a proxy or third-party dependencies:
+
+```powershell
+# Create baseline lockfile outside scanned roots (refuses lint errors unless --allow-errors)
+python -B skills/skill-plugin-audit/scripts/audit_tools.py pin --out pins.json
+
+# Verify during lint (no behavior change when --pins is omitted)
+python -B skills/skill-plugin-audit/scripts/audit_tools.py lint --pins pins.json
+
+# Selectively re-approve a drifted or removed item (or <server>/ prefix)
+python -B skills/skill-plugin-audit/scripts/audit_tools.py pin --pins pins.json --update <selector>
+```
 
 ## Portability
 

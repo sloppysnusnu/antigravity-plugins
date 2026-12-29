@@ -560,8 +560,8 @@ def _extract_embedded_subshells(text: str, _depth: int = 0) -> list[str]:
     in_double = False
     # Stack of (is_subshell, inner_start_idx, saved_single, saved_ansi, saved_double, in_case_pattern)
     stack: list[tuple[bool, int, bool, bool, bool, bool]] = []
-    # Track `case ... in ... esac` depth so pattern `a)` inside `$(...)` does not pop the subshell.
-    case_depth = 0
+    # Track per-frame `case ... in ... esac` depth so nested `(` groups + `case` patterns don't pop outer frames.
+    case_stack: list[int] = [0]
     while i < n:
         ch = text[i]
         if (in_double or in_ansi_single) and ch == "\\" and i + 1 < n:
@@ -604,28 +604,32 @@ def _extract_embedded_subshells(text: str, _depth: int = 0) -> list[str]:
                         if text[pk + 1 : prev_i + 1] in ("then", "do", "else", "elif"):
                             in_cmd_pos = True
                     if in_cmd_pos:
-                        case_depth += 1
-                elif word == "esac" and case_depth > 0:
-                    case_depth -= 1
+                        case_stack[-1] += 1
+                elif word == "esac" and case_stack[-1] > 0:
+                    case_stack[-1] -= 1
                 i = j_w
                 continue
             if ch in ("$", "<", ">") and i + 1 < n and text[i + 1] == "(":
-                stack.append((True, i + 2, in_single, in_ansi_single, in_double, case_depth > 0))
+                stack.append((True, i + 2, in_single, in_ansi_single, in_double, case_stack[-1] > 0))
+                case_stack.append(0)
                 in_single = False
                 in_ansi_single = False
                 in_double = False
                 i += 2
                 continue
             if ch == "(" and not in_double:
-                stack.append((False, i + 1, in_single, in_ansi_single, in_double, case_depth > 0))
+                stack.append((False, i + 1, in_single, in_ansi_single, in_double, case_stack[-1] > 0))
+                case_stack.append(0)
                 i += 1
                 continue
             if ch == ")" and stack and not in_double:
-                if case_depth > 0 and not stack[-1][5] and stack[-1][0]:
-                    # Inside a `case ... in ... esac` opened inside this subshell: ignore pattern `)`
+                if case_stack[-1] > 0:
+                    # Inside a `case ... in ... esac` opened inside this frame: ignore pattern `)`
                     i += 1
                     continue
                 is_sub, start_idx, sv_s, sv_a, sv_d, _ = stack.pop()
+                if len(case_stack) > 1:
+                    case_stack.pop()
                 if is_sub:
                     if i > start_idx:
                         out.append(text[start_idx:i])

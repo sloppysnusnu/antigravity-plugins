@@ -7,6 +7,7 @@ import ipaddress
 import json
 import re
 import sys
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parents[3])
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
-from lib.constants import _is_loopback_host
+from lib.constants import INVISIBLE_CHARS_RE, _is_loopback_host
 from lib.inventory import estimate_tokens
 from shell_lexer import (
     _PIPE_WRAPPERS,
@@ -81,7 +82,8 @@ def _is_mcp_json_context(obj: Any, fp: Path) -> bool:
 
 
 def _check_mcp_url_string(key_label: str, raw_url: str) -> tuple[str, str] | None:
-    u = re.sub(r"[\x00-\x1f\x7f]+", "", raw_url.strip())
+    u = INVISIBLE_CHARS_RE.sub("", re.sub(r"[\x00-\x1f\x7f]+", "", raw_url.strip()))
+    u = "".join(ch for ch in u if unicodedata.category(ch) != "Cf").strip()
     ul = u.lower()
     if ul.startswith(("javascript:", "vbscript:", "file:", "data:")):
         return ("ERROR", f"Unsafe URL scheme in '{key_label}': {u[:60]!r}")
@@ -728,9 +730,7 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
             if m_close is None:
                 break
             block = cleaned[m_open.start() : m_close.end()]
-            block_no_comments = _strip_single_line_comments(
-                re.sub(r"/\*[\s\S]*?\*/|<!--[\s\S]*?-->", "", block), ".js"
-            )
+            block_no_comments = _strip_single_line_comments(block, ".js")
             unescaped_dyn = False
             for stmt in re.split(r";+", block_no_comments):
                 if _MCP_DYNAMIC_INTERP_RE.search(stmt) and not _MCP_SCRIPT_ESCAPE_RE.search(stmt):
@@ -747,6 +747,26 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
                 )
                 found_dyn = True
                 break
+    def _has_unbalanced_script_close(seg: str, _depth: int = 0) -> bool:
+        if _depth > 4:
+            return False
+        events = sorted(
+            [(m.start(), 1) for m in _MCP_SCRIPT_OPEN_RE.finditer(seg)]
+            + [(m.start(), -1) for m in _MCP_CLOSING_SCRIPT_RE.finditer(seg)],
+            key=lambda item: item[0],
+        )
+        depth = 0
+        for _, delta in events:
+            depth += delta
+            if depth < 0:
+                return True
+        inner = seg[1:-1] if len(seg) >= 2 and seg[0] in ("'", '"', "`") and seg[-1] == seg[0] else ""
+        if inner and _CLOSING_SCRIPT_TAG in inner.lower():
+            for m_inner in _MCP_UNESCAPED_CLOSING_SCRIPT_IN_QUOTE_RE.finditer(inner):
+                if _has_unbalanced_script_close(m_inner.group(0), _depth + 1):
+                    return True
+        return False
+
     if not found_dyn:
         for idx, ln in enumerate(cleaned.splitlines(), start=1):
             if _CLOSING_SCRIPT_TAG not in ln.lower():
@@ -766,8 +786,8 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
                     )
                     found_unescaped = True
                     break
-                # In JS/TS/Py: flag if quoted closing script tag appears without a matching <script in the same literal
-                if "<script" not in seg.lower():
+                # In JS/TS/Py: flag if closing script tags ever outnumber preceding opening <script tags
+                if _has_unbalanced_script_close(seg):
                     hits.append(
                         (
                             "ERROR",
@@ -786,7 +806,7 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
         ):
             for m_ml in _MCP_MULTILINE_LITERAL_CLOSING_SCRIPT_RE.finditer(cleaned):
                 seg = m_ml.group(0)
-                if _MCP_SCRIPT_ESCAPE_RE.search(seg) or "<script" in seg.lower():
+                if _MCP_SCRIPT_ESCAPE_RE.search(seg) or not _has_unbalanced_script_close(seg):
                     continue
                 line_no = cleaned.count("\n", 0, m_ml.start()) + 1
                 hits.append(

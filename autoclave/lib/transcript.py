@@ -162,16 +162,27 @@ def extract_single_tool_entry(item: Any) -> tuple[str, dict[str, Any]] | None:
 def extract_tool_calls_from_record(obj: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     """Extract all structured tool calls from a single parsed transcript JSONL record."""
     calls: list[tuple[str, dict[str, Any]]] = []
+    seen_prior_shapes: set[tuple[str, str]] = set()
+
+    def _sig(parsed: tuple[str, dict[str, Any]]) -> tuple[str, str]:
+        return (parsed[0], json.dumps(parsed[1], sort_keys=True, default=str))
+
     for lk in TOOL_CALL_LIST_KEYS:
         seq = obj.get(lk)
         if isinstance(seq, list):
+            shape_sigs: list[tuple[str, str]] = []
             for entry in seq:
                 parsed = extract_single_tool_entry(entry)
                 if parsed is not None:
-                    calls.append(parsed)
+                    sig = _sig(parsed)
+                    if sig not in seen_prior_shapes:
+                        calls.append(parsed)
+                        shape_sigs.append(sig)
+            seen_prior_shapes.update(shape_sigs)
 
     content = obj.get("content")
     if isinstance(content, list):
+        shape_sigs = []
         for block in content:
             if not isinstance(block, dict):
                 continue
@@ -179,34 +190,41 @@ def extract_tool_calls_from_record(obj: dict[str, Any]) -> list[tuple[str, dict[
             if btype in TOOL_CALL_EVENT_TYPES:
                 parsed = extract_single_tool_entry(block)
                 if parsed is not None:
-                    calls.append(parsed)
+                    sig = _sig(parsed)
+                    if sig not in seen_prior_shapes:
+                        calls.append(parsed)
+                        shape_sigs.append(sig)
+        seen_prior_shapes.update(shape_sigs)
 
     for nk in TOOL_CALL_NESTED_KEYS:
         nested = obj.get(nk)
         if isinstance(nested, dict):
             parsed = extract_single_tool_entry(nested)
             if parsed is not None:
-                calls.append(parsed)
+                sig = _sig(parsed)
+                if sig not in seen_prior_shapes:
+                    calls.append(parsed)
+                    seen_prior_shapes.add(sig)
 
     if not calls:
         # Flat single-event record shapes
-        ev_type = str(obj.get("type") or obj.get("event") or obj.get("kind") or "").strip().lower().replace("_", "").replace("-", "")
-        if ev_type not in (
-            "toolresult",
-            "toolresponse",
-            "tooloutput",
-            "functionresult",
-            "functionresponse",
-            "functionoutput",
-            "mcpresult",
-            "mcpresponse",
-        ) and (
+        ev_labels = [
+            str(obj.get(k) or "").strip().lower().replace("_", "").replace("-", "")
+            for k in ("type", "event", "kind")
+            if obj.get(k)
+        ]
+        is_result_event = any(
+            any(tok in lbl for tok in ("result", "response", "output"))
+            for lbl in ev_labels
+        )
+        is_call_event = any(lbl in TOOL_CALL_EVENT_TYPES for lbl in ev_labels)
+        if not is_result_event and (
             isinstance(obj.get("tool"), str)
             or isinstance(obj.get("tool_name"), str)
             or isinstance(obj.get("toolName"), str)
             or isinstance(obj.get("function_name"), str)
             or isinstance(obj.get("functionName"), str)
-            or (ev_type in TOOL_CALL_EVENT_TYPES and isinstance(obj.get("name"), str))
+            or (is_call_event and isinstance(obj.get("name"), str))
         ):
             parsed = extract_single_tool_entry(obj)
             if parsed is not None:

@@ -1367,6 +1367,24 @@ class TestOptimizerScoring(unittest.TestCase):
                 self.assertFalse(ok, nested)
                 self.assertGreater(cnt, 0, nested)
 
+    def test_harden_brief_none_route_and_may_or_may_not_opposite(self):
+        eval_data = {
+            "mode": "single",
+            "targets": [{"slug": "s", "name": "s", "baseline_description": "Use when s."}],
+            "queries": [{"id": "q1", "split": "train", "should_trigger": False, "prompt": "unrelated"}],
+        }
+        attempts_data = [{"id": "a1", "results": [{"query_id": "q1", "routed_to": None, "status": "OK"}]}]
+        brief = optimizer_tools.build_rewriter_brief(eval_data, attempts_data, [])
+        self.assertEqual(brief["attempts"][0]["misses"], [])
+
+        attempts_blank = [{"id": "a2", "results": [{"query_id": "q1", "routed_to": "   ", "status": "OK"}]}]
+        brief_blank = optimizer_tools.build_rewriter_brief(eval_data, attempts_blank, [])
+        self.assertEqual(brief_blank["attempts"][0]["misses"], [])
+
+        res = optimizer_tools.desc_hygiene.check_description_drift("It may or may not write files.", "It writes files.")
+        self.assertEqual(res["check_warnings"], [])
+        self.assertEqual(optimizer_tools.desc_hygiene._opposites_of("Do not may or may not allow X."), {1: {0}})
+
 
 if __name__ == "__main__":
     unittest.main()

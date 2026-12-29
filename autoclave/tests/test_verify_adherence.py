@@ -1714,6 +1714,59 @@ class TestVerifyAndAdherence(unittest.TestCase):
 
         self.assertEqual(sarif._path_to_sarif_uri("C:\\Users\\Admin\\a\nb.py"), "file:///C:/Users/Admin/a%0Ab.py")
 
+    def test_harden_transcript_compound_result_and_dedup(self):
+        from lib import transcript
+
+        for ev in (
+            "server_tool_result",
+            "tool_invocation_result",
+            "mcp_tool_result",
+            "mcp_tool_response",
+            "custom_tool_output",
+            "tool_result_error",
+            "tool_output_chunk",
+            "function_response_delta",
+            "mcp_result_error",
+        ):
+            self.assertEqual(
+                transcript.extract_tool_calls_from_record({"type": ev, "tool_name": "read_file", "output": "ok"}),
+                [],
+                ev,
+            )
+        # type/event/kind shadowing must not hide a result event
+        self.assertEqual(
+            transcript.extract_tool_calls_from_record(
+                {"type": "message", "event": "tool_result", "tool_name": "bash", "args": {"cmd": "ls"}}
+            ),
+            [],
+        )
+        # Dual-encoded transcript should not duplicate the same call across shapes
+        self.assertEqual(
+            transcript.extract_tool_calls_from_record(
+                {
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "a"}}],
+                    "tool_call": {"name": "read_file", "args": {"Path": "a"}},
+                    "content": [{"type": "tool_use", "name": "read_file", "input": {"Path": "a"}}],
+                }
+            ),
+            [("read_file", {"Path": "a"})],
+        )
+        # Repeated calls inside the SAME shape remain preserved
+        self.assertEqual(
+            len(
+                transcript.extract_tool_calls_from_record(
+                    {
+                        "tool_calls": [
+                            {"name": "read_file", "args": {"Path": "a"}},
+                            {"name": "read_file", "args": {"Path": "a"}},
+                        ],
+                        "content": [{"type": "tool_use", "name": "read_file", "input": {"Path": "a"}}],
+                    }
+                )
+            ),
+            2,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

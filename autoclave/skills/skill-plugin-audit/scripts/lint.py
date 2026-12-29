@@ -30,6 +30,7 @@ from lib.constants import (
     MD_LINK_RE,
     SKIP_DIRS,
     _path_within,
+    get_candidate_roots,
     is_link_or_junction,
     parse_harnesses,
     read_json_object,
@@ -1018,6 +1019,18 @@ def cmd_lint(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     workspace = Path(args.workspace).expanduser() if getattr(args, "workspace", None) else None
+    pins_arg = getattr(args, "pins", None)
+    pin_data: dict[str, Any] | None = None
+    if pins_arg:
+        from pins import load_pins  # lazy import to avoid circular dependency
+
+        try:
+            pin_data = load_pins(Path(pins_arg))
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    home: Path | None = None
     if args.inventory:
         inv_path = Path(args.inventory)
         if not inv_path.is_file():
@@ -1090,6 +1103,65 @@ def cmd_lint(args: argparse.Namespace) -> int:
         return 2
 
     _check_cross_harness_collisions(inv, target_spec, target_skills, findings)
+
+    if pin_data is not None:
+        from pins import collect_pin_data, verify_pins  # lazy import
+
+        try:
+            if args.inventory:
+                inv_harnesses = inv.get("harnesses")
+                pin_harnesses = parse_harnesses(inv_harnesses) if inv_harnesses is not None else harnesses
+            else:
+                pin_harnesses = harnesses
+
+            follow_root_links = False
+            if target_spec != "machine":
+                if resolved_root_path is None:
+                    raise ValueError(f"Could not resolve target root for {target_spec!r}")
+                if is_link_or_junction(resolved_root_path):
+                    try:
+                        resolved_target = resolved_root_path.resolve(strict=True)
+                    except (OSError, RuntimeError) as exc:
+                        raise ValueError(f"target root {resolved_root_path} is a broken symlink/junction: {exc}") from exc
+                    if not resolved_target.is_dir():
+                        raise ValueError(f"target root {resolved_root_path} resolves to non-directory {resolved_target}")
+                    follow_root_links = True
+                pin_roots = [resolved_root_path]
+            elif args.inventory and not args.home and not getattr(args, "workspace", None):
+                if "candidate_roots" in inv:
+                    inv_roots = inv["candidate_roots"]
+                    if not isinstance(inv_roots, list) or any(not isinstance(r, str) for r in inv_roots):
+                        raise ValueError("malformed 'candidate_roots' in inventory JSON (expected list of strings)")
+                else:
+                    inv_roots = inv.get("roots_scanned", [])
+                    if not isinstance(inv_roots, list) or any(not isinstance(r, str) for r in inv_roots):
+                        raise ValueError("malformed 'roots_scanned' in inventory JSON (expected list of strings)")
+                    print(
+                        "WARNING: inventory JSON lacks 'candidate_roots'; falling back to 'roots_scanned' "
+                        "(newly created harness roots will not be checked; pass --home or regenerate inventory)",
+                        file=sys.stderr,
+                    )
+                pin_roots = [Path(r) for r in inv_roots]
+            else:
+                pin_home = home if home is not None else (Path(args.home).expanduser() if args.home else Path.home())
+                inv_ws_raw = inv.get("workspace") if args.inventory else None
+                pin_ws = (
+                    workspace
+                    if workspace is not None
+                    else (Path(inv_ws_raw).expanduser() if isinstance(inv_ws_raw, str) and inv_ws_raw.strip() else None)
+                )
+                pin_roots = list(get_candidate_roots(pin_home, harnesses=pin_harnesses, workspace=pin_ws).values())
+
+            current_pin_data = collect_pin_data(
+                pin_roots,
+                target_label=target_spec,
+                harnesses=pin_harnesses,
+                follow_root_links=follow_root_links,
+            )
+            findings.extend(verify_pins(pin_data, current_pin_data))
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
 
     err_count = sum(1 for f in findings if f["severity"] == "ERROR")
     warn_count = sum(1 for f in findings if f["severity"] == "WARNING")

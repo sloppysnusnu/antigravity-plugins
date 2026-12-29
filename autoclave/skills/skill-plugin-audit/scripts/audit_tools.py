@@ -3,6 +3,7 @@
 
 Subcommands:
   snapshot         Capture SHA-256 hashes of all files under target roots.
+  pin              Create or selectively update a TOFU hash-pin lockfile (pins.json).
   inventory        Scan installed skills, plugins, rules, hooks, and MCP configs.
   lint             Run static checks on skills/plugins/rules/hooks/MCP files.
   check-adherence  Verify a subagent transcript followed the SKILL.md procedure.
@@ -55,6 +56,13 @@ from lib.yaml_frontmatter import (  # noqa: E402
 )
 from lint import cmd_lint  # noqa: E402
 from runner_checks import has_unpinned_runner  # noqa: E402
+
+
+def cmd_pin(args: argparse.Namespace) -> int:
+    """Lazy wrapper so non-pin commands skip parsing pins.py and pins_store.py."""
+    from pins import cmd_pin as _cmd_pin
+
+    return _cmd_pin(args)
 from sarif import build_sarif_report  # noqa: E402
 from verify import cmd_verify  # noqa: E402
 
@@ -74,6 +82,7 @@ __all__ = [
     "cmd_check_adherence",
     "cmd_inventory",
     "cmd_lint",
+    "cmd_pin",
     "cmd_snapshot",
     "cmd_verify",
     "estimate_tokens",
@@ -102,6 +111,18 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--harness", default="antigravity", help="CSV of harnesses (antigravity,claude-code,cursor,codex,gemini-cli) or 'all' (default: antigravity).")
     ps.add_argument("--workspace", help="Optional workspace directory for project-local harness roots.")
     ps.set_defaults(func=cmd_snapshot)
+
+    pp = sub.add_parser("pin", help="Create or selectively update a TOFU pins.json lockfile for MCP schemas, configs, and assets.")
+    pp.add_argument("--out", help="Output pins.json path (creation mode; mutually exclusive with --pins/--update).")
+    pp.add_argument("--pins", help="Existing pins.json lockfile path (update mode; requires --update).")
+    pp.add_argument("--update", metavar="SELECTOR", help="Re-approve a pinned entry (<server>/<tool>, <norm_path>#<server>, <norm_path>, or <server>/ prefix).")
+    pp.add_argument("--target", help="Optional target scope: 'plugin:<name>' or 'skill:<slug-or-name>'.")
+    pp.add_argument("--home", help="Override home directory (for testing).")
+    pp.add_argument("--harness", default="antigravity", help="CSV of harnesses (antigravity,claude-code,cursor,codex,gemini-cli) or 'all' (default: antigravity).")
+    pp.add_argument("--workspace", help="Optional workspace directory for project-local harness roots.")
+    pp.add_argument("--allow-errors", action="store_true", help="Allow creating a baseline pins.json even when static lint reports ERROR findings.")
+    pp.add_argument("--allow-in-root", action="store_true", help="Allow writing pins.json inside a scanned root directory.")
+    pp.set_defaults(func=cmd_pin)
 
     pi = sub.add_parser("inventory", help="Discover skills, plugins, rules, stray items, and token budget.")
     pi.add_argument("--out", required=True, help="Output inventory.json path.")
@@ -136,6 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--skip-security-deep", action="store_true", help="Skip deep security checks (hooks RCE, MCP transport/posture, prompt-injection markers, Python AST sinks, JSON env secrets).")
     pl.add_argument("--skip-mcp-deep", action="store_true", help="Skip deep static MCP schema and CVE-class checks (tool name/schema/bloat, wildcard bind/Origin, shell exec, unsafe HTML/CSP, stdio shutdown).")
     pl.add_argument("--exclude-tests", action="store_true", help="Skip security, AST, JSON, Unicode, and MCP checks on files under test directories (tests/, __tests__/, test/).")
+    pl.add_argument("--pins", help="Optional TOFU pins.json lockfile path to verify for MCP tool rug pulls, config drift, and silent edits.")
     pl.add_argument("--home", help="Override home directory (for testing).")
     pl.add_argument("--harness", default="antigravity", help="CSV of harnesses (antigravity,claude-code,cursor,codex,gemini-cli) or 'all' (default: antigravity).")
     pl.add_argument("--workspace", help="Optional workspace directory for project-local harness roots.")

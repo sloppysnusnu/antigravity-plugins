@@ -321,10 +321,15 @@ def build_rewriter_brief(
                 exp_val = tq.get("expected")
                 if exp_val is None and tq.get("should_trigger") is False:
                     exp_val = "NONE"
+                routed_norm = (
+                    "NONE"
+                    if (routed is None or (isinstance(routed, str) and not routed.strip()))
+                    else routed
+                )
                 routed_match = (
-                    routed.strip().lower() == exp_val.strip().lower()
-                    if isinstance(routed, str) and isinstance(exp_val, str)
-                    else routed == exp_val
+                    routed_norm.strip().lower() == exp_val.strip().lower()
+                    if isinstance(routed_norm, str) and isinstance(exp_val, str)
+                    else routed_norm == exp_val
                 )
                 if routed_match and status_ok:
                     continue
