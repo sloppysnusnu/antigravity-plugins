@@ -1,0 +1,12 @@
+{
+  "name": "autoclave",
+  "displayName": "Autoclave",
+  "version": "1.0.0",
+  "description": "Audit installed Antigravity skills, plugins, rules, hooks, and MCP configs, and optimize owned skill trigger descriptions against the host catalog.",
+  "logo": "assets/logo.jpg",
+  "suggestedPrompts": [
+    "Run a full audit of all installed skills, plugins, rules, hooks, and MCP configs",
+    "Audit a single skill or plugin for lint issues, bloat, and trigger collisions",
+    "Optimize an owned skill's trigger description against the full host catalog"
+  ]
+}

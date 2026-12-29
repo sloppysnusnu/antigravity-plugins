@@ -4,7 +4,7 @@ Portable Antigravity plugins and standalone Agent Skills for LLM engineering, Mi
 
 ## Quick Install
 
-- **Plugins** (`llm-engineering/`, `minecraft-modding/`, `wild-brainstorm/`):
+- **Plugins** (`autoclave/`, `llm-engineering/`, `minecraft-modding/`, `wild-brainstorm/`):
   - **Windows:** copy into `%USERPROFILE%\.gemini\config\plugins\`
   - **macOS / Linux:** copy into `~/.gemini/config/plugins/`
 - **Standalone Skills** (`skills/*`):
@@ -13,7 +13,12 @@ Portable Antigravity plugins and standalone Agent Skills for LLM engineering, Mi
 
 ---
 
-## Plugins (3)
+## Plugins (4)
+
+### `autoclave`
+Zero-dependency Python 3 auditing and trigger-optimization plugin for Antigravity skills, plugins, rules, hooks, and MCP configs:
+- `skill-plugin-audit` — Read-only machine-wide or single-target audit with deterministic snapshot integrity, YAML/link/AST/secret/RCE/MCP/prompt-injection linting, and Phase 3/4 completeness verification (`audit_tools.py`)
+- `skill-trigger-optimizer` — Evidence-backed skill description and trigger-collision optimizer with paired train/holdout scoring, transcript zero-tool verification, and portable slop/fact-drift hygiene (`optimizer_tools.py`, `desc_hygiene.py`)
 
 ### `llm-engineering`
 End-to-end LLM engineering skills with 5 zero-dependency Python 3 calculators and validators:
