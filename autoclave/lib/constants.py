@@ -346,7 +346,7 @@ def _is_loopback_host(host: str) -> bool:
 
 def _path_within(child: Path, parent: Path) -> bool:
     try:
-        child.relative_to(parent)
+        Path(os.path.normpath(str(child))).relative_to(Path(os.path.normpath(str(parent))))
         return True
     except ValueError:
         return False

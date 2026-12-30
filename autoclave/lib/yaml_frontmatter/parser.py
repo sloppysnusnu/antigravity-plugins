@@ -294,7 +294,10 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                             if fc == "#" and (fk_i == 0 or first_ls[fk_i - 1] in (" ", "\t")):
                                 break
                             if fc in ('"', "'"):
-                                if _is_flow_quote_start(first_ls, fk_i) or (fk_i > 0 and first_ls[fk_i - 1] == ":" and fk_colon_after_cq):
+                                if (
+                                    (_is_flow_quote_start(first_ls, fk_i) or (fk_i > 0 and first_ls[fk_i - 1] == ":" and fk_colon_after_cq))
+                                    and not (fk_i > 0 and first_ls[fk_i - 1] == ":" and not fk_colon_after_cq)
+                                ):
                                     fq_k = fc
                                     fk_i += 1
                                     continue
@@ -608,7 +611,7 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
             break
         if not is_dup_key:
             plain_val = "".join(plain_out)
-            if ": " in plain_val or ":\t" in plain_val or plain_val.endswith(":"):
+            if ": " in plain_val or ":\t" in plain_val or ":\n" in plain_val or ":\r" in plain_val or plain_val.endswith(":"):
                 errors.append(f"Key {key!r} (line {lineno}): Unquoted ':' in plain scalar value")
             mapping[key] = plain_val
 

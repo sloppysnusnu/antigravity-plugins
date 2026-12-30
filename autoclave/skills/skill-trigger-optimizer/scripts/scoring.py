@@ -171,7 +171,7 @@ def score_batch(
         by_qid[qid] = []
     for r in results:
         qid = r.get("query_id")
-        if qid not in by_qid:
+        if not isinstance(qid, str) or qid not in by_qid:
             raise ValueError(f"Result references unknown query_id {qid!r} not in active split.")
         by_qid[qid].append(r)
 
@@ -430,10 +430,10 @@ def select_train_finalist(
         if "total_desc_len" not in c:
             raise ValueError("Candidate missing required 'total_desc_len'.")
         fp_val = c["train_fp_count"] if "train_fp_count" in c else c["fp_count"]
-        _strict_nonneg_int(fp_val, "fp_count")
-        _strict_nonneg_int(c.get("run_fp_count", 0), "run_fp_count")
+        fp_int = _strict_nonneg_int(fp_val, "fp_count")
+        rfp_int = _strict_nonneg_int(c.get("run_fp_count", 0), "run_fp_count")
         passed_val = c["train_passed"] if "train_passed" in c else c["query_passed"]
-        _strict_nonneg_int(passed_val, "passed")
+        passed_int = _strict_nonneg_int(passed_val, "passed")
         _strict_nonneg_int(c["total_desc_len"], "total_desc_len")
         for dkey in ("query_total", "run_total"):
             if dkey in c and c[dkey] is not None:
@@ -441,6 +441,26 @@ def select_train_finalist(
                 if dval <= 0:
                     raise ValueError(f"Invalid non-positive {dkey} in candidate: {dval}")
                 seen_denoms[dkey].add(dval)
+                if dkey == "query_total":
+                    if passed_int > dval:
+                        raise ValueError(f"Candidate passed ({passed_int}) exceeds query_total ({dval}).")
+                    if fp_int > dval:
+                        raise ValueError(f"Candidate fp_count ({fp_int}) exceeds query_total ({dval}).")
+                    if passed_int + fp_int > dval:
+                        raise ValueError(
+                            f"Candidate passed + fp_count ({passed_int} + {fp_int}) exceeds query_total ({dval})."
+                        )
+                elif dkey == "run_total":
+                    if "run_correct" in c and c["run_correct"] is not None:
+                        rc_int = _strict_nonneg_int(c["run_correct"], "run_correct")
+                        if rc_int > dval:
+                            raise ValueError(f"Candidate run_correct ({rc_int}) exceeds run_total ({dval}).")
+                        if rc_int + rfp_int > dval:
+                            raise ValueError(
+                                f"Candidate run_correct + run_fp_count ({rc_int} + {rfp_int}) exceeds run_total ({dval})."
+                            )
+                    if rfp_int > dval:
+                        raise ValueError(f"Candidate run_fp_count ({rfp_int}) exceeds run_total ({dval}).")
             else:
                 missing_denoms[dkey] += 1
         if "mode" in c and c["mode"] is not None:
@@ -511,7 +531,7 @@ def evaluate_holdout_gate(
                 "accepted": False,
                 "reason": f"Mode mismatch or invalid mode: baseline={b_mode!r} vs finalist={f_mode!r}.",
             }
-    for denom in ("query_total", "run_total"):
+    for denom, num_key in (("query_total", "query_passed"), ("run_total", "run_correct")):
         in_b, in_f = denom in baseline, denom in finalist
         if not in_b and not in_f:
             continue
@@ -523,7 +543,9 @@ def evaluate_holdout_gate(
         try:
             b_denom = _strict_nonneg_int(baseline[denom], f"baseline {denom}")
             f_denom = _strict_nonneg_int(finalist[denom], f"finalist {denom}")
-        except ValueError as exc:
+            b_num = _strict_nonneg_int(baseline[num_key], f"baseline {num_key}")
+            f_num = _strict_nonneg_int(finalist[num_key], f"finalist {num_key}")
+        except (KeyError, ValueError) as exc:
             return {"accepted": False, "reason": str(exc)}
         if b_denom <= 0 or f_denom <= 0:
             return {
@@ -534,6 +556,27 @@ def evaluate_holdout_gate(
             return {
                 "accepted": False,
                 "reason": f"Denominator mismatch on {denom}: baseline={b_denom} vs finalist={f_denom}.",
+            }
+        if b_num > b_denom or f_num > f_denom:
+            return {
+                "accepted": False,
+                "reason": f"Numerator {num_key} exceeds {denom}: baseline={b_num}/{b_denom} vs finalist={f_num}/{f_denom}.",
+            }
+        fp_key = "fp_count" if denom == "query_total" else "run_fp_count"
+        b_fp_d = b_fp if denom == "query_total" else b_rfp
+        f_fp_d = f_fp if denom == "query_total" else f_rfp
+        if b_fp_d > b_denom or f_fp_d > f_denom:
+            return {
+                "accepted": False,
+                "reason": f"Numerator {fp_key} exceeds {denom}: baseline={b_fp_d}/{b_denom} vs finalist={f_fp_d}/{f_denom}.",
+            }
+        if b_num + b_fp_d > b_denom or f_num + f_fp_d > f_denom:
+            return {
+                "accepted": False,
+                "reason": (
+                    f"Sum {num_key}+{fp_key} exceeds {denom}: "
+                    f"baseline={b_num}+{b_fp_d}/{b_denom} vs finalist={f_num}+{f_fp_d}/{f_denom}."
+                ),
             }
     if f_fp > b_fp or f_rfp > b_rfp:
         fp_res: dict[str, Any] = {

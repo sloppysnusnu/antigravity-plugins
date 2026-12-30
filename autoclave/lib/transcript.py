@@ -142,12 +142,12 @@ def extract_single_tool_entry(item: Any) -> tuple[str, dict[str, Any]] | None:
     fn = item.get("function")
     if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
         fn_args = None
-        for ak in ("arguments", "args", "input"):
+        for ak in ("arguments", "args", "input", "parameters", "params"):
             if ak in fn and fn[ak] is not None:
                 fn_args = fn[ak]
                 break
         return fn["name"].strip(), _parse_tool_args(fn_args)
-    for name_key in ("name", "tool", "tool_name", "toolName", "function_name", "functionName"):
+    for name_key in ("tool_name", "toolName", "function_name", "functionName", "tool", "name"):
         raw_name = item.get(name_key)
         if isinstance(raw_name, str) and raw_name.strip():
             raw_args = None
@@ -225,6 +225,7 @@ def extract_tool_calls_from_record(obj: dict[str, Any]) -> list[tuple[str, dict[
             or isinstance(obj.get("function_name"), str)
             or isinstance(obj.get("functionName"), str)
             or (is_call_event and isinstance(obj.get("name"), str))
+            or (is_call_event and isinstance(obj.get("function"), dict))
         ):
             parsed = extract_single_tool_entry(obj)
             if parsed is not None:

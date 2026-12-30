@@ -85,13 +85,14 @@ def _unwrap_uri_or_ext_path(raw: str) -> str:
         if dec == s_dec:
             break
         s_dec = dec
-    if raw_s.lower().startswith("file://"):
+    if raw_s.lower().startswith("file://") or s_dec.lower().startswith("file://"):
         # Handle Windows extended-length `?` before urlparse() truncates it as a query string
         m_ext_uri = re.match(r"(?i)^file://(?:localhost)?[/\\]*([/\\]{2}[?.][/\\].*)$", s_dec)
         if m_ext_uri:
             s = m_ext_uri.group(1)
         else:
-            parsed_u = urllib.parse.urlparse(raw_s)
+            parse_src = raw_s if raw_s.lower().startswith("file://") else s_dec
+            parsed_u = urllib.parse.urlparse(parse_src)
             uri_path = parsed_u.path or ""
             for _ in range(3):
                 dec_up = urllib.parse.unquote(uri_path)
@@ -124,26 +125,31 @@ def _is_red_forbidden_path(raw_path: str, audit_dir: Path | None) -> bool:
     norm_low = norm.lower()
     if audit_dir is not None:
         audit_resolved = audit_dir.resolve()
+        resolved_abs = False
         try:
             cand = Path(decoded.strip().strip('"').strip("'"))
             if cand.is_absolute():
-                if _path_within(cand.resolve(), audit_resolved):
+                cand_res = cand.resolve()
+                resolved_abs = True
+                if _path_within(cand_res, audit_resolved):
                     return False
         except OSError:
             pass
-        norm_clean = posixpath.normpath(norm_low)
-        audit_norm = posixpath.normpath(_norm_slash_path(str(audit_resolved)).lower())
-        if norm_clean == audit_norm or norm_clean.startswith(audit_norm + "/"):
-            return False
-    base = norm_low.split("?", 1)[0].split("#", 1)[0].rsplit("/", 1)[-1]
-    if base == "skill.md":
-        return True
-    if norm_low in (".agents", ".gemini"):
-        return True
-    if "/.agents/" in norm_low or norm_low.startswith(".agents/") or norm_low.endswith("/.agents"):
-        return True
-    if "/.gemini/" in norm_low or norm_low.startswith(".gemini/") or norm_low.endswith("/.gemini"):
-        return True
+        if not resolved_abs:
+            norm_clean = posixpath.normpath(norm_low)
+            audit_norm = posixpath.normpath(_norm_slash_path(str(audit_resolved)).lower())
+            if norm_clean == audit_norm or norm_clean.startswith(audit_norm + "/"):
+                return False
+    for cand_norm in (
+        posixpath.normpath(norm_low.split("?", 1)[0].split("#", 1)[0]),
+        posixpath.normpath(norm_low),
+    ):
+        parts = [p.split(":", 1)[0].rstrip(". ") if not re.fullmatch(r"[a-z]:", p) else p for p in cand_norm.split("/")]
+        base = parts[-1] if parts else ""
+        if base == "skill.md":
+            return True
+        if any(seg in (".agents", ".gemini") for seg in parts):
+            return True
     return False
 
 
@@ -256,8 +262,8 @@ def _extract_command_red_contamination(cmd_text: str, audit_dir: Path | None) ->
         if _is_red_forbidden_path(check_tok, audit_dir):
             hits.append(check_tok)
             continue
-        # Also scan embedded path-like tokens inside quoted inline code (e.g. python -c "open('SKILL.md')")
-        for sub in re.findall(r"""[^\s"'`(),;]+""", check_tok):
+        # Also scan embedded path-like tokens inside quoted inline code or unquoted shell operators
+        for sub in re.findall(r"""[^\s"'`(),;|><&=]+""", check_tok):
             if _is_red_forbidden_path(sub, audit_dir):
                 hits.append(sub)
                 break
@@ -532,6 +538,24 @@ def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any
             errs.append(f"{slug}: adherence.skill_inline must be boolean (got {adh['skill_inline']!r})")
         else:
             skill_inline = adh["skill_inline"]
+
+    if "status" in adh:
+        st_val = adh["status"]
+        if not isinstance(st_val, str) or st_val not in ("PASS", "FAIL"):
+            errs.append(f"{slug}: adherence.status must be 'PASS' or 'FAIL' (got {st_val!r})")
+        else:
+            if d.get("pristine") is True and st_val != "PASS":
+                errs.append(f"{slug}: pristine=true requires adherence.status='PASS' (got {st_val!r})")
+            has_fail_signal = (
+                (isinstance(viols, list) and len(viols) > 0)
+                or (is_int(req_c) and is_int(pass_c) and pass_c < req_c)
+                or (adh.get("contaminated") is True)
+                or (isinstance(adh.get("contaminated_paths"), list) and len(adh["contaminated_paths"]) > 0)
+            )
+            if st_val == "PASS" and has_fail_signal:
+                errs.append(f"{slug}: adherence.status='PASS' contradicts violations/failed checks/contamination")
+            elif st_val == "FAIL" and not has_fail_signal and adh.get("skill_md_read") is not False:
+                errs.append(f"{slug}: adherence.status='FAIL' contradicts 0 violations and all checks passed")
 
     if "skill_md_read" in adh:
         if not isinstance(adh["skill_md_read"], bool):

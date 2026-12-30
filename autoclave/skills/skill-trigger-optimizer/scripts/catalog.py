@@ -162,6 +162,8 @@ def resolve_owned_targets(
     if raw.startswith("skill:"):
         mode = "single"
         specs = [raw[len("skill:") :].strip()]
+        if not specs[0]:
+            raise ValueError(f"Invalid skill target '{target_spec}': expected skill:<slug>.")
     elif raw.startswith("pair:"):
         mode = "pair"
         specs = [s.strip() for s in raw[len("pair:") :].split(",") if s.strip()]

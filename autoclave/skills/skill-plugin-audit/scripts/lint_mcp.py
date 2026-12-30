@@ -155,14 +155,40 @@ def _find_mcp_transport_issues(obj: Any) -> list[tuple[str, str]]:
 
 
 
-def _find_json_needle_line(raw_text: str, needle: str) -> int | None:
+def _find_json_needle_line(raw_text: str, needle: str, *, start_line: int | None = None) -> int | None:
     if not needle:
         return None
-    idx = raw_text.find(needle)
-    if idx == -1:
-        esc = json.dumps(needle)[1:-1]
-        if esc != needle:
-            idx = raw_text.find(esc)
+    start_pos = 0
+    if start_line is not None and start_line > 1:
+        pos = 0
+        for _ in range(start_line - 1):
+            nl = raw_text.find("\n", pos)
+            if nl == -1:
+                pos = len(raw_text)
+                break
+            pos = nl + 1
+        start_pos = pos
+    candidates = [needle]
+    if len(needle) >= 2 and needle[0] == '"' and needle[-1] == '"':
+        esc_inner = json.dumps(needle[1:-1], ensure_ascii=True)
+        if esc_inner not in candidates:
+            candidates.append(esc_inner)
+        esc_inner_u = json.dumps(needle[1:-1], ensure_ascii=False)
+        if esc_inner_u not in candidates:
+            candidates.append(esc_inner_u)
+    esc = json.dumps(needle)[1:-1]
+    if esc not in candidates:
+        candidates.append(esc)
+    idx = -1
+    for cand in candidates:
+        idx = raw_text.find(cand, start_pos)
+        if idx != -1:
+            break
+    if idx == -1 and start_pos > 0:
+        for cand in candidates:
+            idx = raw_text.find(cand)
+            if idx != -1:
+                break
     if idx == -1:
         return None
     return raw_text.count("\n", 0, idx) + 1
@@ -250,7 +276,7 @@ def _find_mcp_tool_schema_issues(obj: Any, fp: Path, raw_text: str) -> list[tupl
                 break
         if schema_key is not None:
             schema = tool[schema_key]
-            schema_line = _find_json_needle_line(raw_text, f'"{schema_key}"') or line
+            schema_line = _find_json_needle_line(raw_text, f'"{schema_key}"', start_line=line) or line
             if not isinstance(schema, dict):
                 hits.append(
                     (
@@ -440,6 +466,23 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
         env_split_expansions = 0
         while idx < len(tokens):
             b = _norm_cmd_base(tokens[idx])
+            if b == "wsl":
+                wi = idx + 1
+                wsl_val_flags = {"-d", "--distribution", "-u", "--user", "--cd", "--exec", "-e", "--shell-type"}
+                while wi < len(tokens):
+                    wa = _unquote_shell_token(tokens[wi].strip())
+                    if wa == "--" or wa.lower() in ("-e", "--exec"):
+                        wi += 1
+                        break
+                    if wa.lower() in wsl_val_flags and wi + 1 < len(tokens):
+                        wi += 2
+                        continue
+                    if wa.startswith("-"):
+                        wi += 1
+                        continue
+                    break
+                idx = wi
+                continue
             if b not in _PIPE_WRAPPERS:
                 break
             start = idx + 1
@@ -507,9 +550,20 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                     skip_opt_val = True
                     continue
                 if re.match(r"^[-+][a-bd-zA-Z]*[oO].+$", tu):
+                    after_o = re.split(r"[oO]", tu, maxsplit=1)[1]
+                    _set_o_names = {
+                        "allexport", "braceexpand", "emacs", "errexit", "errtrace", "functrace", "hashall",
+                        "histexpand", "history", "ignoreeof", "interactive-comments", "keyword", "monitor",
+                        "noclobber", "noexec", "noglob", "nolog", "notify", "nounset", "onecmd", "physical",
+                        "pipefail", "posix", "privileged", "verbose", "vi", "xtrace",
+                    }
+                    if after_o.lower() not in _set_o_names and "c" in after_o and re.fullmatch(r"[-+][a-zA-Z]+", tu) and i + 1 < len(rest):
+                        is_shell_exec = True
+                        payload = " ".join(rest[i + 2 :])
+                        break
                     continue
-                if re.fullmatch(r"-[a-z]*c[a-z]*", tu):
-                    if re.fullmatch(r"-[a-z]*c[a-z]*[oO]", tu) and i + 1 < len(rest):
+                if re.fullmatch(r"[-+][a-zA-Z]*c[a-zA-Z]*", tu):
+                    if re.fullmatch(r"[-+][a-zA-Z]*c[a-zA-Z]*[oO]", tu) and i + 1 < len(rest):
                         is_shell_exec = True
                         payload = " ".join(rest[i + 2 :])
                         break
@@ -659,6 +713,43 @@ def _strip_single_line_comments(text: str, ext: str) -> str:
                 continue
             if ln[i : i + plen] == prefix:
                 break
+            if not is_py and ch == "/":
+                prev_txt = "".join(buf).rstrip()
+                prev_ch = prev_txt[-1] if prev_txt else ""
+                is_postfix_inc_dec = prev_txt.endswith(("++", "--"))
+                is_regex_ctx = (
+                    not is_postfix_inc_dec
+                    and (
+                        not prev_ch
+                        or prev_ch in "=(,:;!&|?{[~^+-*%"
+                        or bool(re.search(r"\b(?:return|typeof|void|delete|in|of|case|throw|new|yield|await)\Z", prev_txt))
+                    )
+                )
+                if is_regex_ctx:
+                    # Scan JS/TS regex literal `/.../` so `//` inside regex does not truncate the line
+                    j = i + 1
+                    in_cc = False
+                    r_esc = False
+                    found_end = False
+                    while j < n:
+                        rc = ln[j]
+                        if r_esc:
+                            r_esc = False
+                        elif rc == "\\":
+                            r_esc = True
+                        elif rc == "[":
+                            in_cc = True
+                        elif rc == "]" and in_cc:
+                            in_cc = False
+                        elif rc == "/" and not in_cc:
+                            found_end = True
+                            j += 1
+                            break
+                        j += 1
+                    if found_end:
+                        buf.append(ln[i:j])
+                        i = j
+                        continue
             buf.append(ch)
             i += 1
         out_lines.append("".join(buf))

@@ -142,8 +142,9 @@ def build_sarif_report(
         if prev_level is None or level_rank[level] > level_rank[prev_level]:
             rule_levels[code] = level
 
+        raw_path = f.get("path")
         phys_loc: dict[str, Any] = {
-            "artifactLocation": {"uri": _path_to_sarif_uri(str(f.get("path", "")), base_dir=base_dir)},
+            "artifactLocation": {"uri": _path_to_sarif_uri("" if raw_path is None else str(raw_path), base_dir=base_dir)},
         }
         line_no = f.get("line")
         if isinstance(line_no, int) and not isinstance(line_no, bool) and line_no >= 1:

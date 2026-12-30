@@ -163,6 +163,8 @@ def verify_pins(pin_data: dict[str, Any], current_pin_data: dict[str, Any]) -> l
 
     pinned_files = _norm_key_map(pin_data["files"])
     current_files = _norm_key_map(current_pin_data["files"])
+    pinned_non_mcp = _norm_key_map(pin_data.get("non_mcp_files", {}))
+    current_non_mcp = _norm_key_map(current_pin_data.get("non_mcp_files", {}))
     for fk in sorted(pinned_files):
         p_path, p_hash = pinned_files[fk]
         p_norm = normalize_pin_path(p_path)
@@ -170,7 +172,13 @@ def verify_pins(pin_data: dict[str, Any], current_pin_data: dict[str, Any]) -> l
             findings.append(_finding("ERROR", "PINNED_ITEM_REMOVED", p_norm, f"Pinned file removed: {p_norm}"))
             continue
         c_path, c_hash = current_files[fk]
-        if p_hash != c_hash and fk not in suppressed_file_keys:
+        in_p_nm = fk in pinned_non_mcp
+        in_c_nm = fk in current_non_mcp
+        non_mcp_changed = (
+            (in_p_nm and in_c_nm and pinned_non_mcp[fk][1] != current_non_mcp[fk][1])
+            or (in_p_nm != in_c_nm and bool(pinned_non_mcp or current_non_mcp))
+        )
+        if p_hash != c_hash and (fk not in suppressed_file_keys or non_mcp_changed):
             c_norm = normalize_pin_path(c_path)
             findings.append(_finding("ERROR", "PINNED_FILE_MODIFIED", c_norm, f"Pinned file modified: {c_norm}"))
 
@@ -289,6 +297,21 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
     files_refreshed: list[str] = []
     files_left_untouched: list[str] = []
     affected_sources: dict[str, str] = {}  # cmp_key -> display norm_path
+    new_non_mcp: dict[str, str] = dict(pin_data.get("non_mcp_files", {}))
+    cur_non_mcp_map = _norm_key_map(current_pin_data.get("non_mcp_files", {}))
+    pin_non_mcp_map = _norm_key_map(new_non_mcp)
+
+    def _sync_non_mcp_for_key(fk_cmp: str) -> None:
+        old_nm = pin_non_mcp_map.get(fk_cmp)
+        if fk_cmp in cur_non_mcp_map:
+            c_nm_path, c_nm_hash = cur_non_mcp_map[fk_cmp]
+            if old_nm is not None and old_nm[0] != c_nm_path:
+                new_non_mcp.pop(old_nm[0], None)
+            new_non_mcp[c_nm_path] = c_nm_hash
+            pin_non_mcp_map[fk_cmp] = (c_nm_path, c_nm_hash)
+        elif old_nm is not None:
+            new_non_mcp.pop(old_nm[0], None)
+            pin_non_mcp_map.pop(fk_cmp, None)
 
     def _tool_cmp_key(k: str) -> str:
         if "#tool-" in k:
@@ -344,6 +367,7 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
                 del new_files[key]
                 removed.append(key)
                 files_refreshed.append(key)
+            _sync_non_mcp_for_key(f_cmp)
             # When approving an explicit file path, also sync its tools/servers
             cur_tool_cmp = {_tool_cmp_key(tk): (tk, tv) for tk, tv in cur_tools.items() if _cmp_key(normalize_pin_path(tv["source"])) == f_cmp}
             for tk in list(new_tools):
@@ -370,7 +394,13 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
     f_cur_map = _norm_key_map(cur_files)
     for src_cmp in sorted(affected_sources):
         src_norm = affected_sources[src_cmp]
-        if _source_has_unapproved_siblings(src_cmp, new_tools, cur_tools, new_servers, cur_servers):
+        in_p_nm = src_cmp in pin_non_mcp_map
+        in_c_nm = src_cmp in cur_non_mcp_map
+        non_mcp_drifted = (
+            (in_p_nm and in_c_nm and pin_non_mcp_map[src_cmp][1] != cur_non_mcp_map[src_cmp][1])
+            or (in_p_nm != in_c_nm and bool(pin_non_mcp_map or cur_non_mcp_map))
+        )
+        if non_mcp_drifted or _source_has_unapproved_siblings(src_cmp, new_tools, cur_tools, new_servers, cur_servers):
             files_left_untouched.append(src_norm)
             continue
         if src_cmp in f_cur_map:
@@ -378,10 +408,12 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
             if src_cmp in f_pin_map and f_pin_map[src_cmp][0] != c_path:
                 del new_files[f_pin_map[src_cmp][0]]
             new_files[c_path] = c_hash
+            _sync_non_mcp_for_key(src_cmp)
             files_refreshed.append(c_path)
         elif src_cmp in f_pin_map:
             old_path = f_pin_map[src_cmp][0]
             del new_files[old_path]
+            _sync_non_mcp_for_key(src_cmp)
             removed.append(old_path)
             files_refreshed.append(old_path)
 
@@ -390,6 +422,7 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
         "target": pin_data["target"],
         "harnesses": list(pin_data["harnesses"]),
         "files": new_files,
+        "non_mcp_files": new_non_mcp,
         "mcp_tools": new_tools,
         "mcp_servers": new_servers,
     }

@@ -7,6 +7,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -287,6 +288,17 @@ def build_rewriter_brief(
     if not isinstance(raw_attempts, list):
         raise ValueError("attempts.attempts must be a list.")
 
+    target_names_lower = {
+        str(t.get("name") or t.get("slug") or "").strip().lower()
+        for t in targets
+        if str(t.get("name") or t.get("slug") or "").strip()
+    }
+    target_names_lower.update(
+        str(t.get("slug") or "").strip().lower()
+        for t in targets
+        if str(t.get("slug") or "").strip()
+    )
+
     sanitized_attempts: list[dict[str, Any]] = []
     for att in raw_attempts:
         if not isinstance(att, dict):
@@ -326,11 +338,17 @@ def build_rewriter_brief(
                     if (routed is None or (isinstance(routed, str) and not routed.strip()))
                     else routed
                 )
-                routed_match = (
-                    routed_norm.strip().lower() == exp_val.strip().lower()
-                    if isinstance(routed_norm, str) and isinstance(exp_val, str)
-                    else routed_norm == exp_val
-                )
+                if isinstance(exp_val, str) and exp_val.strip().upper() == "NONE":
+                    routed_match = (
+                        isinstance(routed_norm, str)
+                        and routed_norm.strip().lower() not in target_names_lower
+                    )
+                else:
+                    routed_match = (
+                        routed_norm.strip().lower() == exp_val.strip().lower()
+                        if isinstance(routed_norm, str) and isinstance(exp_val, str)
+                        else routed_norm == exp_val
+                    )
                 if routed_match and status_ok:
                     continue
                 routed_key = (

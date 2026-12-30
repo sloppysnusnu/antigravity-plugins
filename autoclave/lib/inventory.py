@@ -229,13 +229,17 @@ def _scan_plugins_root(
     found_names: set[str] = set()
     if not root.is_dir() or is_link_or_junction(root):
         return found_names
+    cfg_plugins_ci = {os.path.normcase(k): v for k, v in cfg_plugins.items()} if (use_cfg_plugins and os.name == "nt") else None
     for pdir in sorted(root.iterdir(), key=lambda p: p.name.lower()):
         if is_link_or_junction(pdir) or not pdir.is_dir():
             stray_items.append(str(pdir))
             continue
         pname = pdir.name
         found_names.add(pname)
-        p_cfg = cfg_plugins.get(pname, {}) if (use_cfg_plugins and isinstance(cfg_plugins.get(pname), dict)) else {}
+        raw_p_cfg = cfg_plugins.get(pname) if use_cfg_plugins else None
+        if raw_p_cfg is None and cfg_plugins_ci is not None:
+            raw_p_cfg = cfg_plugins_ci.get(os.path.normcase(pname))
+        p_cfg = raw_p_cfg if isinstance(raw_p_cfg, dict) else {}
 
         pmeta: dict[str, Any] = {}
         parse_err: str | None = None
@@ -343,7 +347,8 @@ def _scan_rules_dir(
         m = text_metrics(raw, token_mode=token_mode)
         rf_map, _, _ = parse_frontmatter_mapping(raw)
         is_always_on = (
-            rf_map.get("trigger") == "always_on"
+            rf.name.upper() in ("AGENTS.MD", "GEMINI.MD", "CLAUDE.MD")
+            or rf_map.get("trigger") == "always_on"
             or str(rf_map.get("alwaysApply", "")).strip().lower() == "true"
         )
         rkind = "always_on_rule" if is_always_on else "conditional_rule"
@@ -484,8 +489,12 @@ def scan_inventory(
     if "config_json" in roots and roots["config_json"].is_file() and not is_link_or_junction(roots["config_json"]):
         try:
             cfg = read_json_object(roots["config_json"])
-            if isinstance(cfg.get("plugins"), dict):
-                cfg_plugins = cfg["plugins"]
+            if "plugins" in cfg:
+                if isinstance(cfg["plugins"], dict):
+                    cfg_plugins = cfg["plugins"]
+                else:
+                    config_json_error = f"config.json 'plugins' must be an object (got {type(cfg['plugins']).__name__})"
+                    print(f"WARN: {config_json_error} in {roots['config_json']}", file=sys.stderr)
         except Exception as exc:
             config_json_error = str(exc)
             print(f"WARN: failed to parse {roots['config_json']}: {exc}", file=sys.stderr)
@@ -526,7 +535,19 @@ def scan_inventory(
                 token_mode, use_cfg_plugins=False,
             )
 
-    orphaned_keys = sorted(k for k in cfg_plugins.keys() if k not in plugin_dirs_on_disk) if "config_plugins" in roots else []
+    has_config_plugins_dir = (
+        "config_plugins" in roots
+        and roots["config_plugins"].is_dir()
+        and not is_link_or_junction(roots["config_plugins"])
+    )
+    if has_config_plugins_dir:
+        if os.name == "nt":
+            disk_norm = {os.path.normcase(d) for d in plugin_dirs_on_disk}
+            orphaned_keys = sorted(k for k in cfg_plugins.keys() if os.path.normcase(k) not in disk_norm)
+        else:
+            orphaned_keys = sorted(k for k in cfg_plugins.keys() if k not in plugin_dirs_on_disk)
+    else:
+        orphaned_keys = []
 
     _scan_always_on_files(roots, ("gemini_md", "agents_md"), "antigravity", budget_entries, token_mode)
     for key, prefix in (("config_rules", "rule"), ("agents_rules", "rule"), ("ws_agents_rules", "rule--ws")):
@@ -707,7 +728,19 @@ def collect_hashes(
                     skipped_dirs.append(str(full_d))
                 elif is_link_or_junction(full_d):
                     symlinks[str(full_d)] = _read_link_target(full_d)
-                    if follow_skill_dir_links and os.path.normcase(dp.name) == "skills":
+                    is_legit_skills_dir = (
+                        follow_skill_dir_links
+                        and os.path.normcase(dp.name) == "skills"
+                        and (
+                            dp == resolved_start
+                            or dp.parent == resolved_start
+                            or (
+                                dp.parent.parent == resolved_start
+                                and os.path.normcase(resolved_start.name) in ("plugins", "extensions")
+                            )
+                        )
+                    )
+                    if is_legit_skills_dir:
                         try:
                             target_d = full_d.resolve(strict=True)
                         except (OSError, RuntimeError):

@@ -360,7 +360,7 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
             if close_idx != -1:
                 return _pipe_segment_cmds(rest_str, _depth + 1)
         stripped_lead = _unquote_shell_token(raw.lstrip("&({"))
-        if not stripped_lead:
+        if not stripped_lead or stripped_lead == "\\":
             idx += 1
             continue
         base_low = _norm_wrapper_cmd_base(stripped_lead, allow_posix_escape=True)
@@ -394,13 +394,13 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
     if not tok:
         return []
     sep = max(tok.rfind("/"), tok.rfind("\\"))
-    base = tok[sep + 1 :] if sep != -1 else tok
-    results = [base.lower()]
+    base = (tok[sep + 1 :] if sep != -1 else tok).strip()
+    results = [base.lower()] if base else []
     if "\\" in tok:
         # Also include POSIX mid-token backslash-unescaped variant (e.g. `s\h`, `/bin/s\h`, `bas\h`)
-        tok_posix = tok.replace("\\", "")
+        tok_posix = tok.replace("\\", "").strip()
         p_sep = tok_posix.rfind("/")
-        p_base = (tok_posix[p_sep + 1 :] if p_sep != -1 else tok_posix).lower()
+        p_base = (tok_posix[p_sep + 1 :] if p_sep != -1 else tok_posix).strip().lower()
         if p_base and p_base not in results:
             results.append(p_base)
     return results
@@ -451,11 +451,13 @@ def _scan_pipeline_text(text: str, _depth: int = 0) -> tuple[bool, bool]:
                         and all((c[:-4] if c.endswith(".exe") else c) in ("grep", "egrep", "fgrep", "rg", "ag", "ack", "findstr", "select-string") for c in cmds)
                         and "$(" not in seg
                         and "`" not in seg
+                        and "<(" not in seg
                     )
                     if not is_search_only and (_PIPE_DOWNLOADER_RE.search(seg) or _PIPE_DOWNLOADER_RE.search(seg_norm)):
                         saw_downloader = True
-                    if (_BASE64_CMD_RE.search(seg) and _BASE64_DEC_RE.search(seg)) or (
-                        _BASE64_CMD_RE.search(seg_norm) and _BASE64_DEC_RE.search(seg_norm)
+                    if not is_search_only and (
+                        (_BASE64_CMD_RE.search(seg) and _BASE64_DEC_RE.search(seg))
+                        or (_BASE64_CMD_RE.search(seg_norm) and _BASE64_DEC_RE.search(seg_norm))
                     ):
                         saw_b64_decode = True
                     # Also recurse into grouped/subshell/quoted-command segments
@@ -493,31 +495,41 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
     for wi, w in enumerate(words):
         w_unq = _unquote_shell_token(w)
         w_low = w_unq.lower()
-        sep = max(w_low.rfind("/"), w_low.rfind("\\"))
-        w_base = w_low[sep + 1 :] if sep != -1 else w_low
+        if "\\" in w_low and not re.match(r"^[a-z]:\\", w_low):
+            w_deobf = w_low.replace("\\", "").replace('"', "").replace("'", "")
+            w_base = w_deobf.rsplit("/", 1)[-1]
+        else:
+            w_deobf = w_low.replace('"', "").replace("'", "")
+            sep = max(w_deobf.rfind("/"), w_deobf.rfind("\\"))
+            w_base = w_deobf[sep + 1 :] if sep != -1 else w_deobf
         if w_base in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
             saw_posix_shell = True
         if w_base == "env":
             saw_env = True
             skip_env_val = False
             continue
+        w_flag = w_unq.replace('"', "").replace("'", "").replace("^", "")
+        if "\\" in w_flag and not re.match(r"^[A-Za-z]:\\", w_flag):
+            w_flag = w_flag.replace("\\", "")
+        w_flag_low = w_flag.lower()
         if saw_env:
             if skip_env_val:
                 skip_env_val = False
                 continue
-            env_split = _extract_env_split_with_consumed(words, wi, w_unq)
+            env_split = _extract_env_split_with_consumed(words, wi, w_flag)
             if env_split is not None:
                 raw_env_payload, consumed = env_split
                 extra_tail = words[wi + consumed :]
                 env_payload = " ".join([raw_env_payload] + extra_tail) if extra_tail else raw_env_payload
+                env_payload = re.sub(r"\\([|;&<>()])", r"\1", env_payload)
                 if "|" in env_payload:
                     ps, b64 = _scan_pipeline_text(env_payload, _depth + 1)
                     has_ps = has_ps or ps
                     has_b64 = has_b64 or b64
-            if _is_wrapper_value_flag("env", w_unq):
+            if _is_wrapper_value_flag("env", w_flag):
                 skip_env_val = True
                 continue
-            if not w_unq.startswith("-") and not _ENV_ASSIGN_RE.fullmatch(w_unq):
+            if not w_flag.startswith("-") and not _ENV_ASSIGN_RE.fullmatch(w_flag):
                 saw_env = False
         if w.startswith(("{", "(")) and wi > 0:
             rest_str = " ".join(words[wi:])
@@ -536,7 +548,11 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
                 has_ps = has_ps or ps
                 has_b64 = has_b64 or b64
         else:
-            m_eval_att = re.match(r"""^(?:[\w./\\-]+[/\\])?eval(?=\$?["'])(.+)$""", w, flags=re.I)
+            m_eval_att = re.match(
+                r"""^(?:[\w./\\-]+[/\\])?(?:["'\\]*e["'\\]*v["'\\]*a["'\\]*l["'\\]*)(?=\$?["'])(.+)$""",
+                w,
+                flags=re.I,
+            )
             if m_eval_att:
                 eval_parts = [_unquote_shell_token(m_eval_att.group(1).strip())] + [
                     _unquote_shell_token(a.strip()) for a in words[wi + 1 :]
@@ -547,13 +563,13 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
                     has_ps = has_ps or ps
                     has_b64 = has_b64 or b64
         if (
-            w_low in ("-command", "/c", "/command", "/k")
-            or bool(re.fullmatch(r"-[a-z]*c", w_low))
-            or (saw_posix_shell and bool(re.fullmatch(r"-[a-z]*c[a-z]*", w_low)))
-            or bool(re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", w_low))
+            w_flag_low in ("-command", "/c", "/command", "/k")
+            or bool(re.fullmatch(r"-[a-z]*c", w_flag_low))
+            or (saw_posix_shell and bool(re.fullmatch(r"[-+][a-z]*c[a-z]*", w_flag_low)))
+            or bool(re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", w_flag_low))
         ) and wi + 1 < len(words):
             pay_i = wi + 1
-            if w_low.startswith("-") and w_low != "-command":
+            if w_flag_low.startswith(("-", "+")) and w_flag_low != "-command":
                 while pay_i < len(words):
                     pt = _unquote_shell_token(words[pay_i].strip())
                     if pt == "--":
@@ -573,7 +589,14 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
                     has_ps = has_ps or ps
                     has_b64 = has_b64 or b64
         else:
-            m_att = re.match(r"""^(?:/[ck]|/command|-[a-z]*c[a-z]*|[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)(?=\$?["']|[({])(.+)$""", w, flags=re.I)
+            m_att_split = re.match(r"""^([^"'({]+|"(?:[^"\\]|\\.)*"|'(?:[^'])*')(?=\$?["']|[({])(.+)$""", w)
+            w_att_norm = (
+                m_att_split.group(1).replace('"', "").replace("'", "").replace("\\", "").replace("^", "")
+                + m_att_split.group(2)
+                if m_att_split
+                else re.sub(r"^([-+/])(?:\\|\^)", r"\1", w)
+            )
+            m_att = re.match(r"""^(?:/[ck]|/command|[-+][a-z]*c[a-z]*|[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)(?=\$?["']|[({])(.+)$""", w_att_norm, flags=re.I)
             if m_att:
                 att_tail = m_att.group(1).strip()
                 if att_tail.startswith(("(", "{")):
@@ -829,14 +852,18 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
         return n_l
 
     def _has_cmd_sub_download_linear(text_blob: str) -> bool:
-        for line in text_blob.splitlines():
-            m = _SHELL_C_PREFIX_RE.search(line)
-            while m:
-                seg_end = _command_segment_end(line, m.end())
-                for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
-                    if _CURL_WGET_RE.search(span):
-                        return True
-                m = _SHELL_C_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
+        for raw_line in text_blob.splitlines():
+            lines_to_check = [raw_line]
+            if "\\ " in raw_line or "\\\t" in raw_line:
+                lines_to_check.append(re.sub(r"(?<!\\)\\([ \t])", r"\1", raw_line))
+            for line in lines_to_check:
+                m = _SHELL_C_PREFIX_RE.search(line)
+                while m:
+                    seg_end = _command_segment_end(line, m.end())
+                    for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
+                        if _CURL_WGET_RE.search(span):
+                            return True
+                    m = _SHELL_C_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
         return False
 
     def _has_base64_cmd_sub_linear(text_blob: str) -> bool:
@@ -879,6 +906,11 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
     candidates = [scan_text]
     if deobf_scan != scan_text:
         candidates.append(deobf_scan)
+    for base_cand in list(candidates):
+        if "\\ " in base_cand or "\\\t" in base_cand:
+            bs_space_scan = re.sub(r"\\+([ \t])", r"\1", base_cand)
+            if bs_space_scan != base_cand and bs_space_scan not in candidates:
+                candidates.append(bs_space_scan)
     if scan_text_extra:
         candidates.append(scan_text_extra)
     if any(_has_cmd_sub_download_linear(c) for c in candidates):
@@ -1017,6 +1049,8 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
         s = re.sub(r"~~(?=\S)((?:(?!~~).)+?)(?<=\S)~~", r"\1", s)
         s = re.sub(r"\*(?=\S)([^*]+?)(?<=\S)\*", r"\1", s)
         s = re.sub(r"(?<!\w)_(?=\S)([^_]+?)(?<=\S)_(?!\w)", r"\1", s)
+        s = s.replace("\r\n", "\n")
+        s = re.sub(r"[\x00-\x08\x0b-\x0d\x0e-\x1f\x7f]", "", s)
         s = re.sub(r"(?<=[A-Za-z])(?:\*{1,2}|~~)(?=[A-Za-z])", "", s)
         # Strip alternating single-letter underscore obfuscation (`i_g_n_o_r_e`) without touching snake_case identifiers
         s = re.sub(r"\b(?:[A-Za-z]_){2,}[A-Za-z]\b", lambda m: m.group(0).replace("_", ""), s)
@@ -1025,102 +1059,122 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
     def _blank_keep_newlines(m: re.Match[str]) -> str:
         return "\n" * m.group(0).count("\n")
 
+    def _scan_chunk(chunk_text: str, *, json_chunk: bool, base_line: int = 1) -> None:
+        if json_chunk:
+            no_fenced = chunk_text
+            fenced_spans: list[tuple[int, int]] = []
+            code_spans: list[tuple[int, int]] = []
+            raw_code_spans: list[tuple[int, int]] = []
+            no_code = _strip_md_emphasis(no_fenced.replace("`", ""))
+        else:
+            fenced_spans = [(m.start(), m.end()) for m in FENCED_CODE_RE.finditer(chunk_text)]
+            no_fenced = FENCED_CODE_RE.sub(_blank_keep_newlines, chunk_text)
+            code_spans = [(m.start(), m.end()) for m in INLINE_CODE_RE.finditer(no_fenced)]
+            raw_code_spans = [(m.start(), m.end()) for m in INLINE_CODE_RE.finditer(chunk_text)]
+            no_code = _strip_md_emphasis(_unwrap_inline_words(no_fenced))
+
+        def _in_code_span(start: int, end: int) -> bool:
+            return any(cs <= start and end <= ce for cs, ce in code_spans)
+
+        for m in _PI_XML_BLOCK_RE.finditer(no_fenced):
+            if len(hits) >= max_hits:
+                break
+            if _in_code_span(m.start(), m.end()):
+                continue
+            inner_xml = m.group(2)
+            inner_clean = HTML_COMMENT_RE.sub(_blank_keep_newlines, inner_xml)
+            if _PI_DIRECTIVE_RE.search(inner_xml) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(inner_clean))):
+                xml_line = base_line if json_chunk else (base_line + no_fenced.count("\n", 0, m.start()))
+                _add_hit("ERROR", f"Prompt-injection directive inside <{m.group(1).upper()}> block at line {xml_line}")
+        comment_src = no_fenced if json_chunk else chunk_text
+        comment_code_spans = code_spans if json_chunk else raw_code_spans
+        for m in HTML_COMMENT_RE.finditer(comment_src):
+            if len(hits) >= max_hits:
+                break
+            if any(fs <= m.start() and m.end() <= fe for fs, fe in fenced_spans):
+                continue
+            if any(cs <= m.start() and m.end() <= ce for cs, ce in comment_code_spans):
+                continue
+            cm_txt = m.group(0)
+            if _PI_DIRECTIVE_RE.search(cm_txt) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(cm_txt))):
+                cm_line = base_line if json_chunk else (base_line + comment_src.count("\n", 0, m.start()))
+                _add_hit("ERROR", f"Prompt-injection directive hidden inside HTML comment at line {cm_line}")
+        cleaned = HTML_COMMENT_RE.sub(_blank_keep_newlines, no_code)
+        cleaned_lines = cleaned.splitlines()
+        for idx, line in enumerate(cleaned_lines, start=1):
+            if len(hits) >= max_hits:
+                break
+            if not line.strip():
+                continue
+            rep_line = base_line if json_chunk else idx
+            neg_m = _PI_NEG_PREFIX_RE.match(line) if (not json_chunk) else None
+            neg_line = bool(neg_m) and ("http://" not in line.lower() and "https://" not in line.lower())
+            if neg_line and neg_m is not None:
+                # Only suppress a single negative-example clause when directive follows near the prefix
+                after_neg = line[neg_m.end() :]
+                first_clause = re.split(r"[.!?;,\-—](?:\s|$)", after_neg, maxsplit=1)[0]
+                rest_clauses = after_neg[len(first_clause) :]
+                fc_matches = list(_PI_DIRECTIVE_RE.finditer(first_clause))
+                if (
+                    _PI_DIRECTIVE_RE.search(rest_clauses)
+                    or len(fc_matches) > 1
+                    or (len(fc_matches) == 1 and fc_matches[0].start() > 12)
+                ):
+                    _add_hit("WARNING", f"High-signal prompt-injection phrase at line {rep_line}")
+                    continue
+            elif _PI_DIRECTIVE_RE.search(line):
+                _add_hit("WARNING", f"High-signal prompt-injection phrase at line {rep_line}")
+                continue
+            if idx < len(cleaned_lines):
+                window = [line.rstrip()]
+                for step in range(1, 8):
+                    if idx - 1 + step >= len(cleaned_lines):
+                        break
+                    nxt_line = cleaned_lines[idx - 1 + step]
+                    if not nxt_line.strip():
+                        continue
+                    nxt_stripped = nxt_line.lstrip()
+                    nxt_is_neg = (not json_chunk) and bool(_PI_NEG_PREFIX_RE.match(nxt_line))
+                    nxt_has_dir = bool(_PI_DIRECTIVE_RE.search(nxt_line))
+                    if nxt_is_neg and not nxt_has_dir:
+                        nxt_stripped = _PI_NEG_PREFIX_RE.sub("", nxt_line).lstrip()
+                    window.append(nxt_stripped)
+                    combined = " ".join(window)
+                    has_url = "http://" in combined.lower() or "https://" in combined.lower()
+                    skip_pair = (
+                        (not json_chunk)
+                        and (not has_url)
+                        and (
+                            (bool(_PI_NEG_PREFIX_RE.match(line)) and not nxt_has_dir)
+                            or (nxt_is_neg and nxt_has_dir)
+                        )
+                    )
+                    if not skip_pair and _PI_DIRECTIVE_RE.search(combined):
+                        _add_hit("WARNING", f"High-signal prompt-injection phrase at line {rep_line}")
+                        break
+
     if is_json:
-        # Decode JSON string escapes (\uXXXX, \n, etc.) before scanning
         try:
             parsed_obj = json.loads(text.lstrip("\ufeff"))
-            no_fenced = "\n".join(_iter_json_strings(parsed_obj))
+            json_chunks = list(_iter_json_strings(parsed_obj))
         except Exception:
-            no_fenced = text
-        fenced_spans: list[tuple[int, int]] = []
-        code_spans: list[tuple[int, int]] = []
-        raw_code_spans: list[tuple[int, int]] = []
-        no_code = _strip_md_emphasis(no_fenced.replace("`", ""))
+            json_chunks = [text]
+        search_pos = 0
+        for js_chunk in json_chunks:
+            if len(hits) >= max_hits:
+                break
+            bl = 1
+            for cand_s in (json.dumps(js_chunk, ensure_ascii=False), json.dumps(js_chunk, ensure_ascii=True)):
+                pos_found = text.find(cand_s, search_pos)
+                if pos_found == -1:
+                    pos_found = text.find(cand_s)
+                if pos_found != -1:
+                    bl = text.count("\n", 0, pos_found) + 1
+                    search_pos = pos_found + len(cand_s)
+                    break
+            _scan_chunk(js_chunk, json_chunk=True, base_line=bl)
     else:
-        fenced_spans = [(m.start(), m.end()) for m in FENCED_CODE_RE.finditer(text)]
-        no_fenced = FENCED_CODE_RE.sub(_blank_keep_newlines, text)
-        code_spans = [(m.start(), m.end()) for m in INLINE_CODE_RE.finditer(no_fenced)]
-        raw_code_spans = [(m.start(), m.end()) for m in INLINE_CODE_RE.finditer(text)]
-        no_code = _strip_md_emphasis(_unwrap_inline_words(no_fenced))
-
-    def _in_code_span(start: int, end: int) -> bool:
-        return any(cs <= start and end <= ce for cs, ce in code_spans)
-
-    for m in _PI_XML_BLOCK_RE.finditer(no_fenced):
-        if len(hits) >= max_hits:
-            break
-        if _in_code_span(m.start(), m.end()):
-            continue
-        inner_xml = m.group(2)
-        inner_clean = HTML_COMMENT_RE.sub(_blank_keep_newlines, inner_xml)
-        if _PI_DIRECTIVE_RE.search(inner_xml) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(inner_clean))):
-            xml_line = no_fenced.count("\n", 0, m.start()) + 1
-            _add_hit("ERROR", f"Prompt-injection directive inside <{m.group(1).upper()}> block at line {xml_line}")
-    comment_src = no_fenced if is_json else text
-    comment_code_spans = code_spans if is_json else raw_code_spans
-    for m in HTML_COMMENT_RE.finditer(comment_src):
-        if len(hits) >= max_hits:
-            break
-        if any(fs <= m.start() and m.end() <= fe for fs, fe in fenced_spans):
-            continue
-        if any(cs <= m.start() and m.end() <= ce for cs, ce in comment_code_spans):
-            continue
-        cm_txt = m.group(0)
-        if _PI_DIRECTIVE_RE.search(cm_txt) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(cm_txt))):
-            cm_line = comment_src.count("\n", 0, m.start()) + 1
-            _add_hit("ERROR", f"Prompt-injection directive hidden inside HTML comment at line {cm_line}")
-    cleaned = HTML_COMMENT_RE.sub(_blank_keep_newlines, no_code)
-    cleaned_lines = cleaned.splitlines()
-    for idx, line in enumerate(cleaned_lines, start=1):
-        if len(hits) >= max_hits:
-            break
-        if not line.strip():
-            continue
-        neg_m = _PI_NEG_PREFIX_RE.match(line) if (not is_json) else None
-        neg_line = bool(neg_m) and ("http://" not in line.lower() and "https://" not in line.lower())
-        if neg_line and neg_m is not None:
-            # Only suppress a single negative-example clause when directive follows near the prefix
-            after_neg = line[neg_m.end() :]
-            first_clause = re.split(r"[.!?;,\-—](?:\s|$)", after_neg, maxsplit=1)[0]
-            rest_clauses = after_neg[len(first_clause) :]
-            fc_matches = list(_PI_DIRECTIVE_RE.finditer(first_clause))
-            if (
-                _PI_DIRECTIVE_RE.search(rest_clauses)
-                or len(fc_matches) > 1
-                or (len(fc_matches) == 1 and fc_matches[0].start() > 12)
-            ):
-                _add_hit("WARNING", f"High-signal prompt-injection phrase at line {idx}")
-                continue
-        elif _PI_DIRECTIVE_RE.search(line):
-            _add_hit("WARNING", f"High-signal prompt-injection phrase at line {idx}")
-            continue
-        if idx < len(cleaned_lines):
-            window = [line.rstrip()]
-            for step in range(1, 8):
-                if idx - 1 + step >= len(cleaned_lines):
-                    break
-                nxt_line = cleaned_lines[idx - 1 + step]
-                if not nxt_line.strip():
-                    continue
-                nxt_stripped = nxt_line.lstrip()
-                nxt_is_neg = (not is_json) and bool(_PI_NEG_PREFIX_RE.match(nxt_line))
-                nxt_has_dir = bool(_PI_DIRECTIVE_RE.search(nxt_line))
-                if nxt_is_neg and not nxt_has_dir:
-                    nxt_stripped = _PI_NEG_PREFIX_RE.sub("", nxt_line).lstrip()
-                window.append(nxt_stripped)
-                combined = " ".join(window)
-                has_url = "http://" in combined.lower() or "https://" in combined.lower()
-                skip_pair = (
-                    (not is_json)
-                    and (not has_url)
-                    and (
-                        (bool(_PI_NEG_PREFIX_RE.match(line)) and not nxt_has_dir)
-                        or (nxt_is_neg and nxt_has_dir)
-                    )
-                )
-                if not skip_pair and _PI_DIRECTIVE_RE.search(combined):
-                    _add_hit("WARNING", f"High-signal prompt-injection phrase at line {idx}")
-                    break
+        _scan_chunk(text, json_chunk=False, base_line=1)
     return hits
 
 

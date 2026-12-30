@@ -190,7 +190,7 @@ def _validate_flow_sequence(s: str, _depth: int = 0) -> list[str]:
         elif ent.startswith("["):
             errs.extend(_validate_flow_sequence(ent, _depth + 1))
         else:
-            if ": " in ent or ":\t" in ent or ent.endswith(":"):
+            if ": " in ent or ":\t" in ent or ":\n" in ent or ":\r" in ent or ent.endswith(":"):
                 errs.append(f"Unquoted ':' in flow sequence entry {ent!r}")
     return errs
 
@@ -442,8 +442,16 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                     colon_idx = k_i
                     break
                 elif c not in (" ", "\t", "\n", "\r"):
+                    was_closed_q = just_closed_q
                     just_closed_q = False
-                    q_can_q = c == "," or (c == ":" and (k_i + 1 >= len(part) or part[k_i + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")))
+                    q_can_q = c == "," or (
+                        c == ":"
+                        and (
+                            was_closed_q
+                            or k_i + 1 >= len(part)
+                            or part[k_i + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
+                        )
+                    )
             k_i += 1
         if colon_idx == -1:
             errors.append(f"Invalid flow mapping entry (missing ':'): {part!r}")
@@ -544,7 +552,7 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
             val = v_s.strip()
         else:
             val = v_s.strip()
-            if ": " in val or ":\t" in val or val.endswith(":"):
+            if ": " in val or ":\t" in val or ":\n" in val or ":\r" in val or val.endswith(":"):
                 errors.append(f"Key {k!r}: Unquoted ':' in flow scalar value")
         mapping[k] = val
     return mapping, errors

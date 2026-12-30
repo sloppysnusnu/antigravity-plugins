@@ -45,7 +45,7 @@ _PLACEHOLDER_PREFIXES = ("your_", "your-", "<your")
 
 _PIPE_DOWNLOADER_RE = re.compile(r"(?i)\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest)\b")
 _BASE64_CMD_RE = re.compile(r"(?i)\bbase64\b")
-_BASE64_DEC_RE = re.compile(r"(?i)(?:^|\s)(?:-[a-z]*d[a-z]*|--decode)(?:\s|<|$)")
+_BASE64_DEC_RE = re.compile(r"(?i)(?:^|\s)(?:-[a-z]*d[a-z]*|--decode)(?:\s|<|[);}&|]|$)")
 _PIPE_SHELL_TARGETS = {
     "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh", "source", ".",
     "pwsh", "powershell", "iex", "invoke-expression", "perl", "ruby", "php", "cmd",
@@ -97,8 +97,8 @@ _SHELL_RCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "powershell-iex-download",
         re.compile(
-            r"(?i)(?:(?:\b(?:iex|invoke-expression)\b|\[scriptblock\]::create)[\s\S]{0,400}?(?:downloadstring|irm|iwr|invoke-webrequest|invoke-restmethod|frombase64string)"
-            r"|(?:downloadstring|irm|iwr|invoke-webrequest|invoke-restmethod|frombase64string)[\s\S]{0,400}?(?:\b(?:iex|invoke-expression)\b|\[scriptblock\]::create))"
+            r"(?i)(?:(?:\b(?:iex|invoke-expression)\b|\[scriptblock\]::create)[\s\S]{0,400}?\b(?:downloadstring|irm|iwr|invoke-webrequest|invoke-restmethod|frombase64string)\b"
+            r"|\b(?:downloadstring|irm|iwr|invoke-webrequest|invoke-restmethod|frombase64string)\b[\s\S]{0,400}?(?:\b(?:iex|invoke-expression)\b|\[scriptblock\]::create))"
         ),
     ),
     (

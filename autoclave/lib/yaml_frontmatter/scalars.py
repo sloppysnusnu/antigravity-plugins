@@ -398,69 +398,75 @@ def _next_yaml_eol(text: str, pos: int) -> tuple[int, int]:
 
 
 def _is_flow_quote_start(s: str, idx: int) -> bool:
-    j = idx - 1
-    saw_sep = False
-    while j >= 0:
-        if s[j] in (" ", "\t"):
-            saw_sep = True
-            j -= 1
-            continue
-        if s[j] in ("\n", "\r"):
-            saw_sep = True
-            while j >= 0 and s[j] in ("\n", "\r"):
-                j -= 1
-            if j < 0:
-                return True
-            nl = s.rfind("\n", 0, j + 1)
-            cr = s.rfind("\r", max(0, nl + 1), j + 1)
-            line_start = max(nl, cr) + 1
-            lq: str | None = None
-            comment_pos = -1
-            last_ns = ""
-            k = line_start
-            while k <= j:
-                ch = s[k]
-                if lq == '"':
-                    if ch == "\\" and k + 1 <= j:
-                        k += 2
-                        continue
-                    if ch == '"':
-                        lq = None
-                        last_ns = '"'
-                elif lq == "'":
-                    if ch == "'" and k + 1 <= j and s[k + 1] == "'":
-                        k += 2
-                        continue
-                    if ch == "'":
-                        lq = None
-                        last_ns = "'"
+    """Return True if a quote at `idx` in `s` starts a YAML flow quoted scalar (not mid-plain-scalar)."""
+    lq: str | None = None
+    last_ns = ""
+    closed_q = False
+    colon_after_closed_q = False
+    saw_sep_after_last_ns = False
+    k = 0
+    while k < idx:
+        ch = s[k]
+        if lq == '"':
+            if ch == "\\" and k + 1 < idx:
+                k += 2
+                continue
+            if ch == '"':
+                lq = None
+                last_ns = '"'
+                closed_q = True
+                colon_after_closed_q = False
+                saw_sep_after_last_ns = False
+        elif lq == "'":
+            if ch == "'" and k + 1 < idx and s[k + 1] == "'":
+                k += 2
+                continue
+            if ch == "'":
+                lq = None
+                last_ns = "'"
+                closed_q = True
+                colon_after_closed_q = False
+                saw_sep_after_last_ns = False
+        else:
+            if ch == "#" and (k == 0 or s[k - 1] in (" ", "\t", "\n", "\r")):
+                nl = s.find("\n", k, idx)
+                cr = s.find("\r", k, idx)
+                if nl == -1 and cr == -1:
+                    break
+                k = min(x for x in (nl, cr) if x != -1) + 1
+                saw_sep_after_last_ns = True
+                continue
+            if ch in (" ", "\t", "\n", "\r"):
+                saw_sep_after_last_ns = True
+            elif ch in ('"', "'"):
+                can_open = last_ns in ("", "{", "[", ",") or (
+                    last_ns == ":" and (saw_sep_after_last_ns or colon_after_closed_q)
+                )
+                if can_open:
+                    lq = ch
                 else:
-                    if ch in ('"', "'"):
-                        if last_ns in ("", "{", "[", ",", ":") and not (k > line_start and s[k - 1] == ":"):
-                            lq = ch
-                        else:
-                            last_ns = ch
-                    elif ch == "#" and (k == line_start or s[k - 1] in (" ", "\t")):
-                        comment_pos = k
-                        break
-                    elif ch not in (" ", "\t"):
-                        last_ns = ch
-                k += 1
-            if comment_pos != -1:
-                j = comment_pos - 1
-            continue
-        break
-    if j < 0:
+                    last_ns = ch
+                closed_q = False
+                colon_after_closed_q = False
+                saw_sep_after_last_ns = False
+            elif ch == ":":
+                last_ns = ":"
+                colon_after_closed_q = closed_q
+                closed_q = False
+                saw_sep_after_last_ns = False
+            else:
+                last_ns = ch
+                closed_q = False
+                colon_after_closed_q = False
+                saw_sep_after_last_ns = False
+        k += 1
+    if lq is not None:
+        return False
+    if last_ns in ("", "{", "[", ","):
         return True
-    if s[j] == ":":
-        if saw_sep:
-            return True
-        # Allow JSON-style `"key":"value"` (no space after ':') when ':' follows a closed quoted key.
-        p = j - 1
-        while p >= 0 and s[p] in (" ", "\t", "\r", "\n"):
-            p -= 1
-        return p >= 0 and s[p] in ('"', "'")
-    return s[j] in ("{", "[", ",")
+    if last_ns == ":":
+        return saw_sep_after_last_ns or colon_after_closed_q
+    return False
 
 
 
@@ -470,6 +476,7 @@ __all__ = [
     "_YAML_DOUBLE_ESCAPES",
     "_YAML_KEY_LINE_RE",
     "_advance_yaml_flow_and_quote_state",
+    "_advance_yaml_flow_and_quote_state_ex",
     "_advance_yaml_quote_state",
     "_assemble_block_scalar",
     "_extract_yaml_key_and_val",

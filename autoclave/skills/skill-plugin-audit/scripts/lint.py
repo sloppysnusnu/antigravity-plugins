@@ -75,13 +75,42 @@ from lib.yaml_frontmatter import parse_frontmatter_mapping
 
 
 def _strip_code_spans(md_text: str) -> str:
-    def _preserve_newlines(m: re.Match[str]) -> str:
-        return "\n" * m.group(0).count("\n")
-
-    s = FENCED_CODE_RE.sub(_preserve_newlines, md_text)
-    s = INLINE_CODE_RE.sub("", s)
-    s = HTML_COMMENT_RE.sub(_preserve_newlines, s)
-    return s
+    out: list[str] = []
+    pos = 0
+    n = len(md_text)
+    m_fence = FENCED_CODE_RE.search(md_text, 0)
+    m_comment = HTML_COMMENT_RE.search(md_text, 0)
+    m_inline = INLINE_CODE_RE.search(md_text, 0)
+    while pos < n:
+        if m_fence is not None and m_fence.start() < pos:
+            m_fence = FENCED_CODE_RE.search(md_text, pos)
+        if m_comment is not None and m_comment.start() < pos:
+            m_comment = HTML_COMMENT_RE.search(md_text, pos)
+        if m_inline is not None and m_inline.start() < pos:
+            m_inline = INLINE_CODE_RE.search(md_text, pos)
+        cands: list[tuple[int, str, re.Match[str]]] = []
+        if m_fence is not None:
+            cands.append((m_fence.start(), "fence", m_fence))
+        if m_comment is not None:
+            cands.append((m_comment.start(), "comment", m_comment))
+        if m_inline is not None:
+            cands.append((m_inline.start(), "inline", m_inline))
+        if not cands:
+            out.append(md_text[pos:])
+            break
+        start, kind, m = min(cands, key=lambda t: t[0])
+        if start > pos:
+            out.append(md_text[pos:start])
+        if kind == "inline":
+            out.append("_")
+        else:
+            nl = m.group(0).count("\n")
+            if kind == "comment" and nl == 0:
+                out.append(" ")
+            else:
+                out.append("\n" * nl)
+        pos = m.end()
+    return "".join(out)
 
 
 
@@ -399,46 +428,62 @@ def _lint_file(
                 }
             )
         if json_ok and not in_test_dir:
-            if not uni_hits:
-                seen_dec_uni: set[tuple[str, str]] = set()
-                dec_uni_count = 0
-                for js in _iter_json_strings(parsed):
-                    for d_line, d_msg in _find_invisible_unicode_all(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
-                        sig = (js[:80], d_msg)
-                        if sig in seen_dec_uni:
+            raw_uni_msgs = {msg.split(" detected at line ", 1)[0] for _, msg in uni_hits}
+            seen_dec_uni: set[tuple[str, str]] = set()
+            dec_uni_count = 0
+            for js in _iter_json_strings(parsed):
+                for d_line, d_msg in _find_invisible_unicode_all(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
+                    if d_msg.split(" detected at line ", 1)[0] in raw_uni_msgs:
+                        m_cp = re.search(r"U\+([0-9A-F]{4,6})", d_msg)
+                        if m_cp and chr(int(m_cp.group(1), 16)) in text:
                             continue
-                        seen_dec_uni.add(sig)
-                        findings.append(
-                            _make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), f"JSON-escaped {d_msg}", None)
-                        )
-                        dec_uni_count += 1
-                        if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
-                            break
+                        if not m_cp and js in text:
+                            continue
+                    sig = (js[:80], d_msg)
+                    if sig in seen_dec_uni:
+                        continue
+                    seen_dec_uni.add(sig)
+                    findings.append(
+                        _make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), f"JSON-escaped {d_msg}", None)
+                    )
+                    dec_uni_count += 1
                     if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
                         break
-            if not secret_hits:
-                seen_dec_sec: set[tuple[str, str]] = set()
-                dec_sec_count = 0
-                for js in _iter_json_strings(parsed):
-                    for d_line, snippet in _find_inline_secrets(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
-                        sig = (js[:80], snippet)
-                        if sig in seen_dec_sec:
+                if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
+                    break
+            raw_sec_snips = {snip for _, snip in secret_hits}
+            seen_dec_sec: set[tuple[str, str]] = set()
+            dec_sec_count = 0
+            for js in _iter_json_strings(parsed):
+                for d_line, snippet in _find_inline_secrets(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
+                    if snippet in raw_sec_snips:
+                        # Only suppress if the decoded string contains no \uXXXX-escaped secret form
+                        raw_js_esc = json.dumps(js, ensure_ascii=False)[1:-1]
+                        if raw_js_esc in text:
                             continue
-                        seen_dec_sec.add(sig)
-                        findings.append(
-                            _make_finding(
-                                "ERROR",
-                                "INLINE_SECRET",
-                                str(fp),
-                                f"Possible hardcoded secret/token in decoded JSON string ({snippet})",
-                                None,
-                            )
+                        # Also check if any raw secret line literally contains the decoded line's non-escaped secret
+                        js_lines = js.splitlines()
+                        d_txt = js_lines[d_line - 1] if 1 <= d_line <= len(js_lines) else js
+                        if d_txt and d_txt in text:
+                            continue
+                    sig = (js[:80], snippet)
+                    if sig in seen_dec_sec:
+                        continue
+                    seen_dec_sec.add(sig)
+                    findings.append(
+                        _make_finding(
+                            "ERROR",
+                            "INLINE_SECRET",
+                            str(fp),
+                            f"Possible hardcoded secret/token in decoded JSON string ({snippet})",
+                            None,
                         )
-                        dec_sec_count += 1
-                        if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
-                            break
+                    )
+                    dec_sec_count += 1
                     if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
                         break
+                if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
+                    break
         if json_ok and not eff_skip_security:
             env_secrets = _find_json_env_secrets(parsed)
             for sk, snip in env_secrets[:5]:
@@ -482,7 +527,8 @@ def _lint_file(
                         }
                     )
             if _is_mcp_json_context(parsed, fp):
-                for sev, msg in _find_prompt_injection_markers(text, is_json=True, max_hits=_MAX_MULTI_HITS_PER_FILE):
+                pi_json_text = strip_jsonc(text) if fp.name.lower() == "plugin.json" else text
+                for sev, msg in _find_prompt_injection_markers(pi_json_text, is_json=True, max_hits=_MAX_MULTI_HITS_PER_FILE):
                     findings.append(
                         _make_finding(sev, "PROMPT_INJECTION_MARKER", str(fp), msg, _extract_line_from_message(msg))
                     )

@@ -155,10 +155,13 @@ def run_unslop_advisory(
 def _unquote_yaml_key(raw_key: str) -> str:
     k = raw_key.strip()
     if len(k) >= 2 and k[0] == '"' and k[-1] == '"':
+        val, err = _lib_yaml_frontmatter._parse_yaml_double_quoted(k)
+        if err is None and val is not None:
+            return val
         try:
-            val = json.loads(k)
-            if isinstance(val, str):
-                return val
+            jval = json.loads(k)
+            if isinstance(jval, str):
+                return jval
         except Exception:
             return k[1:-1]
     if len(k) >= 2 and k[0] == "'" and k[-1] == "'":
@@ -404,12 +407,20 @@ def replace_frontmatter_description(
             )
         return bom + updated
 
+    def _adv_flow(
+        s: str, q: str | None, d: int, idx_s: int, can_q: bool, prev_cq: bool
+    ) -> tuple[str | None, int, bool, bool]:
+        if hasattr(audit_mod, "advance_yaml_flow_and_quote_state_ex"):
+            return audit_mod.advance_yaml_flow_and_quote_state_ex(s, q, d, idx_s, can_q, prev_cq)
+        return _lib_yaml_frontmatter.advance_yaml_flow_and_quote_state_ex(s, q, d, idx_s, can_q, prev_cq)
+
     new_fm: list[str] = []
     i = 0
     replaced = False
     in_quote: str | None = None
     flow_depth = 0
     flow_can_quote = True
+    flow_prev_closed_q = False
     sub_block_scalar = False
     sub_block_indent = 0
     sub_pending = False
@@ -420,8 +431,8 @@ def replace_frontmatter_description(
         if in_quote is not None or flow_depth > 0:
             if hasattr(audit_mod, "advance_yaml_flow_and_quote_state"):
                 if flow_depth > 0:
-                    in_quote, flow_depth, flow_can_quote = audit_mod.advance_yaml_flow_and_quote_state(
-                        line_noeol, in_quote, flow_depth, 0, flow_can_quote
+                    in_quote, flow_depth, flow_can_quote, flow_prev_closed_q = _adv_flow(
+                        line_noeol, in_quote, flow_depth, 0, flow_can_quote, flow_prev_closed_q
                     )
                 else:
                     in_quote = audit_mod.advance_yaml_quote_state(line_noeol, in_quote, 0)
@@ -484,7 +495,7 @@ def replace_frontmatter_description(
                     if sub_v.startswith(('"', "'")):
                         in_quote = audit_mod.advance_yaml_quote_state(sub_v, sub_v[0], 1)
                     elif sub_v.startswith(("{", "[")):
-                        in_quote, flow_depth, flow_can_quote = audit_mod.advance_yaml_flow_and_quote_state(sub_v, None, 0, 0, True)
+                        in_quote, flow_depth, flow_can_quote, flow_prev_closed_q = _adv_flow(sub_v, None, 0, 0, True, False)
                 new_fm.append(line)
                 i += 1
                 continue
@@ -515,22 +526,46 @@ def replace_frontmatter_description(
                 if sub_v0.startswith(('"', "'")):
                     in_quote = audit_mod.advance_yaml_quote_state(sub_v0, sub_v0[0], 1)
                 elif sub_v0.startswith(("{", "[")):
-                    in_quote, flow_depth, flow_can_quote = audit_mod.advance_yaml_flow_and_quote_state(sub_v0, None, 0, 0, True)
+                    in_quote, flow_depth, flow_can_quote, flow_prev_closed_q = _adv_flow(sub_v0, None, 0, 0, True, False)
             new_fm.append(line)
             i += 1
             continue
-        m_desc = re.match(r"""^(?:description|"description"|'description')[ \t]*:[ \t]*(.*)$""", line_noeol) if indent == 0 else None
-        if m_desc:
+        is_desc_line = False
+        val_rest = ""
+        if indent == 0:
+            km_top = audit_mod.YAML_KEY_LINE_RE.match(line_noeol) if hasattr(audit_mod, "YAML_KEY_LINE_RE") else None
+            if km_top:
+                if km_top.group(1) is not None:
+                    top_key = _unquote_yaml_key(f'"{km_top.group(1)}"')
+                elif km_top.group(2) is not None:
+                    top_key = _unquote_yaml_key(f"'{km_top.group(2)}'")
+                else:
+                    top_key = (km_top.group(3) or "").strip()
+                if top_key == "description":
+                    is_desc_line = True
+                    val_rest = (km_top.group(4) or "").strip()
+            else:
+                m_desc = re.match(r"""^(?:description|"description"|'description')[ \t]*:[ \t]*(.*)$""", line_noeol)
+                if m_desc:
+                    is_desc_line = True
+                    val_rest = m_desc.group(1).strip()
+        if is_desc_line:
             if replaced:
                 raise ValueError("Duplicate top-level 'description:' key in YAML frontmatter.")
             replaced = True
-            val_rest = m_desc.group(1).strip()
             new_fm.extend(_format_yaml_description_lines(new_desc, eol))
             i += 1
             if val_rest.startswith(('"', "'")) and hasattr(audit_mod, "advance_yaml_quote_state"):
                 q_open = audit_mod.advance_yaml_quote_state(val_rest, val_rest[0], 1)
                 while q_open is not None and i < len(fm_lines):
                     q_open = audit_mod.advance_yaml_quote_state(fm_lines[i].rstrip("\r\n"), q_open, 0)
+                    i += 1
+            elif val_rest.startswith(("{", "[")) and hasattr(audit_mod, "advance_yaml_flow_and_quote_state"):
+                fq_open, fd, f_can_q, f_prev_cq = _adv_flow(val_rest, None, 0, 0, True, False)
+                while (fq_open is not None or fd > 0) and i < len(fm_lines):
+                    fq_open, fd, f_can_q, f_prev_cq = _adv_flow(
+                        fm_lines[i].rstrip("\r\n"), fq_open, fd, 0, f_can_q, f_prev_cq
+                    )
                     i += 1
             else:
                 if (val_rest == "" or val_rest.startswith("#")) and hasattr(audit_mod, "advance_yaml_quote_state"):
@@ -547,6 +582,20 @@ def replace_frontmatter_description(
                             i = peek + 1
                             while q_open is not None and i < len(fm_lines):
                                 q_open = audit_mod.advance_yaml_quote_state(fm_lines[i].rstrip("\r\n"), q_open, 0)
+                                i += 1
+                            break
+                        if (
+                            (len(p_line) - len(p_strip)) > 0
+                            and p_strip.startswith(("{", "["))
+                            and hasattr(audit_mod, "advance_yaml_flow_and_quote_state")
+                        ):
+                            p_val = p_strip.rstrip("\r\n")
+                            fq_open, fd, f_can_q, f_prev_cq = _adv_flow(p_val, None, 0, 0, True, False)
+                            i = peek + 1
+                            while (fq_open is not None or fd > 0) and i < len(fm_lines):
+                                fq_open, fd, f_can_q, f_prev_cq = _adv_flow(
+                                    fm_lines[i].rstrip("\r\n"), fq_open, fd, 0, f_can_q, f_prev_cq
+                                )
                                 i += 1
                             break
                         break
@@ -577,7 +626,7 @@ def replace_frontmatter_description(
                 if vr_other.startswith(('"', "'")):
                     in_quote = audit_mod.advance_yaml_quote_state(vr_other, vr_other[0], 1)
                 elif vr_other.startswith(("{", "[")):
-                    in_quote, flow_depth, flow_can_quote = audit_mod.advance_yaml_flow_and_quote_state(vr_other, None, 0, 0, True)
+                    in_quote, flow_depth, flow_can_quote, flow_prev_closed_q = _adv_flow(vr_other, None, 0, 0, True, False)
                 elif vr_other == "" or vr_other.startswith("#"):
                     in_other_block = True
                     sub_pending = True
@@ -725,6 +774,8 @@ def apply_description_and_lint(
             flist = data.get("findings", [])
             if not isinstance(flist, list):
                 raise ValueError(f"Expected 'findings' list, got {type(flist).__name__}")
+            if any(not isinstance(item, dict) for item in flist):
+                raise ValueError("Expected every item in 'findings' to be a JSON object")
         except (OSError, UnicodeDecodeError, ValueError, TypeError, AttributeError) as exc:
             if rollback_on_err:
                 _rollback()

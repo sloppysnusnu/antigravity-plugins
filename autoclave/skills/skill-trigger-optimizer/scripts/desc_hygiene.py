@@ -118,12 +118,12 @@ _ACRONYM_RE = re.compile(
 _PERM_OPT_TAIL = r"(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+|been\s+)?be\s+|been\s+)?(?:allowed|permitted)(?:\s+to)?)?"
 _REQ_REQ_TAIL = r"\s+(?:ever\s+)?(?:(?:going\s+to\s+|been\s+)?be\s+|been\s+)?required(?:\s+to)?"
 _NON_MODAL_IDIOM_RE = re.compile(
-    r"\bcannot\s+help\s+but\b|\bmay\s+or\s+may\s+not(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+)?be\s+)?(?:allowed|permitted|required)(?:\s+to)?)?\b|\bnot\s+only\s+required\b",
+    r"\bcannot\s+help\s+but\b|\bmay\s+or\s+may\s+not(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+)?be\s+)?(?:(?:allowed|permitted|required)(?:\s+to)?|(?:forbidden|prohibited)(?:\s+(?:to|from))?))?\b|\bnot\s+only\s+required\b",
     re.IGNORECASE,
 )
 _DOUBLE_NEG_PERM_RE = re.compile(
-    r"\bnever\s+not\s+(?:(?:going\s+to\s+)?be\s+|been\s+)?(?:allowed|permitted)(?:\s+to)?\b"
-    r"|\b(?:(?:is|are|was|were)\s+(?:not|never|no\s+longer)|(?:isn|aren|wasn|weren)['’]t|(?:will|may|might)\s+(?:not|never)\s+be|never|not|no\s+longer)(?:\s+ever)?\s+(?:(?:going\s+to\s+)?be\s+|been\s+)?(?:forbidden|prohibited)(?:\s+(?:to|from))?\b",
+    r"\bnever\s+not(?:\s+ever)?\s+(?:(?:going\s+to\s+)?be\s+|been\s+)?(?:allowed|permitted)(?:\s+to)?\b"
+    r"|\b(?:(?:is|are|was|were)\s+(?:not|never|no\s+longer)|(?:isn|aren|wasn|weren)['’]t|(?:has|have|had)\s+(?:not|never)(?:\s+ever)?\s+been|(?:hasn|haven|hadn)['’]t(?:\s+ever)?\s+been|(?:must|shall|should|will|may|might)\s+(?:not|never)|(?:won|mustn|shouldn|can)['’]t|cannot|can\s+not|never|not|no\s+longer)(?:\s+ever)?\s+(?:(?:going\s+to\s+)?be\s+|been\s+)?(?:forbidden|prohibited)(?:\s+(?:to|from))?\b",
     re.IGNORECASE,
 )
 _NEG_REQ_RE = re.compile(

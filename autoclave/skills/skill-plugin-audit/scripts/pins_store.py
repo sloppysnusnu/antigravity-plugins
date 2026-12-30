@@ -115,6 +115,15 @@ def _build_mcp_server_fingerprint(entry: dict[str, Any]) -> dict[str, Any]:
             str(k): _fingerprint_env_value(str(k), v)
             for k, v in sorted(headers.items(), key=lambda kv: str(kv[0]))
         }
+    known_lower = set(_MCP_SERVER_SCALAR_KEYS) | _MCP_URL_KEYS_LOWER | {"env", "headers"}
+    extra: dict[str, Any] = {}
+    for k, v in sorted(entry.items(), key=lambda kv: str(kv[0])):
+        ks = str(k)
+        if ks.lower() in known_lower:
+            continue
+        extra[ks] = _fingerprint_env_value(ks, v)
+    if extra:
+        payload["extra"] = extra
     return payload
 
 
@@ -164,6 +173,47 @@ def _extract_mcp_tools(obj: Any, fp: Path, norm_path: str, out: dict[str, dict[s
         }
 
 
+def _is_mcp_tool_list(val: Any) -> bool:
+    return (
+        isinstance(val, list)
+        and bool(val)
+        and all(
+            isinstance(item, dict)
+            and any(tk in item for tk in ("inputSchema", "input_schema", "parameters", "description", "name"))
+            for item in val
+        )
+    )
+
+
+def _is_mcp_server_map(val: Any) -> bool:
+    return isinstance(val, dict) and all(isinstance(sv, dict) for sv in val.values())
+
+
+def _is_standalone_tool_obj(obj: Any) -> bool:
+    return (
+        isinstance(obj, dict)
+        and "name" in obj
+        and any(tk in obj for tk in ("inputSchema", "input_schema", "parameters"))
+        and not any(k in obj for k in ("mcpServers", "mcp_servers", "tools", "hooks"))
+    )
+
+
+def _strip_mcp_sections(obj: Any, *, _is_root: bool = True) -> Any:
+    """Return JSON structure with MCP server/tool containers stripped for non-MCP tamper checks."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if _is_root and k in ("mcpServers", "mcp_servers") and _is_mcp_server_map(v):
+                continue
+            if k == "tools" and _is_mcp_tool_list(v):
+                continue
+            out[k] = _strip_mcp_sections(v, _is_root=False)
+        return out
+    if isinstance(obj, list):
+        return [_strip_mcp_sections(x, _is_root=False) for x in obj]
+    return obj
+
+
 def collect_pin_data(
     roots: list[Path],
     *,
@@ -174,6 +224,7 @@ def collect_pin_data(
     """Collect canonical file hashes, semantic MCP tool pins, and secret-safe MCP server pins."""
     snap = collect_hashes(roots, target_label=target_label, follow_root_links=follow_root_links)
     files_out: dict[str, str] = {}
+    non_mcp_files: dict[str, str] = {}
     mcp_tools: dict[str, dict[str, Any]] = {}
     mcp_servers: dict[str, dict[str, Any]] = {}
     seen_file_cmp: dict[str, str] = {}
@@ -200,6 +251,8 @@ def collect_pin_data(
                 files_out[norm_path] = sha256_canonical(parsed)
                 _extract_mcp_servers(parsed, norm_path, mcp_servers)
                 _extract_mcp_tools(parsed, fp, norm_path, mcp_tools)
+                if isinstance(parsed, dict) and not _is_standalone_tool_obj(parsed):
+                    non_mcp_files[norm_path] = sha256_canonical(_strip_mcp_sections(parsed))
         else:
             files_out[norm_path] = raw_hash
 
@@ -208,6 +261,7 @@ def collect_pin_data(
         "target": target_label,
         "harnesses": sorted(set(str(h) for h in harnesses)),
         "files": files_out,
+        "non_mcp_files": non_mcp_files,
         "mcp_tools": mcp_tools,
         "mcp_servers": mcp_servers,
     }
@@ -258,6 +312,14 @@ def _validate_pin_data(data: Any, *, label: str = "pins.json") -> dict[str, Any]
             raise ValueError(f"Malformed {label}: mcp_servers[{k!r}] invalid 'config_sha256'")
         if not isinstance(entry.get("source"), str) or not entry["source"].strip():
             raise ValueError(f"Malformed {label}: mcp_servers[{k!r}] missing 'source'")
+
+    if "non_mcp_files" in data:
+        nmf = data["non_mcp_files"]
+        if not isinstance(nmf, dict):
+            raise ValueError(f"Malformed {label}: 'non_mcp_files' must be an object")
+        for k, v in nmf.items():
+            if not isinstance(k, str) or not k or not _is_hex64(v):
+                raise ValueError(f"Malformed {label}: invalid non_mcp_files hash entry {k!r}")
 
     return data
 

@@ -589,11 +589,22 @@ _SHELL_WRAPPERS = {
 }
 
 
+_BASH_SET_O_NAMES = frozenset({
+    "allexport", "braceexpand", "emacs", "errexit", "errtrace", "functrace", "hashall",
+    "histexpand", "history", "ignoreeof", "interactive-comments", "keyword", "monitor",
+    "noclobber", "noexec", "noglob", "nolog", "notify", "nounset", "onecmd", "physical",
+    "pipefail", "posix", "privileged", "verbose", "vi", "xtrace",
+})
+
+
 def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | None:
     if shell_name in ("cmd", "cmd.exe"):
         for i, a in enumerate(str_args):
-            if _unquote_shell_token(a).lower() in ("/c", "/k"):
+            au = _unquote_shell_token(a).lower()
+            if au in ("/c", "/k"):
                 return i
+            if not au.startswith("/"):
+                break
     elif shell_name in ("powershell", "powershell.exe", "pwsh", "pwsh.exe"):
         for i, a in enumerate(str_args):
             au = _unquote_shell_token(a)
@@ -601,13 +612,31 @@ def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | No
                 break
             if re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", au, flags=re.I):
                 return i
+            if not au.startswith(("-", "/")):
+                break
     elif shell_name in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
+        skip_next = False
         for i, a in enumerate(str_args):
+            if skip_next:
+                skip_next = False
+                continue
             au = _unquote_shell_token(a) if a.startswith(('"', "'")) else a
             if au == "--":
                 break
-            if re.fullmatch(r"-[aefhklmnuvxBCEHP]*c[aefhklmnuvxBCEHP]*", au):
+            if re.fullmatch(r"[-+][a-bd-zA-Z]*[oO]", au) or au in ("--rcfile", "--init-file"):
+                skip_next = True
+                continue
+            if re.match(r"^[-+][a-bd-zA-Z]*[oO].+$", au):
+                after_o = re.split(r"[oO]", au, maxsplit=1)[1]
+                if after_o.lower() in _BASH_SET_O_NAMES:
+                    continue
+                if "c" in after_o and re.fullmatch(r"[-+][a-zA-Z]+", au):
+                    return i
+                continue
+            if re.fullmatch(r"[-+][a-zA-Z]*c[a-zA-Z]*", au):
                 return i
+            if not au.startswith(("-", "+")):
+                break
     return None
 
 
@@ -718,6 +747,9 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
                     return True
         if c in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
             ti = 0
+            flag_tok = _unquote_shell_token(str_args[flag_idx].strip())
+            if re.fullmatch(r"[-+][a-zA-Z]*[oO][a-zA-Z]*c[a-zA-Z]*|[-+][a-zA-Z]*c[a-zA-Z]*[oO][a-zA-Z]*", flag_tok) and ti < len(tail):
+                ti += 1
             while ti < len(tail):
                 t0 = _unquote_shell_token(tail[ti].strip())
                 if t0 == "--":
