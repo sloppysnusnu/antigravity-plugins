@@ -118,7 +118,7 @@ _ACRONYM_RE = re.compile(
 _PERM_OPT_TAIL = r"(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+|been\s+)?be\s+|been\s+)?(?:allowed|permitted)(?:\s+to)?)?"
 _REQ_REQ_TAIL = r"\s+(?:ever\s+)?(?:(?:going\s+to\s+|been\s+)?be\s+|been\s+)?required(?:\s+to)?"
 _NON_MODAL_IDIOM_RE = re.compile(
-    r"\bcannot\s+help\s+but\b|\bmay\s+or\s+may\s+not(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+)?be\s+)?(?:(?:allowed|permitted|required)(?:\s+to)?|(?:forbidden|prohibited)(?:\s+(?:to|from))?))?\b|\bnot\s+only\s+required\b",
+    r"\bcannot\s+help\s+but\b|\bmay\s+or\s+may\s+not(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+)?be\s+)?(?:(?:allowed|permitted|required)(?:\s+to)?|(?:forbidden|prohibited)(?:\s+(?:to|from))?|(?:have|need)\s+to))?\b|\bnot\s+only\s+required\b",
     re.IGNORECASE,
 )
 _DOUBLE_NEG_PERM_RE = re.compile(
@@ -127,7 +127,7 @@ _DOUBLE_NEG_PERM_RE = re.compile(
     re.IGNORECASE,
 )
 _NEG_REQ_RE = re.compile(
-    r"\b(?:(?:must|shall|may|might|will|should)\s+(?:not|never)(?:\s+ever)?|(?:won|shouldn|mustn)['’]t(?:\s+ever)?|(?:cannot|can\s+not|can['’]t)(?:\s+ever)?|(?:has|have|had)\s+(?:not|never)(?:\s+ever)?\s+been|(?:hasn|haven|hadn)['’]t(?:\s+ever)?\s+been|(?:(?:is|are|was|were)\s+)?(?:no\s+longer|not|never)|(?:isn|aren|wasn|weren)['’]t)"
+    r"\b(?:(?:must|shall|may|might|will|should)\s+(?:not|never)(?:\s+ever)?(?:\s+have\s+been)?|(?:won|shouldn|mustn)['’]t(?:\s+ever)?(?:\s+have\s+been)?|(?:cannot|can\s+not|can['’]t)(?:\s+ever)?(?:\s+have\s+been)?|(?:has|have|had)\s+(?:not|never)(?:\s+ever)?\s+been|(?:hasn|haven|hadn)['’]t(?:\s+ever)?\s+been|(?:(?:is|are|was|were)\s+)?(?:no\s+longer|not|never)|(?:isn|aren|wasn|weren)['’]t)"
     + _REQ_REQ_TAIL,
     re.IGNORECASE,
 )
@@ -142,7 +142,7 @@ _MODAL_CLASSES: list[tuple[str, re.Pattern[str]]] = [
             + r"|\b(?:mustn|won)['’]t(?:\s+ever)?(?!\s+(?:ever\s+)?(?:have|need)\s+to\b)" + _PERM_OPT_TAIL
             + r"|\b(?:cannot|can\s+not|can['’]t)(?:\s+ever)?" + _PERM_OPT_TAIL
             + r"|\b(?:(?:(?:is|are|was|were)\s+(?:no\s+longer|not|never)|(?:isn|aren|wasn|weren)['’]t)|(?:has|have|had)\s+(?:not|never)(?:\s+ever)?\s+been|(?:hasn|haven|hadn)['’]t(?:\s+ever)?\s+been|(?:will|may|might)\s+never\s+be)(?:\s+ever)?\s+(?:going\s+to\s+be\s+)?(?:allowed|permitted)(?:\s+to)?"
-            + r"|\b(?:no\s+longer|not|never)(?:\s+ever)?\s+(?:going\s+to\s+be\s+)?(?:allowed|permitted)(?:\s+to)?\b"
+            + r"|\b(?:no\s+longer|not|never)(?:\s+ever)?\s+(?:going\s+to\s+be\s+|been\s+)?(?:allowed|permitted)(?:\s+to)?\b"
             + r"|\bnever(?:\s+ever)?\s+be\s+(?:allowed|permitted)(?:\s+to)?\b",
             re.IGNORECASE,
         ),
@@ -152,7 +152,7 @@ _MODAL_CLASSES: list[tuple[str, re.Pattern[str]]] = [
         re.compile(
             r"\b(?:must|shall|should|may|might|will)\s+never(?:\s+ever)?(?:\s+(?:have|need)\s+to\b)?" + _PERM_OPT_TAIL
             + r"|\b(?:must|shall|may|might|will)\s+not(?:\s+ever)?\s+(?:have|need)\s+to\b"
-            + r"|\b(?:mustn|will\s+not|won['’]t)(?:\s+ever)?\s+(?:have|need)\s+to\b"
+            + r"|\b(?:mustn['’]t|will\s+not|won['’]t)(?:\s+ever)?\s+(?:have|need)\s+to\b"
             + r"|\bshould\s+not(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
             + r"|\bshouldn['’]t(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
             + r"|\b(?:do|does)\s+not(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
@@ -303,7 +303,8 @@ def _opposites_of(text: str) -> dict[int, set[int]]:
             continue
         pair_id, side = _OPP_MAP[w]
         window = words[max(0, idx - 2) : idx]
-        negated = any(_NEGATOR_RE.search(prev) for prev in window) or (idx > 0 and words[idx - 1] == "without")
+        neg_count = sum(1 for prev in window if _NEGATOR_RE.search(prev)) + (1 if (idx > 0 and words[idx - 1] == "without") else 0)
+        negated = (neg_count % 2) == 1
         eff_side = 1 - side if negated else side
         sides_by_pair.setdefault(pair_id, set()).add(eff_side)
     return sides_by_pair

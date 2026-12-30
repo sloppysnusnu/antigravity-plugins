@@ -691,11 +691,11 @@ def resolve_target(inv: dict[str, Any], target_spec: str) -> dict[str, Any]:
 
 
 def _read_link_target(path: Path) -> str:
-    if not path.is_symlink():
-        return "<junction>"
     try:
         return os.readlink(path)
     except OSError as exc:
+        if not path.is_symlink():
+            return "<junction>"
         return f"<unreadable-symlink: {exc}>"
 
 
@@ -733,7 +733,10 @@ def collect_hashes(
                         and os.path.normcase(dp.name) == "skills"
                         and (
                             dp == resolved_start
-                            or dp.parent == resolved_start
+                            or (
+                                dp.parent == resolved_start
+                                and os.path.normcase(resolved_start.name) != "skills"
+                            )
                             or (
                                 dp.parent.parent == resolved_start
                                 and os.path.normcase(resolved_start.name) in ("plugins", "extensions")

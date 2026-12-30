@@ -627,7 +627,9 @@ def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | No
                 skip_next = True
                 continue
             if re.match(r"^[-+][a-bd-zA-Z]*[oO].+$", au):
-                after_o = re.split(r"[oO]", au, maxsplit=1)[1]
+                if "O" in au:
+                    continue
+                after_o = au.split("o", 1)[1]
                 if after_o.lower() in _BASH_SET_O_NAMES:
                     continue
                 if "c" in after_o and re.fullmatch(r"[-+][a-zA-Z]+", au):

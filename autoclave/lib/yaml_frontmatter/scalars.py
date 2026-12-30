@@ -310,6 +310,7 @@ def _advance_yaml_flow_and_quote_state_ex(
     last_ns = ""
     closed_q_before_colon = prev_closed_q
     colon_after_closed_q = False
+    saw_sep_after_last_ns = False
     while i < n:
         ch = s[i]
         if q == '"':
@@ -321,6 +322,7 @@ def _advance_yaml_flow_and_quote_state_ex(
                 last_ns = '"'
                 closed_q_before_colon = True
                 colon_after_closed_q = False
+                saw_sep_after_last_ns = False
         elif q == "'":
             if ch == "'" and i + 1 < n and s[i + 1] == "'":
                 i += 2
@@ -330,40 +332,52 @@ def _advance_yaml_flow_and_quote_state_ex(
                 last_ns = "'"
                 closed_q_before_colon = True
                 colon_after_closed_q = False
+                saw_sep_after_last_ns = False
         else:
             if ch == "#" and (i == 0 or s[i - 1] in (" ", "\t")):
                 break
-            if ch in ('"', "'"):
+            if ch in (" ", "\t", "\r"):
+                saw_sep_after_last_ns = True
+            elif ch in ('"', "'"):
                 at_line_lead = (last_ns == "")
-                if (
-                    (not at_line_lead and (_is_flow_quote_start(s, i) or (i > 0 and s[i - 1] == ":" and colon_after_closed_q)))
-                    or (at_line_lead and can_open_quote)
-                ):
-                    if not (i > 0 and s[i - 1] == ":" and not colon_after_closed_q):
-                        q = ch
-                        i += 1
-                        continue
+                can_open = (
+                    can_open_quote
+                    if at_line_lead
+                    else (
+                        last_ns in ("{", "[", ",")
+                        or (last_ns == ":" and (saw_sep_after_last_ns or colon_after_closed_q))
+                    )
+                )
+                if can_open:
+                    q = ch
+                    i += 1
+                    continue
                 last_ns = ch
                 closed_q_before_colon = False
                 colon_after_closed_q = False
+                saw_sep_after_last_ns = False
             elif ch in ("{", "["):
                 d += 1
                 last_ns = ch
                 closed_q_before_colon = False
                 colon_after_closed_q = False
+                saw_sep_after_last_ns = False
             elif ch in ("}", "]") and d > 0:
                 d -= 1
                 last_ns = ch
                 closed_q_before_colon = False
                 colon_after_closed_q = False
+                saw_sep_after_last_ns = False
             elif ch == ":":
                 last_ns = ch
                 colon_after_closed_q = closed_q_before_colon
                 closed_q_before_colon = False
-            elif ch not in (" ", "\t", "\r"):
+                saw_sep_after_last_ns = False
+            else:
                 last_ns = ch
                 closed_q_before_colon = False
                 colon_after_closed_q = False
+                saw_sep_after_last_ns = False
         i += 1
     next_can_open = (last_ns in ("{", "[", ",", ":")) if last_ns else can_open_quote
     next_closed_q = closed_q_before_colon if last_ns else prev_closed_q

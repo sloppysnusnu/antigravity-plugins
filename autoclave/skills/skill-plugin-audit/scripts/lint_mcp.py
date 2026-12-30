@@ -550,7 +550,9 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                     skip_opt_val = True
                     continue
                 if re.match(r"^[-+][a-bd-zA-Z]*[oO].+$", tu):
-                    after_o = re.split(r"[oO]", tu, maxsplit=1)[1]
+                    if "O" in tu:
+                        continue
+                    after_o = tu.split("o", 1)[1]
                     _set_o_names = {
                         "allexport", "braceexpand", "emacs", "errexit", "errtrace", "functrace", "hashall",
                         "histexpand", "history", "ignoreeof", "interactive-comments", "keyword", "monitor",
@@ -594,6 +596,8 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                     is_shell_exec = True
                     ps_p = _unquote_shell_token(m_ps.group(1).strip())
                     payload = " ".join([ps_p, *rest[i + 1 :]]).strip()
+                    break
+                if not tl.startswith(("-", "/")):
                     break
         elif is_eval:
             payload = " ".join(rest)

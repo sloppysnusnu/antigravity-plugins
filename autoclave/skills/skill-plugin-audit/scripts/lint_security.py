@@ -903,6 +903,11 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
         return False
 
     deobf_scan = re.sub(r"""(?<=[A-Za-z0-9_])(?:""|''|\\?["']|\\|`|\^)+(?=[A-Za-z0-9_])""", "", scan_text)
+    deobf_scan = re.sub(
+        r"""(?<=[\s;|&(])([-+])(?:""|''|\\)+([A-Za-z]+)\b|(?<=[\s;|&(])([-+])(["'])([A-Za-z]+)\4(?=\s|$|[;|&)])""",
+        lambda m: f"{m.group(1)}{m.group(2)}" if m.group(1) else f"{m.group(3)}{m.group(5)}",
+        deobf_scan,
+    )
     candidates = [scan_text]
     if deobf_scan != scan_text:
         candidates.append(deobf_scan)
@@ -1154,24 +1159,31 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
                         break
 
     if is_json:
+        json_chunks_with_lines: list[tuple[str, int]] = []
         try:
             parsed_obj = json.loads(text.lstrip("\ufeff"))
-            json_chunks = list(_iter_json_strings(parsed_obj))
+            decoded_strings = list(_iter_json_strings(parsed_obj))
+            # Map raw JSON string tokens to their exact 1-based source line numbers
+            raw_str_lines: dict[str, list[int]] = {}
+            for m_js in re.finditer(r'"(?:[^"\\]|\\.)*"', text):
+                try:
+                    val = json.loads(m_js.group(0))
+                except Exception:
+                    continue
+                if isinstance(val, str):
+                    raw_str_lines.setdefault(val, []).append(text.count("\n", 0, m_js.start()) + 1)
+            used_counts: dict[str, int] = {}
+            for js_chunk in decoded_strings:
+                idx_u = used_counts.get(js_chunk, 0)
+                used_counts[js_chunk] = idx_u + 1
+                ln_list = raw_str_lines.get(js_chunk)
+                bl = ln_list[idx_u] if (ln_list and idx_u < len(ln_list)) else (ln_list[0] if ln_list else 1)
+                json_chunks_with_lines.append((js_chunk, bl))
         except Exception:
-            json_chunks = [text]
-        search_pos = 0
-        for js_chunk in json_chunks:
+            json_chunks_with_lines = [(text, 1)]
+        for js_chunk, bl in json_chunks_with_lines:
             if len(hits) >= max_hits:
                 break
-            bl = 1
-            for cand_s in (json.dumps(js_chunk, ensure_ascii=False), json.dumps(js_chunk, ensure_ascii=True)):
-                pos_found = text.find(cand_s, search_pos)
-                if pos_found == -1:
-                    pos_found = text.find(cand_s)
-                if pos_found != -1:
-                    bl = text.count("\n", 0, pos_found) + 1
-                    search_pos = pos_found + len(cand_s)
-                    break
             _scan_chunk(js_chunk, json_chunk=True, base_line=bl)
     else:
         _scan_chunk(text, json_chunk=False, base_line=1)

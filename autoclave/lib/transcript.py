@@ -219,12 +219,12 @@ def extract_tool_calls_from_record(obj: dict[str, Any]) -> list[tuple[str, dict[
         )
         is_call_event = any(lbl in TOOL_CALL_EVENT_TYPES for lbl in ev_labels)
         if not is_result_event and (
-            isinstance(obj.get("tool"), str)
-            or isinstance(obj.get("tool_name"), str)
-            or isinstance(obj.get("toolName"), str)
-            or isinstance(obj.get("function_name"), str)
-            or isinstance(obj.get("functionName"), str)
-            or (is_call_event and isinstance(obj.get("name"), str))
+            (isinstance(obj.get("tool"), str) and bool(obj["tool"].strip()))
+            or (isinstance(obj.get("tool_name"), str) and bool(obj["tool_name"].strip()))
+            or (isinstance(obj.get("toolName"), str) and bool(obj["toolName"].strip()))
+            or (isinstance(obj.get("function_name"), str) and bool(obj["function_name"].strip()))
+            or (isinstance(obj.get("functionName"), str) and bool(obj["functionName"].strip()))
+            or (is_call_event and isinstance(obj.get("name"), str) and bool(obj["name"].strip()))
             or (is_call_event and isinstance(obj.get("function"), dict))
         ):
             parsed = extract_single_tool_entry(obj)

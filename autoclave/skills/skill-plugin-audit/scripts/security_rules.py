@@ -66,12 +66,12 @@ _SHELL_FLAGS_OPT = (
 _SHELL_C_PREFIX_RE = re.compile(
     r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
     + _SHELL_FLAGS_OPT
-    + r"""-[a-z]*c[a-z]*(?:[ \t]+|(?=\$?["']))"""
+    + r"""-[a-z]*c[a-z]*(?:[ \t]+|(?=\$?["']|\$\(|`))"""
 )
 _BASE64_EXEC_PREFIX_RE = re.compile(
-    r"""(?i)(?:(?:^|[\s/\\;|&"'])(?:eval(?:\s+(?:--\s+)?|(?=\$?["']))|(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
+    r"""(?i)(?:(?:^|[\s/\\;|&"'])(?:eval(?:\s+(?:--\s+)?|(?=\$?["']|\$\(|`))|(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
     + _SHELL_FLAGS_OPT
-    + r"""-[a-z]*c[a-z]*(?:[ \t]+|(?=\$?["']))|(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
+    + r"""-[a-z]*c[a-z]*(?:[ \t]+|(?=\$?["']|\$\(|`))|(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
     + _SHELL_FLAGS_OPT
     + r"""(?:(?:<\s*)?<\(|<<<\s*["']?)))"""
 )
@@ -84,7 +84,7 @@ _SUBSHELL_OPEN_RE = re.compile(r"\$\(|`|<\(")
 _CURL_WGET_RE = re.compile(r"(?i)\b(?:curl|wget)\b")
 _BASE64_WORD_RE = re.compile(r"(?i)\bbase64\b")
 _BASE64_DECODE_FLAG_RE = re.compile(r"(?i)(?:-[a-z]*d[a-z]*|--decode)\b")
-_EVAL_PREFIX_RE = re.compile(r"""(?i)(?:^|[\s/\\;|&"'])eval(?:\s+(?:--\s+)?|(?=\$?["']))""")
+_EVAL_PREFIX_RE = re.compile(r"""(?i)(?:^|[\s/\\;|&"'])eval(?:\s+(?:--\s+)?|(?=\$?["']|\$\(|`))""")
 _SHELL_RCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "process-sub-shell",

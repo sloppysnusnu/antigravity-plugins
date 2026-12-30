@@ -190,7 +190,12 @@ def _match_skill_artifact(
     if rel_from_skill is None and not is_abs:
         norm_rel = posixpath.normpath(norm)
         norm_rel_low = norm_rel.lower()
-        if norm_low == skill_file_norm or norm_rel_low == "skill.md" or norm_rel_low.endswith(f"/{skill_dir.name.lower()}/skill.md"):
+        rel_skill_suffix = (
+            f"/{skill_dir.parent.name.lower()}/skills/skill.md"
+            if skill_dir.name.lower() == "skills" and skill_dir.parent.name
+            else f"/{skill_dir.name.lower()}/skill.md"
+        )
+        if norm_low == skill_file_norm or norm_rel_low == "skill.md" or norm_rel_low.endswith(rel_skill_suffix):
             is_skill_md = True
         elif norm_low.startswith(skill_dir_norm + "/"):
             rel_from_skill = norm[len(skill_dir_norm) + 1 :]

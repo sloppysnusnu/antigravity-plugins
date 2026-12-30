@@ -94,13 +94,16 @@ def _fingerprint_env_value(key: str, val: Any) -> bool | str:
 def _build_mcp_server_fingerprint(entry: dict[str, Any]) -> dict[str, Any]:
     """Build secret-safe canonical payload for one MCP server entry."""
     payload: dict[str, Any] = {}
+    handled_keys: set[str] = set()
     for key in _MCP_SERVER_SCALAR_KEYS:
         if key in entry:
             payload[key] = entry[key]
+            handled_keys.add(key)
     urls: dict[str, Any] = {}
     for k, v in entry.items():
         if isinstance(k, str) and k.lower() in _MCP_URL_KEYS_LOWER:
             urls[k.lower()] = v
+            handled_keys.add(k)
     if urls:
         payload["urls"] = urls
     env = entry.get("env")
@@ -109,17 +112,18 @@ def _build_mcp_server_fingerprint(entry: dict[str, Any]) -> dict[str, Any]:
             str(k): _fingerprint_env_value(str(k), v)
             for k, v in sorted(env.items(), key=lambda kv: str(kv[0]))
         }
+        handled_keys.add("env")
     headers = entry.get("headers")
     if isinstance(headers, dict):
         payload["headers"] = {
             str(k): _fingerprint_env_value(str(k), v)
             for k, v in sorted(headers.items(), key=lambda kv: str(kv[0]))
         }
-    known_lower = set(_MCP_SERVER_SCALAR_KEYS) | _MCP_URL_KEYS_LOWER | {"env", "headers"}
+        handled_keys.add("headers")
     extra: dict[str, Any] = {}
     for k, v in sorted(entry.items(), key=lambda kv: str(kv[0])):
         ks = str(k)
-        if ks.lower() in known_lower:
+        if ks in handled_keys:
             continue
         extra[ks] = _fingerprint_env_value(ks, v)
     if extra:
