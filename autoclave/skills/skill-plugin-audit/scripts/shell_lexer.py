@@ -10,7 +10,7 @@ sys.dont_write_bytecode = True
 
 _PIPE_WRAPPERS = {
     "sudo", "doas", "env", "nohup", "time", "command", "exec", "xargs", "timeout",
-    "busybox", "nice", "setsid", "stdbuf", "ionice", "chrt", "taskset", "&", "{", "(",
+    "busybox", "nice", "setsid", "stdbuf", "ionice", "chrt", "taskset", "chroot", "&", "{", "(",
 }
 _PIPE_WRAPPER_VALUE_FLAGS_BY_CMD: dict[str, set[str]] = {
     "doas": {"-u", "-C"},
@@ -31,6 +31,7 @@ _PIPE_WRAPPER_VALUE_FLAGS_BY_CMD: dict[str, set[str]] = {
     "ionice": {"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"},
     "chrt": {"-p", "--pid"},
     "taskset": {"-c", "-p", "--cpu-list", "--pid"},
+    "chroot": {"--userspec", "--groups"},
 }
 
 
@@ -932,6 +933,7 @@ def _unwrap_wrapper_prefix(
     """
     idx = start
     n = len(tokens)
+    chroot_root_seen = False
     while idx < n:
         raw = tokens[idx]
         tok = _unquote_shell_token(raw) if unquote else raw
@@ -950,6 +952,10 @@ def _unwrap_wrapper_prefix(
             else:
                 idx += 1
             continue
+        if wrapper == "chroot" and not chroot_root_seen:
+            chroot_root_seen = True
+            idx += 1
+            continue
         if _is_wrapper_positional_arg(wrapper, tok, taskset_extra=taskset_extra):
             idx += 1
             continue
@@ -957,18 +963,208 @@ def _unwrap_wrapper_prefix(
     return idx, None
 
 
+_WSL_VAL_FLAGS = frozenset({
+    "-d", "--distribution", "-u", "--user", "--cd", "--exec", "-e", "--shell-type",
+})
+_BASH_SET_O_NAMES = frozenset({
+    "allexport", "braceexpand", "emacs", "errexit", "errtrace", "functrace", "hashall",
+    "histexpand", "history", "ignoreeof", "interactive-comments", "keyword", "monitor",
+    "noclobber", "noexec", "noglob", "nolog", "notify", "nounset", "onecmd", "physical",
+    "pipefail", "posix", "privileged", "verbose", "vi", "xtrace",
+})
+_PS_VAL_FLAGS = frozenset({
+    "-executionpolicy", "/executionpolicy", "-ep", "/ep",
+    "-windowstyle", "/windowstyle", "-w", "/w",
+    "-inputformat", "/inputformat", "-if", "/if",
+    "-outputformat", "/outputformat", "-of", "/of",
+    "-workingdirectory", "/workingdirectory", "-wd", "/wd",
+    "-configurationname", "/configurationname",
+    "-settingsfile", "/settingsfile",
+    "-version", "/version",
+    "-custompipename", "/custompipename",
+})
+_POSIX_SHELL_NAMES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
+_PS_SHELL_NAMES = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_CMD_SHELL_NAMES = frozenset({"cmd", "cmd.exe"})
+
+
+def _unwrap_wsl_prefix(tokens: list[str], start: int = 0) -> int:
+    """Return index of the first command token following `wsl`/`wsl.exe` flags."""
+    wi = start
+    n = len(tokens)
+    while wi < n:
+        wa = _unquote_shell_token(tokens[wi].strip())
+        if wa == "--" or wa.lower() in ("-e", "--exec"):
+            wi += 1
+            break
+        if wa.lower() in _WSL_VAL_FLAGS and wi + 1 < n:
+            wi += 2
+            continue
+        if wa.startswith("-"):
+            wi += 1
+            continue
+        break
+    return wi
+
+
+def _join_attached_shell_payload(raw_part: str, extra_tail: list[str]) -> str:
+    """Reassemble attached flag+command payloads (including doubled cmd quotes)."""
+    rp = raw_part.strip()
+    if rp.startswith('""') and extra_tail and extra_tail[-1].endswith('""'):
+        joined_inner = " ".join([rp[1:]] + extra_tail)
+        return joined_inner[:-1] if joined_inner.endswith('"') else joined_inner
+    if rp and rp[0] in ('"', "'") and (len(rp) == 1 or rp[-1] != rp[0]):
+        return _unquote_shell_token(" ".join([rp] + extra_tail).strip())
+    payload = _unquote_shell_token(rp)
+    return " ".join([payload] + extra_tail) if extra_tail else payload
+
+
+def _scan_shell_exec_flag(
+    shell_name: str,
+    str_args: list[str],
+    *,
+    allow_attached: bool,
+) -> tuple[int | None, str | None, bool]:
+    """Single-pass flag scanner for `cmd`/`powershell`/`pwsh`/POSIX shells.
+
+    Returns `(flag_idx, attached_payload, skip_opt_arg)`.
+    When `attached_payload` is not None, the command string was attached to the flag token.
+    """
+    sn = shell_name.lower()
+    if sn in _CMD_SHELL_NAMES:
+        for i, a in enumerate(str_args):
+            au = _unquote_shell_token(a.strip())
+            al = au.lower()
+            if al in ("/c", "/k"):
+                return i, None, False
+            if allow_attached and al.startswith(("/c", "/k")) and len(al) > 2:
+                return i, _join_attached_shell_payload(au[2:], str_args[i + 1 :]), False
+            if not al.startswith("/"):
+                break
+        return None, None, False
+
+    if sn in _PS_SHELL_NAMES:
+        skip_ps = False
+        for i, a in enumerate(str_args):
+            if skip_ps:
+                skip_ps = False
+                continue
+            au = _unquote_shell_token(a.strip())
+            al = au.lower()
+            if re.match(r"^[-/]f(?:i(?:l(?:e)?)?)?(?:$|:|=)", al):
+                break
+            if al in _PS_VAL_FLAGS:
+                skip_ps = True
+                continue
+            if re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?[:=]?", au, flags=re.I):
+                return i, None, False
+            if allow_attached:
+                m_ps = re.match(
+                    r"""^[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?:\s+|[:=]|(?=\$?["']))(.+)$""",
+                    au,
+                    flags=re.I | re.S,
+                )
+                if m_ps:
+                    return i, _join_attached_shell_payload(m_ps.group(1), str_args[i + 1 :]), False
+            if not al.startswith(("-", "/")):
+                break
+        return None, None, False
+
+    if sn in _POSIX_SHELL_NAMES:
+        skip_next = False
+        for i, a in enumerate(str_args):
+            if skip_next:
+                skip_next = False
+                continue
+            a_raw = a.strip()
+            au = _unquote_shell_token(a_raw) if a_raw.startswith(('"', "'")) else a_raw
+            if au == "--":
+                break
+            if re.fullmatch(r"[-+][a-bd-zA-Z]*[oO]", au) or au in ("--rcfile", "--init-file"):
+                skip_next = True
+                continue
+            if re.match(r"^[-+][a-bd-zA-Z]*[oO].+$", au):
+                if "O" in au:
+                    continue
+                after_o = au.split("o", 1)[1]
+                if after_o.lower() in _BASH_SET_O_NAMES:
+                    continue
+                if re.fullmatch(r"[-+][a-zA-Z]+", au):
+                    if "c" in after_o:
+                        return i, None, True
+                    skip_next = True
+                continue
+            if re.fullmatch(r"[-+][a-zA-Z]+", au) and "c" in au:
+                skip_opt = au[-1] in ("o", "O") and len(set(au[1:])) == len(au[1:])
+                return i, None, skip_opt
+            if allow_attached:
+                m_att = re.match(r"^-[a-bd-z]*c(.+)$", au, flags=re.S)
+                if m_att:
+                    return i, _join_attached_shell_payload(m_att.group(1), str_args[i + 1 :]), False
+            if not au.startswith(("-", "+")):
+                break
+        return None, None, False
+
+    return None, None, False
+
+
+def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | None:
+    """Return index of standalone command-exec flag (`/c`, `-c`, `-Command`, etc.) or None."""
+    idx, _, _ = _scan_shell_exec_flag(shell_name, str_args, allow_attached=False)
+    return idx
+
+
+def _extract_shell_exec_payload(
+    shell_name: str,
+    str_args: list[str],
+    *,
+    skip_posix_post_flags: bool = False,
+) -> tuple[bool, str, list[str]]:
+    """Single-pass parser for `cmd`/`powershell`/`pwsh`/POSIX shell command-exec flags.
+
+    Returns `(found, payload_str, payload_tokens)`.
+    """
+    idx, attached, skip_opt_arg = _scan_shell_exec_flag(shell_name, str_args, allow_attached=True)
+    if idx is None:
+        return False, "", []
+    if attached is not None:
+        return True, attached, [attached] if attached else []
+    tail = str_args[idx + 1 :]
+    if shell_name.lower() in _POSIX_SHELL_NAMES:
+        ti = 1 if (skip_opt_arg and tail) else 0
+        if skip_posix_post_flags:
+            while ti < len(tail):
+                t0 = _unquote_shell_token(tail[ti].strip())
+                if t0 == "--":
+                    ti += 1
+                    break
+                if re.fullmatch(r"[-+][a-zA-Z]*[oO]", t0) and ti + 1 < len(tail):
+                    ti += 2
+                    continue
+                if re.fullmatch(r"[-+][a-zA-Z]+", t0):
+                    ti += 1
+                    continue
+                break
+        tail = tail[ti:]
+    return True, " ".join(tail), tail
+
+
 __all__ = [
     "_ATTACHED_REDIR_RE",
     "_BARE_REDIR_OP_RE",
+    "_BASH_SET_O_NAMES",
     "_ENV_ASSIGN_RE",
     "_PIPE_WRAPPERS",
     "_PIPE_WRAPPER_VALUE_FLAGS_BY_CMD",
+    "_PS_VAL_FLAGS",
     "_REDIR_TOKEN_RE",
     "_extract_embedded_subshells",
     "_extract_env_split_payload",
     "_extract_env_split_with_consumed",
     "_extract_quoted_literals_linear",
+    "_extract_shell_exec_payload",
     "_find_matching_group_end",
+    "_find_shell_cmd_flag_index",
     "_is_win_closing_bs_quote",
     "_is_wrapper_positional_arg",
     "_is_wrapper_value_flag",
@@ -980,4 +1176,5 @@ __all__ = [
     "_strip_inline_shell_comment",
     "_unquote_shell_token",
     "_unwrap_wrapper_prefix",
+    "_unwrap_wsl_prefix",
 ]

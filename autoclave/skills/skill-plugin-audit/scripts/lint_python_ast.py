@@ -1257,6 +1257,66 @@ def _resolve_call_target(state: _ScopeState, fn: ast.AST, _depth: int = 0) -> tu
 # ---------------------------------------------------------------------------
 
 
+def _snapshot_dict_expr(state: _ScopeState, node: ast.AST, _depth: int = 0) -> ast.AST:
+    """Snapshot RHS symbols/modules inside dict literals, `|` merges, `dict(...)`, and dict-yielding expressions."""
+    if _depth > 8:
+        return node
+    if isinstance(node, ast.Dict):
+        return ast.Dict(
+            keys=list(node.keys),
+            values=[_snapshot_dict_value_node(state, v) for v in node.values],
+        )
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return ast.BinOp(
+            left=_snapshot_dict_expr(state, node.left, _depth + 1),
+            op=ast.BitOr(),
+            right=_snapshot_dict_expr(state, node.right, _depth + 1),
+        )
+    if isinstance(node, ast.IfExp):
+        return ast.IfExp(
+            test=node.test,
+            body=_snapshot_dict_expr(state, node.body, _depth + 1),
+            orelse=_snapshot_dict_expr(state, node.orelse, _depth + 1),
+        )
+    if isinstance(node, ast.BoolOp):
+        return ast.BoolOp(
+            op=node.op,
+            values=[_snapshot_dict_expr(state, v, _depth + 1) for v in node.values],
+        )
+    if isinstance(node, ast.Subscript) and isinstance(node.value, (ast.List, ast.Tuple)):
+        elts = [_snapshot_dict_expr(state, e, _depth + 1) for e in node.value.elts]
+        seq = ast.List(elts=elts, ctx=ast.Load()) if isinstance(node.value, ast.List) else ast.Tuple(elts=elts, ctx=ast.Load())
+        return ast.Subscript(value=seq, slice=node.slice, ctx=ast.Load())
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+        snap_args: list[ast.expr] = []
+        for a in node.args:
+            if isinstance(a, (ast.List, ast.Tuple)):
+                ks: list[ast.expr | None] = []
+                vs: list[ast.expr] = []
+                for elt in a.elts:
+                    if isinstance(elt, (ast.Tuple, ast.List)) and len(elt.elts) == 2:
+                        sv = _snapshot_dict_value_node(state, elt.elts[1])
+                        for kc in _eval_str_exprs(state, elt.elts[0]):
+                            ks.append(ast.Constant(value=kc))
+                            vs.append(sv)
+                snap_args.append(ast.Dict(keys=ks, values=vs) if ks else a)
+            else:
+                snap_args.append(_snapshot_dict_expr(state, a, _depth + 1))
+        snap_kws = [
+            ast.keyword(
+                arg=kw.arg,
+                value=(
+                    _snapshot_dict_value_node(state, kw.value)
+                    if kw.arg is not None
+                    else _snapshot_dict_expr(state, kw.value, _depth + 1)
+                ),
+            )
+            for kw in node.keywords
+        ]
+        return ast.Call(func=node.func, args=snap_args, keywords=snap_kws)
+    return node
+
+
 def _compute_name_binding(state: _ScopeState, tgt_id: str, val_node: ast.AST) -> _Binding:
     while isinstance(val_node, ast.NamedExpr):
         val_node = val_node.value
@@ -1284,7 +1344,8 @@ def _compute_name_binding(state: _ScopeState, tgt_id: str, val_node: ast.AST) ->
             new_const = list(b_vals)
         if isinstance(val_node, ast.BoolOp):
             refs_self = prev_dicts and any(isinstance(n, ast.Name) and n.id == tgt_id for n in ast.walk(val_node))
-            new_dict = (list(prev_dicts) + [val_node]) if refs_self else [val_node]
+            snap_node = _snapshot_dict_expr(state, val_node)
+            new_dict = (list(prev_dicts) + [snap_node]) if refs_self else [snap_node]
     elif (
         isinstance(val_node, (ast.Dict, ast.BinOp, ast.IfExp, ast.BoolOp))
         and (not isinstance(val_node, ast.BinOp) or isinstance(val_node.op, ast.BitOr))
@@ -1296,7 +1357,8 @@ def _compute_name_binding(state: _ScopeState, tgt_id: str, val_node: ast.AST) ->
         and not isinstance(val_node.slice.value, bool)
     ):
         refs_self = prev_dicts and any(isinstance(n, ast.Name) and n.id == tgt_id for n in ast.walk(val_node))
-        new_dict = (list(prev_dicts) + [val_node]) if refs_self else [val_node]
+        snap_node = _snapshot_dict_expr(state, val_node)
+        new_dict = (list(prev_dicts) + [snap_node]) if refs_self else [snap_node]
     elif isinstance(val_node, ast.Call):
         if (
             isinstance(val_node.func, ast.Attribute)
@@ -1366,18 +1428,23 @@ def _compute_name_binding(state: _ScopeState, tgt_id: str, val_node: ast.AST) ->
                     refs_self = prev_dicts and any(
                         isinstance(n, ast.Name) and n.id == tgt_id for n in ast.walk(val_node)
                     )
-                    new_dict = (list(prev_dicts) + [val_node]) if refs_self else [val_node]
+                    snap_node = _snapshot_dict_expr(state, val_node)
+                    new_dict = (list(prev_dicts) + [snap_node]) if refs_self else [snap_node]
     elif isinstance(val_node, ast.Attribute):
         if isinstance(val_node.value, ast.Name):
-            m_name = state.mods.get(val_node.value.id, val_node.value.id)
-            if m_name == "__builtins__":
-                m_name = "builtins"
-            if val_node.attr == "__dict__":
-                new_mod = m_name
-            elif m_name == "asyncio" and val_node.attr == "subprocess":
-                new_mod = "asyncio"
+            if val_node.value.id in state.shadowed and val_node.value.id not in state.mods:
+                m_name = ""
             else:
-                new_sym = (m_name, val_node.attr)
+                m_name = state.mods.get(val_node.value.id, val_node.value.id)
+            if m_name:
+                if m_name == "__builtins__":
+                    m_name = "builtins"
+                if val_node.attr == "__dict__":
+                    new_mod = m_name
+                elif m_name == "asyncio" and val_node.attr == "subprocess":
+                    new_mod = "asyncio"
+                else:
+                    new_sym = (m_name, val_node.attr)
         elif (
             isinstance(val_node.value, ast.Attribute)
             and val_node.value.attr == "subprocess"
@@ -1633,10 +1700,12 @@ def _apply_dict_method_mutation(state: _ScopeState, node: ast.Call, fn: ast.AST)
             if isinstance(a0, ast.Dict):
                 snap_vs = [_snapshot_dict_value_node(state, v) for v in a0.values]
                 extra_dicts.append(ast.Dict(keys=list(a0.keys), values=snap_vs))
+            elif isinstance(a0, ast.Name) and a0.id in state.dicts:
+                extra_dicts.extend(state.dicts[a0.id])
             elif isinstance(a0, (ast.Call, ast.Name)) or (
                 isinstance(a0, ast.BinOp) and isinstance(a0.op, ast.BitOr)
             ):
-                extra_dicts.append(a0)
+                extra_dicts.append(_snapshot_dict_expr(state, a0))
             elif isinstance(a0, (ast.List, ast.Tuple)):
                 ks: list[ast.expr | None] = []
                 vs: list[ast.expr] = []

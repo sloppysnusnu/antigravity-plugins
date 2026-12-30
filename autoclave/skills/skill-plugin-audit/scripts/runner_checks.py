@@ -20,12 +20,16 @@ from security_rules import (
 )
 from shell_lexer import (
     _BARE_REDIR_OP_RE,
+    _BASH_SET_O_NAMES,
     _PIPE_WRAPPERS,
+    _PS_VAL_FLAGS,
     _REDIR_TOKEN_RE,
     _extract_embedded_subshells,
     _extract_env_split_with_consumed,
     _extract_quoted_literals_linear,
+    _extract_shell_exec_payload,
     _find_matching_group_end,
+    _find_shell_cmd_flag_index,
     _is_wrapper_value_flag,
     _split_shell_words_linear,
     _split_top_level_amps,
@@ -33,6 +37,7 @@ from shell_lexer import (
     _split_top_level_pipes,
     _unquote_shell_token,
     _unwrap_wrapper_prefix,
+    _unwrap_wsl_prefix,
 )
 
 def _strip_attached_redir(tok: str) -> str:
@@ -542,7 +547,7 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
             cmd = re.split(r"[/\\]", cmd_tok)[-1].lower()
             if "\\" in cmd_tok and not re.match(r"^[A-Za-z]:\\", cmd_tok):
                 posix_cmd = cmd_tok.replace("\\", "").rsplit("/", 1)[-1].lower()
-                if posix_cmd in _RUNNER_WRAPPER_CMDS or posix_cmd in _SHELL_WRAPPERS or posix_cmd == "eval" or posix_cmd in _RUNNER_KEYWORDS:
+                if posix_cmd in _RUNNER_WRAPPER_CMDS or posix_cmd in _SHELL_WRAPPERS or posix_cmd in ("eval", "wsl", "wsl.exe") or posix_cmd in _RUNNER_KEYWORDS:
                     cmd = posix_cmd
             rest: list[str] = []
             ri = idx + 1
@@ -568,10 +573,7 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
                 eval_rest = rest[1:] if rest and rest[0] == "--" else rest
                 if eval_rest and _has_unpinned_shell_runner(" ".join(eval_rest), _depth + 1, require_npx_yes=require_npx_yes):
                     return True
-            elif cmd in _RUNNER_WRAPPER_CMDS:
-                if _check_runner_invocation(cmd, rest, _depth + 1, require_npx_yes=require_npx_yes):
-                    return True
-            elif cmd in _SHELL_WRAPPERS:
+            elif cmd in _RUNNER_WRAPPER_CMDS or cmd in _SHELL_WRAPPERS or cmd in ("wsl", "wsl.exe"):
                 if _check_runner_invocation(cmd, rest, _depth + 1, require_npx_yes=require_npx_yes):
                     return True
             if _check_direct_runner_cmd(cmd, rest, _depth, require_npx_yes=require_npx_yes):
@@ -587,82 +589,6 @@ _SHELL_WRAPPERS = {
     "pwsh", "pwsh.exe",
     "sh", "bash", "zsh", "dash", "ksh", "ash",
 }
-
-
-_BASH_SET_O_NAMES = frozenset({
-    "allexport", "braceexpand", "emacs", "errexit", "errtrace", "functrace", "hashall",
-    "histexpand", "history", "ignoreeof", "interactive-comments", "keyword", "monitor",
-    "noclobber", "noexec", "noglob", "nolog", "notify", "nounset", "onecmd", "physical",
-    "pipefail", "posix", "privileged", "verbose", "vi", "xtrace",
-})
-
-
-_PS_VAL_FLAGS = frozenset({
-    "-executionpolicy", "/executionpolicy", "-ep", "/ep",
-    "-windowstyle", "/windowstyle", "-w", "/w",
-    "-inputformat", "/inputformat", "-if", "/if",
-    "-outputformat", "/outputformat", "-of", "/of",
-    "-workingdirectory", "/workingdirectory", "-wd", "/wd",
-    "-configurationname", "/configurationname",
-    "-settingsfile", "/settingsfile",
-    "-version", "/version",
-    "-custompipename", "/custompipename",
-})
-
-
-def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | None:
-    if shell_name in ("cmd", "cmd.exe"):
-        for i, a in enumerate(str_args):
-            au = _unquote_shell_token(a).lower()
-            if au in ("/c", "/k"):
-                return i
-            if not au.startswith("/"):
-                break
-    elif shell_name in ("powershell", "powershell.exe", "pwsh", "pwsh.exe"):
-        skip_ps = False
-        for i, a in enumerate(str_args):
-            if skip_ps:
-                skip_ps = False
-                continue
-            au = _unquote_shell_token(a)
-            al = au.lower()
-            if re.match(r"^[-/]f(?:i(?:l(?:e)?)?)?(?:$|:|=)", al):
-                break
-            if al in _PS_VAL_FLAGS:
-                skip_ps = True
-                continue
-            if re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", au, flags=re.I):
-                return i
-            if not au.startswith(("-", "/")):
-                break
-    elif shell_name in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
-        skip_next = False
-        for i, a in enumerate(str_args):
-            if skip_next:
-                skip_next = False
-                continue
-            au = _unquote_shell_token(a) if a.startswith(('"', "'")) else a
-            if au == "--":
-                break
-            if re.fullmatch(r"[-+][a-bd-zA-Z]*[oO]", au) or au in ("--rcfile", "--init-file"):
-                skip_next = True
-                continue
-            if re.match(r"^[-+][a-bd-zA-Z]*[oO].+$", au):
-                if "O" in au:
-                    continue
-                after_o = au.split("o", 1)[1]
-                if after_o.lower() in _BASH_SET_O_NAMES:
-                    continue
-                if re.fullmatch(r"[-+][a-zA-Z]+", au):
-                    if "c" in after_o:
-                        return i
-                    skip_next = True
-                continue
-            if re.fullmatch(r"[-+][a-zA-Z]*c[a-zA-Z]*", au):
-                return i
-            if not au.startswith(("-", "+")):
-                break
-    return None
 
 
 def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, require_npx_yes: bool = False) -> bool:
@@ -689,23 +615,7 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
         return direct
     if c in ("wsl", "wsl.exe"):
         str_args = [a for a in args if isinstance(a, str)]
-        wi = 0
-        wsl_val_flags = {"-d", "--distribution", "-u", "--user", "--cd", "--exec", "-e", "--shell-type"}
-        while wi < len(str_args):
-            wa = _unquote_shell_token(str_args[wi].strip())
-            if wa == "--":
-                wi += 1
-                break
-            if wa.lower() in ("-e", "--exec"):
-                wi += 1
-                break
-            if wa.lower() in wsl_val_flags and wi + 1 < len(str_args):
-                wi += 2
-                continue
-            if wa.startswith("-"):
-                wi += 1
-                continue
-            break
+        wi = _unwrap_wsl_prefix(str_args, 0)
         if wi < len(str_args):
             next_cmd = _unquote_shell_token(str_args[wi])
             next_args = [_unquote_shell_token(a) for a in str_args[wi + 1 :]]
@@ -726,92 +636,19 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
         return False
     if c in _SHELL_WRAPPERS:
         str_args = [a for a in args if isinstance(a, str)]
-        flag_idx = _find_shell_cmd_flag_index(c, str_args)
-        if flag_idx is None:
-            # Handle combined flag+command strings like `["/c npx -y pkg"]`, `["-c npx -y pkg"]`, `['-c"npx -y pkg"']`
-            is_posix_sh = c in ("sh", "bash", "zsh", "dash", "ksh", "ash")
-            is_cmd_sh = c in ("cmd", "cmd.exe")
-            comb_pat = (
-                r"""^-[a-z]*c[a-z]*(.+)$"""
-                if is_posix_sh
-                else (
-                    r"""^/[ck](?!$)(.+)$"""
-                    if is_cmd_sh
-                    else r"""^[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?:\s+|[:=]|(?=\$?["']))(.+)$"""
-                )
-            )
-            skip_comb = False
-            for idx_a, a in enumerate(str_args):
-                if skip_comb:
-                    skip_comb = False
-                    continue
-                a_raw = a.strip()
-                a_clean = _unquote_shell_token(a_raw) if a_raw.startswith(('"', "'")) else a_raw
-                if is_posix_sh and a_clean == "--":
-                    break
-                if not is_posix_sh and not is_cmd_sh:
-                    if re.match(r"^[-/]f(?:i(?:l(?:e)?)?)?(?:$|:|=)", a_clean, flags=re.I):
-                        break
-                    if a_clean.lower() in _PS_VAL_FLAGS:
-                        skip_comb = True
-                        continue
-                if is_posix_sh and (re.fullmatch(r"[-+][a-bd-zA-Z]*[oO]", a_clean) or a_clean in ("--rcfile", "--init-file")):
-                    skip_comb = True
-                    continue
-                m_comb = re.match(comb_pat, a_clean, flags=0 if is_posix_sh else re.I)
-                if m_comb:
-                    raw_part = m_comb.group(1).strip()
-                    extra_tail = str_args[idx_a + 1 :]
-                    # Strip doubled leading/trailing quotes from `cmd /c""npx" "-y" "pkg""`
-                    if raw_part.startswith('""') and extra_tail and extra_tail[-1].endswith('""'):
-                        joined_inner = " ".join([raw_part[1:]] + extra_tail)
-                        full_payload = joined_inner[:-1] if joined_inner.endswith('"') else joined_inner
-                    elif raw_part and raw_part[0] in ('"', "'") and (len(raw_part) == 1 or raw_part[-1] != raw_part[0]):
-                        joined_raw = " ".join([raw_part] + extra_tail)
-                        full_payload = _unquote_shell_token(joined_raw.strip())
-                    else:
-                        payload = _unquote_shell_token(raw_part)
-                        full_payload = " ".join([payload] + extra_tail) if extra_tail else payload
-                    if _has_unpinned_shell_runner(full_payload, _depth + 1, require_npx_yes=require_npx_yes):
-                        return True
-                elif (
-                    (is_cmd_sh and not a_clean.startswith("/"))
-                    or (is_posix_sh and not a_clean.startswith(("-", "+")))
-                    or (not is_cmd_sh and not is_posix_sh and not a_clean.startswith(("-", "/")))
-                ):
-                    break
+        found, payload_str, tail = _extract_shell_exec_payload(c, str_args, skip_posix_post_flags=True)
+        if not found or not tail:
             return False
-        tail = str_args[flag_idx + 1 :]
-        if c in ("cmd", "cmd.exe") and tail:
-            joined_cmd = " ".join(tail).strip()
+        if c in ("cmd", "cmd.exe"):
+            joined_cmd = payload_str.strip()
             if len(joined_cmd) >= 2 and joined_cmd.startswith('"') and joined_cmd.endswith('"'):
                 if _has_unpinned_shell_runner(joined_cmd[1:-1], _depth + 1, require_npx_yes=require_npx_yes):
                     return True
-        if c in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
-            ti = 0
-            flag_tok = _unquote_shell_token(str_args[flag_idx].strip())
-            if re.fullmatch(r"[-+][a-zA-Z]*[oO][a-zA-Z]*c[a-zA-Z]*|[-+][a-zA-Z]*c[a-zA-Z]*[oO][a-zA-Z]*", flag_tok) and ti < len(tail):
-                ti += 1
-            while ti < len(tail):
-                t0 = _unquote_shell_token(tail[ti].strip())
-                if t0 == "--":
-                    ti += 1
-                    break
-                if re.fullmatch(r"[-+][a-zA-Z]*[oO]", t0) and ti + 1 < len(tail):
-                    ti += 2
-                    continue
-                if re.fullmatch(r"[-+][a-zA-Z]+", t0):
-                    ti += 1
-                    continue
-                break
-            tail = tail[ti:]
-        if not tail:
-            return False
         if _has_unpinned_shell_runner(tail[0], _depth + 1, require_npx_yes=require_npx_yes):
             return True
         if len(tail) == 1:
             return False
-        if _has_unpinned_shell_runner(" ".join(tail), _depth + 1, require_npx_yes=require_npx_yes):
+        if _has_unpinned_shell_runner(payload_str, _depth + 1, require_npx_yes=require_npx_yes):
             return True
         segments: list[list[str]] = []
         cur: list[str] = []

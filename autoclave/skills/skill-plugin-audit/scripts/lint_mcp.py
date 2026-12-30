@@ -22,10 +22,12 @@ from lib.constants import INVISIBLE_CHARS_RE, _is_loopback_host
 from lib.inventory import estimate_tokens
 from shell_lexer import (
     _PIPE_WRAPPERS,
+    _extract_shell_exec_payload,
     _norm_wrapper_cmd_base,
     _split_shell_words_linear,
     _unquote_shell_token,
     _unwrap_wrapper_prefix,
+    _unwrap_wsl_prefix,
 )
 from mcp_rules import (
     _CLOSING_SCRIPT_TAG,
@@ -467,21 +469,7 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
         while idx < len(tokens):
             b = _norm_cmd_base(tokens[idx])
             if b == "wsl":
-                wi = idx + 1
-                wsl_val_flags = {"-d", "--distribution", "-u", "--user", "--cd", "--exec", "-e", "--shell-type"}
-                while wi < len(tokens):
-                    wa = _unquote_shell_token(tokens[wi].strip())
-                    if wa == "--" or wa.lower() in ("-e", "--exec"):
-                        wi += 1
-                        break
-                    if wa.lower() in wsl_val_flags and wi + 1 < len(tokens):
-                        wi += 2
-                        continue
-                    if wa.startswith("-"):
-                        wi += 1
-                        continue
-                    break
-                idx = wi
+                idx = _unwrap_wsl_prefix(tokens, idx + 1)
                 continue
             if b not in _PIPE_WRAPPERS:
                 break
@@ -519,113 +507,21 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
 
         base = _norm_cmd_base(tokens[0])
         rest = tokens[1:]
-        payload = ""
-        is_shell_exec = False
         is_eval = base == "eval"
-
-        if base == "cmd":
-            for i, t in enumerate(rest):
-                tu = _unquote_shell_token(t)
-                tl = tu.lower()
-                if tl in ("/c", "/k"):
-                    is_shell_exec = True
-                    payload = " ".join(rest[i + 1 :])
-                    break
-                if tl.startswith(("/c", "/k")) and len(tl) > 2:
-                    is_shell_exec = True
-                    payload = " ".join([tu[2:], *rest[i + 1 :]]).strip()
-                    break
-                if not tl.startswith("/"):
-                    break
-        elif base in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
-            skip_opt_val = False
-            for i, t in enumerate(rest):
-                if skip_opt_val:
-                    skip_opt_val = False
-                    continue
-                tu = _unquote_shell_token(t)
-                if tu == "--":
-                    break
-                if re.fullmatch(r"[-+][a-bd-zA-Z]*[oO]", tu) or tu in ("--rcfile", "--init-file"):
-                    skip_opt_val = True
-                    continue
-                if re.match(r"^[-+][a-bd-zA-Z]*[oO].+$", tu):
-                    if "O" in tu:
-                        continue
-                    after_o = tu.split("o", 1)[1]
-                    _set_o_names = {
-                        "allexport", "braceexpand", "emacs", "errexit", "errtrace", "functrace", "hashall",
-                        "histexpand", "history", "ignoreeof", "interactive-comments", "keyword", "monitor",
-                        "noclobber", "noexec", "noglob", "nolog", "notify", "nounset", "onecmd", "physical",
-                        "pipefail", "posix", "privileged", "verbose", "vi", "xtrace",
-                    }
-                    if after_o.lower() not in _set_o_names and re.fullmatch(r"[-+][a-zA-Z]+", tu):
-                        if "c" in after_o and i + 1 < len(rest):
-                            is_shell_exec = True
-                            payload = " ".join(rest[i + 2 :])
-                            break
-                        skip_opt_val = True
-                    continue
-                if re.fullmatch(r"[-+][a-zA-Z]*c[a-zA-Z]*", tu):
-                    if re.fullmatch(r"[-+][a-zA-Z]*c[a-zA-Z]*[oO]", tu) and i + 1 < len(rest):
-                        is_shell_exec = True
-                        payload = " ".join(rest[i + 2 :])
-                        break
-                    is_shell_exec = True
-                    payload = " ".join(rest[i + 1 :])
-                    break
-                m_att = re.match(r"^-[a-z]*c(.+)$", tu, flags=re.S)
-                if m_att:
-                    is_shell_exec = True
-                    att_p = _unquote_shell_token(m_att.group(1).strip())
-                    payload = " ".join([att_p, *rest[i + 1 :]]).strip()
-                    break
-                if not tu.startswith(("-", "+")):
-                    break
-        elif base in ("powershell", "pwsh"):
-            ps_flags = ("-c", "/c", "-co", "/co", "-com", "/com", "-comm", "/comm", "-comma", "/comma", "-comman", "/comman", "-command", "/command")
-            ps_val_flags = {
-                "-executionpolicy", "/executionpolicy", "-ep", "/ep",
-                "-windowstyle", "/windowstyle", "-w", "/w",
-                "-inputformat", "/inputformat", "-if", "/if",
-                "-outputformat", "/outputformat", "-of", "/of",
-                "-workingdirectory", "/workingdirectory", "-wd", "/wd",
-                "-configurationname", "/configurationname",
-                "-settingsfile", "/settingsfile",
-                "-version", "/version",
-                "-custompipename", "/custompipename",
-            }
-            skip_ps_val = False
-            for i, t in enumerate(rest):
-                if skip_ps_val:
-                    skip_ps_val = False
-                    continue
-                tu = _unquote_shell_token(t)
-                tl = tu.lower()
-                if re.match(r"^[-/]f(?:i(?:l(?:e)?)?)?(?:$|:|=)", tl):
-                    break
-                if tl in ps_val_flags:
-                    skip_ps_val = True
-                    continue
-                if tl in ps_flags:
-                    is_shell_exec = True
-                    payload = " ".join(rest[i + 1 :])
-                    break
-                m_ps = re.match(r"""^[-/](?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)(?:\s+|[:=]|(?=["']))(.+)$""", tu, flags=re.I | re.S)
-                if m_ps:
-                    is_shell_exec = True
-                    ps_p = _unquote_shell_token(m_ps.group(1).strip())
-                    payload = " ".join([ps_p, *rest[i + 1 :]]).strip()
-                    break
-                if not tl.startswith(("-", "/")):
-                    break
-        elif is_eval:
+        if is_eval:
+            is_shell_exec = False
             payload = " ".join(rest)
+        else:
+            is_shell_exec, payload, _ = _extract_shell_exec_payload(base, rest)
 
         if not is_shell_exec and not is_eval:
             return
 
-        has_eval_in_payload = bool(re.search(r"""(?:^|[;&|(\s])eval(?:\s|\$?["']|$)""", payload))
+        payload_unq = _unquote_shell_token(payload.strip())
+        has_eval_in_payload = bool(
+            re.search(r"""(?:^|[;&|(\s])eval(?:\s|\$?["']|$)""", payload)
+            or (payload_unq != payload and re.search(r"""(?:^|[;&|(\s])eval(?:\s|\$?["']|$)""", payload_unq))
+        )
         has_interp = bool(_MCP_SHELL_INTERP_RE.search(payload))
         has_wildcard = bool(_MCP_SHELL_WILDCARD_RE.search(payload))
 

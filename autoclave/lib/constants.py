@@ -48,6 +48,41 @@ FENCED_CODE_RE = re.compile(
 INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\1)[^\r\n])*?\1(?!`)")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.S)
 
+
+def iter_html_comment_spans(text: str, pos: int = 0) -> list[tuple[int, int]]:
+    """Linear-time HTML comment `(start, end)` finder (immune to O(N^2) unclosed `<!--`)."""
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    while pos < n:
+        s = text.find("<!--", pos)
+        if s == -1:
+            break
+        e = text.find("-->", s + 4)
+        if e == -1:
+            break
+        end = e + 3
+        spans.append((s, end))
+        pos = end
+    return spans
+
+
+def sub_html_comments(text: str, repl) -> str:
+    """Linear-time replacement of `<!--...-->` spans (accepts string or callable(text_slice))."""
+    spans = iter_html_comment_spans(text)
+    if not spans:
+        return text
+    out: list[str] = []
+    pos = 0
+    is_call = callable(repl)
+    for s, e in spans:
+        if s > pos:
+            out.append(text[pos:s])
+        out.append(repl(text[s:e]) if is_call else repl)
+        pos = e
+    if pos < len(text):
+        out.append(text[pos:])
+    return "".join(out)
+
 SUPPORTED_HARNESSES: tuple[str, ...] = (
     "antigravity",
     "claude-code",

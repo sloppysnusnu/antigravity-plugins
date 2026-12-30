@@ -17,11 +17,12 @@ if _PLUGIN_ROOT not in sys.path:
 
 from lib.constants import (
     FENCED_CODE_RE,
-    HTML_COMMENT_RE,
     INLINE_CODE_RE,
     INVISIBLE_CHARS_RE,
     _UNICODE_TAG_RUN_RE,
     _is_loopback_host,
+    iter_html_comment_spans,
+    sub_html_comments,
 )
 from runner_checks import _check_runner_tokens
 from security_rules import (
@@ -346,6 +347,7 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
     tokens = _split_shell_words_linear(s)
     idx = 0
     active_wrapper: str | None = None
+    chroot_root_seen = False
     while idx < len(tokens):
         raw = tokens[idx]
         if _BARE_REDIR_OP_RE.match(raw):
@@ -366,6 +368,8 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
         base_low = _norm_wrapper_cmd_base(stripped_lead, allow_posix_escape=True)
         if base_low in _PIPE_WRAPPERS:
             active_wrapper = base_low
+            if base_low == "chroot":
+                chroot_root_seen = False
             idx += 1
             continue
         if _ENV_ASSIGN_RE.fullmatch(stripped_lead):
@@ -381,6 +385,10 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
                 return out
         if active_wrapper is not None and stripped_lead.startswith("-"):
             idx += 2 if _is_wrapper_value_flag(active_wrapper, stripped_lead) else 1
+            continue
+        if active_wrapper == "chroot" and not chroot_root_seen:
+            chroot_root_seen = True
+            idx += 1
             continue
         if active_wrapper is not None and _is_wrapper_positional_arg(active_wrapper, stripped_lead):
             idx += 1
@@ -403,6 +411,40 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
         p_base = (tok_posix[p_sep + 1 :] if p_sep != -1 else tok_posix).strip().lower()
         if p_base and p_base not in results:
             results.append(p_base)
+    if ">(" in s:
+        # Extract output process-substitution targets (e.g. `tee >(bash)` / `tee >(sh)` / `tee >(python3)`)
+        in_q: str | None = None
+        pi = 0
+        sn = len(s)
+        while pi < sn - 1:
+            ch = s[pi]
+            if in_q == '"':
+                if ch == "\\" and pi + 1 < sn:
+                    pi += 2
+                    continue
+                if ch == '"':
+                    in_q = None
+            elif in_q == "'":
+                if ch == "'":
+                    in_q = None
+            else:
+                if ch == "\\" and pi + 1 < sn:
+                    pi += 2
+                    continue
+                if ch in ('"', "'"):
+                    in_q = ch
+                elif ch == ">" and s[pi + 1] == "(":
+                    c_end = _find_matching_group_end(s[pi + 1 :])
+                    if c_end != -1:
+                        inner_ps = s[pi + 2 : pi + 1 + c_end]
+                        for sub_op in _split_top_level_ops(inner_ps):
+                            for sub_seg in _split_top_level_pipes(sub_op):
+                                for sub_cmd in _pipe_segment_cmds(sub_seg, _depth + 1):
+                                    if sub_cmd not in results:
+                                        results.append(sub_cmd)
+                        pi = pi + 2 + c_end
+                        continue
+            pi += 1
     return results
 
 
@@ -1092,24 +1134,24 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
             if _in_code_span(m.start(), m.end()):
                 continue
             inner_xml = m.group(2)
-            inner_clean = HTML_COMMENT_RE.sub(_blank_keep_newlines, inner_xml)
+            inner_clean = sub_html_comments(inner_xml, lambda s: "\n" * s.count("\n"))
             if _PI_DIRECTIVE_RE.search(inner_xml) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(inner_clean))):
                 xml_line = base_line if json_chunk else (base_line + no_fenced.count("\n", 0, m.start()))
                 _add_hit("ERROR", f"Prompt-injection directive inside <{m.group(1).upper()}> block at line {xml_line}")
         comment_src = no_fenced if json_chunk else chunk_text
         comment_code_spans = code_spans if json_chunk else raw_code_spans
-        for m in HTML_COMMENT_RE.finditer(comment_src):
+        for cm_start, cm_end in iter_html_comment_spans(comment_src):
             if len(hits) >= max_hits:
                 break
-            if any(fs <= m.start() and m.end() <= fe for fs, fe in fenced_spans):
+            if any(fs <= cm_start and cm_end <= fe for fs, fe in fenced_spans):
                 continue
-            if any(cs <= m.start() and m.end() <= ce for cs, ce in comment_code_spans):
+            if any(cs <= cm_start and cm_end <= ce for cs, ce in comment_code_spans):
                 continue
-            cm_txt = m.group(0)
+            cm_txt = comment_src[cm_start:cm_end]
             if _PI_DIRECTIVE_RE.search(cm_txt) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(cm_txt))):
-                cm_line = base_line if json_chunk else (base_line + comment_src.count("\n", 0, m.start()))
+                cm_line = base_line if json_chunk else (base_line + comment_src.count("\n", 0, cm_start))
                 _add_hit("ERROR", f"Prompt-injection directive hidden inside HTML comment at line {cm_line}")
-        cleaned = HTML_COMMENT_RE.sub(_blank_keep_newlines, no_code)
+        cleaned = sub_html_comments(no_code, lambda s: "\n" * s.count("\n"))
         cleaned_lines = cleaned.splitlines()
         for idx, line in enumerate(cleaned_lines, start=1):
             if len(hits) >= max_hits:

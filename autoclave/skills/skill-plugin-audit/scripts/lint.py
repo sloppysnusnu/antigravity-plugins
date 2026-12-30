@@ -74,42 +74,52 @@ from sarif import build_sarif_report
 from lib.yaml_frontmatter import parse_frontmatter_mapping
 
 
+def _find_next_html_comment(text: str, pos: int) -> tuple[int, int] | None:
+    s = text.find("<!--", pos)
+    if s == -1:
+        return None
+    e = text.find("-->", s + 4)
+    if e == -1:
+        return None
+    return (s, e + 3)
+
+
 def _strip_code_spans(md_text: str) -> str:
     out: list[str] = []
     pos = 0
     n = len(md_text)
     m_fence = FENCED_CODE_RE.search(md_text, 0)
-    m_comment = HTML_COMMENT_RE.search(md_text, 0)
+    c_span = _find_next_html_comment(md_text, 0)
     m_inline = INLINE_CODE_RE.search(md_text, 0)
     while pos < n:
         if m_fence is not None and m_fence.start() < pos:
             m_fence = FENCED_CODE_RE.search(md_text, pos)
-        if m_comment is not None and m_comment.start() < pos:
-            m_comment = HTML_COMMENT_RE.search(md_text, pos)
+        if c_span is not None and c_span[0] < pos:
+            c_span = _find_next_html_comment(md_text, pos)
         if m_inline is not None and m_inline.start() < pos:
             m_inline = INLINE_CODE_RE.search(md_text, pos)
-        cands: list[tuple[int, str, re.Match[str]]] = []
+        cands: list[tuple[int, str, int]] = []
         if m_fence is not None:
-            cands.append((m_fence.start(), "fence", m_fence))
-        if m_comment is not None:
-            cands.append((m_comment.start(), "comment", m_comment))
+            cands.append((m_fence.start(), "fence", m_fence.end()))
+        if c_span is not None:
+            cands.append((c_span[0], "comment", c_span[1]))
         if m_inline is not None:
-            cands.append((m_inline.start(), "inline", m_inline))
+            cands.append((m_inline.start(), "inline", m_inline.end()))
         if not cands:
             out.append(md_text[pos:])
             break
-        start, kind, m = min(cands, key=lambda t: t[0])
+        start, kind, end = min(cands, key=lambda t: t[0])
         if start > pos:
             out.append(md_text[pos:start])
         if kind == "inline":
             out.append("_")
         else:
-            nl = m.group(0).count("\n")
+            nl = md_text.count("\n", start, end)
             if kind == "comment" and nl == 0:
                 out.append(" ")
             else:
                 out.append("\n" * nl)
-        pos = m.end()
+        pos = end
     return "".join(out)
 
 
