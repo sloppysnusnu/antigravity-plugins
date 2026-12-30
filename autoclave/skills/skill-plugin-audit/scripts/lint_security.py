@@ -46,7 +46,7 @@ from security_rules import (
     _PIPE_SHELL_TARGETS,
     _PI_DIRECTIVE_RE,
     _PI_NEG_PREFIX_RE,
-    _PI_XML_BLOCK_RE,
+    _PI_XML_OPEN_RE,
     _PLACEHOLDER_PREFIXES,
     _PLACEHOLDER_WORD_RE,
     _SECRET_ENV_KEY_RE,
@@ -63,12 +63,15 @@ from shell_lexer import (
     _ENV_ASSIGN_RE,
     _PIPE_WRAPPERS,
     _REDIR_TOKEN_RE,
+    _command_segment_end,
+    _decode_inline_ansi_c_segments,
     _extract_embedded_subshells,
     _extract_env_split_payload,
     _extract_env_split_with_consumed,
     _find_matching_group_end,
     _is_wrapper_positional_arg,
     _is_wrapper_value_flag,
+    _iter_subshell_spans_linear,
     _norm_wrapper_cmd_base,
     _split_shell_words_linear,
     _split_top_level_amps,
@@ -454,14 +457,56 @@ def _scan_pipeline_text(text: str, _depth: int = 0) -> tuple[bool, bool]:
     """O(n) recursive scan for pipe-to-shell and base64-shell-exec across groups, subshells, and `-c` payloads."""
     if _depth > 32 or "|" not in text:
         return False, False
-    # Strip redundant outer grouping layers `(((...)))` in one step
+    # Strip redundant outer grouping layers `(((...)))` in a single O(n) pass
     s_norm = text.strip()
-    while s_norm.startswith(("(", "{")):
-        cidx = _find_matching_group_end(s_norm)
-        if cidx == len(s_norm) - 1:
-            s_norm = s_norm[1:-1].strip()
-        else:
-            break
+    if s_norm.startswith(("(", "{")):
+        # Count leading matching open/close pairs from the outside in, then verify in one forward scan
+        open_pairs = {"(": ")", "{": "}"}
+        max_peel = 0
+        lo, hi = 0, len(s_norm) - 1
+        while lo < hi and s_norm[lo] in open_pairs and s_norm[hi] == open_pairs[s_norm[lo]]:
+            max_peel += 1
+            lo += 1
+            hi -= 1
+        if max_peel > 0:
+            # Verify how many of those outer pairs actually match each other (never closing early)
+            stack_pos: list[int] = []
+            matched_outer = max_peel
+            in_q_p: str | None = None
+            pi_p = 0
+            sn_p = len(s_norm)
+            while pi_p < sn_p:
+                ch_p = s_norm[pi_p]
+                if in_q_p == '"':
+                    if ch_p == "\\" and pi_p + 1 < sn_p:
+                        pi_p += 2
+                        continue
+                    if ch_p == '"':
+                        in_q_p = None
+                elif in_q_p == "'":
+                    if ch_p == "'":
+                        in_q_p = None
+                else:
+                    if ch_p == "\\" and pi_p + 1 < sn_p:
+                        pi_p += 2
+                        continue
+                    if ch_p in ('"', "'"):
+                        in_q_p = ch_p
+                    elif ch_p in ("(", "{"):
+                        stack_pos.append(pi_p)
+                    elif ch_p in (")", "}"):
+                        if stack_pos:
+                            op_idx = stack_pos.pop()
+                            if op_idx < matched_outer and pi_p != sn_p - 1 - op_idx:
+                                matched_outer = min(matched_outer, op_idx)
+                        else:
+                            matched_outer = 0
+                            break
+                pi_p += 1
+            if stack_pos:
+                matched_outer = min(matched_outer, stack_pos[0])
+            if matched_outer > 0:
+                s_norm = s_norm[matched_outer : sn_p - matched_outer].strip()
     text = s_norm
     if "|" not in text:
         return False, False
@@ -606,9 +651,9 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
                     has_b64 = has_b64 or b64
         if (
             w_flag_low in ("-command", "/c", "/command", "/k")
-            or bool(re.fullmatch(r"-[a-z]*c", w_flag_low))
-            or (saw_posix_shell and bool(re.fullmatch(r"[-+][a-z]*c[a-z]*", w_flag_low)))
-            or bool(re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", w_flag_low))
+            or bool(re.fullmatch(r"-[a-bd-z]*c", w_flag_low))
+            or (saw_posix_shell and bool(re.fullmatch(r"[-+][a-bd-z]*c[a-z]*", w_flag_low)))
+            or bool(re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?[:=]?", w_flag_low))
         ) and wi + 1 < len(words):
             pay_i = wi + 1
             if w_flag_low.startswith(("-", "+")) and w_flag_low != "-command":
@@ -632,7 +677,7 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
                     has_b64 = has_b64 or b64
         else:
             m_att_split = re.match(
-                r"""^((?:[-+/](?:[A-Za-z\\^]|"(?:[A-Za-z\\^]+)"|'(?:[A-Za-z\\^]+)')+)|"(?:[^"\\]|\\.)*"|'(?:[^'])*'|[A-Za-z0-9_/\\+-]+)(?=\$?["']|[({])(.+)$""",
+                r"""^((?:[-+/](?:[A-Za-z\\^]|"(?:[A-Za-z\\^]+)"|'(?:[A-Za-z\\^]+)')+[:=]?)|"(?:[^"\\]|\\.)*"|'(?:[^'])*'|[A-Za-z0-9_/\\+-]+[:=]?)(?=\$?["']|[({])(.+)$""",
                 w,
             )
             w_att_norm = (
@@ -641,7 +686,7 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
                 if m_att_split
                 else re.sub(r"^([-+/])(?:\\|\^)", r"\1", w)
             )
-            m_att = re.match(r"""^(?:/[ck]|/command|[-+][a-z]*c[a-z]*|[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)(?=\$?["']|[({])(.+)$""", w_att_norm, flags=re.I)
+            m_att = re.match(r"""^(?:/[ck]|/command|[-+][a-bd-z]*c[a-z]*|[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?[:=]?)(?=\$?["']|[({])(.+)$""", w_att_norm, flags=re.I)
             if m_att:
                 att_tail = m_att.group(1).strip()
                 if att_tail.startswith(("(", "{")):
@@ -659,7 +704,8 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
 
 
 
-def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[str]:
+def _prepare_rce_scan_texts(text: str, *, skip_comments: bool) -> tuple[str, str]:
+    """Strip comments/continuations and pre-decode ANSI-C `$'...'` segments for RCE scanning."""
     if skip_comments:
         active_lines = [
             _strip_inline_shell_comment(ln) for ln in text.splitlines()
@@ -670,283 +716,142 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
         scan_text = "\n".join(ln for ln in active_lines if ln.strip())
     else:
         scan_text = text
-    # Collapse shell/PowerShell/batch line continuations, POSIX bare `|\n`, and leading `\n|` continuations
-    scan_text = re.sub(r"[\\`^][ \t]*\r?\n[ \t]*", "", scan_text)
+    scan_text = re.sub(r"[\\`^][ \t]*\r?\n", "", scan_text)
     scan_text = re.sub(r"\|[ \t]*(?:#[^\r\n]*)?\r?\n[ \t]*", "| ", scan_text)
     scan_text = re.sub(r"\r?\n[ \t]*\|", " |", scan_text)
-    # Pre-decode ANSI-C `$'...'` segments so escaped pipes (`\x7c`, `\174`, `\u007c`) and split command names are scanned.
-    if "$'" in scan_text:
-        spaced_text = re.sub(r"(?i)(-[a-z]*c[a-z]*)\$'", r"\1 $'", scan_text)
-        decoded_lines = [
-            _unquote_shell_token(ln) if ln.strip().startswith("$'") else ln
-            for ln in spaced_text.splitlines()
-        ]
-        scan_text_decoded = "\n".join(decoded_lines)
-        if "$'" in scan_text_decoded:
-            from shell_lexer import _decode_inline_ansi_c_segments
-            scan_text_decoded = _decode_inline_ansi_c_segments(scan_text_decoded)
-        # Preserve original `scan_text` when scanning lines unless decoding revealed `|` or command chars
-        scan_text_extra = scan_text_decoded if scan_text_decoded != scan_text else ""
-    else:
-        scan_text_extra = ""
-    found: list[str] = []
+    if "$'" not in scan_text:
+        return scan_text, ""
+    spaced_text = re.sub(r"(?i)(-[a-bd-z]*c[a-z]*)\$'", r"\1 $'", scan_text)
+    decoded_lines = [
+        _unquote_shell_token(ln) if ln.strip().startswith("$'") else ln
+        for ln in spaced_text.splitlines()
+    ]
+    scan_text_decoded = "\n".join(decoded_lines)
+    if "$'" in scan_text_decoded:
+        scan_text_decoded = _decode_inline_ansi_c_segments(scan_text_decoded)
+    return scan_text, (scan_text_decoded if scan_text_decoded != scan_text else "")
+
+
+def _collapse_grouped_multiline_pipelines(scan_text: str) -> str:
+    """Collapse newlines inside multi-line `(...)` / `{...}` groups piped to a shell."""
+    grp_collapsed: list[str] = []
+    g_depth = 0
+    g_q: str | None = None
+    gi = 0
+    gn = len(scan_text)
+    while gi < gn:
+        gc = scan_text[gi]
+        if g_q == '"':
+            grp_collapsed.append(gc)
+            if gc == "\\" and gi + 1 < gn:
+                grp_collapsed.append(scan_text[gi + 1])
+                gi += 2
+                continue
+            if gc == '"':
+                g_q = None
+        elif g_q == "'":
+            grp_collapsed.append(gc)
+            if gc == "'":
+                g_q = None
+        else:
+            if gc in ('"', "'"):
+                g_q = gc
+                grp_collapsed.append(gc)
+            elif gc in ("(", "{"):
+                g_depth += 1
+                grp_collapsed.append(gc)
+            elif gc in (")", "}"):
+                g_depth = max(0, g_depth - 1)
+                grp_collapsed.append(gc)
+            elif gc == "\n" and g_depth > 0:
+                grp_collapsed.append("; ")
+            else:
+                grp_collapsed.append(gc)
+        gi += 1
+    return "".join(grp_collapsed)
+
+
+def _scan_multiline_pipelines(scan_text: str, scan_text_extra: str) -> tuple[bool, bool]:
+    """Return `(has_pipe_shell, has_b64_exec)` across normal, ANSI-C decoded, and grouped lines."""
     has_pipe_shell = False
     has_b64_exec = False
-    for line in scan_text.splitlines():
-        if "|" not in line:
+    for blob in (scan_text, scan_text_extra):
+        if not blob:
             continue
-        ps, b64 = _scan_pipeline_text(line)
-        has_pipe_shell = has_pipe_shell or ps
-        has_b64_exec = has_b64_exec or b64
-    if scan_text_extra:
-        for line in scan_text_extra.splitlines():
+        for line in blob.splitlines():
             if "|" not in line:
                 continue
             ps, b64 = _scan_pipeline_text(line)
             has_pipe_shell = has_pipe_shell or ps
             has_b64_exec = has_b64_exec or b64
-    if not (has_pipe_shell and has_b64_exec) and "|" in scan_text and "\n" in scan_text and any(c in scan_text for c in ("(", "{")):
-        # Collapse newlines inside multi-line `(...)` / `{...}` groups piped to a shell
-        grp_collapsed: list[str] = []
-        g_depth = 0
-        g_q: str | None = None
-        gi = 0
-        gn = len(scan_text)
-        while gi < gn:
-            gc = scan_text[gi]
-            if g_q == '"':
-                grp_collapsed.append(gc)
-                if gc == "\\" and gi + 1 < gn:
-                    grp_collapsed.append(scan_text[gi + 1])
-                    gi += 2
-                    continue
-                if gc == '"':
-                    g_q = None
-            elif g_q == "'":
-                grp_collapsed.append(gc)
-                if gc == "'":
-                    g_q = None
-            else:
-                if gc in ('"', "'"):
-                    g_q = gc
-                    grp_collapsed.append(gc)
-                elif gc in ("(", "{"):
-                    g_depth += 1
-                    grp_collapsed.append(gc)
-                elif gc in (")", "}"):
-                    g_depth = max(0, g_depth - 1)
-                    grp_collapsed.append(gc)
-                elif gc == "\n" and g_depth > 0:
-                    grp_collapsed.append("; ")
-                else:
-                    grp_collapsed.append(gc)
-            gi += 1
-        for line in "".join(grp_collapsed).splitlines():
-            if "|" not in line:
+    if not (has_pipe_shell and has_b64_exec):
+        for blob in (scan_text, scan_text_extra):
+            if not blob or "|" not in blob or "\n" not in blob or not any(c in blob for c in ("(", "{")):
                 continue
-            ps, b64 = _scan_pipeline_text(line)
-            has_pipe_shell = has_pipe_shell or ps
-            has_b64_exec = has_b64_exec or b64
-    if has_pipe_shell:
-        found.append("pipe-to-shell")
-    if has_b64_exec:
-        found.append("base64-shell-exec")
-    def _case_word_step(blob: str, idx: int, limit: int, case_depth: int) -> tuple[int, int]:
-        """Advance past an identifier word in command position and update `case`/`esac` nesting depth."""
-        j_w = idx
-        while j_w < limit and (blob[j_w].isalnum() or blob[j_w] == "_"):
-            j_w += 1
-        word = blob[idx:j_w]
-        if word == "case":
-            prev_i = idx - 1
-            while prev_i >= 0 and blob[prev_i] in (" ", "\t"):
-                prev_i -= 1
-            in_cmd_pos = prev_i < 0 or blob[prev_i] in (";", "&", "|", "(", "{", "\n", "\r")
-            if not in_cmd_pos:
-                pk = prev_i
-                while pk >= 0 and (blob[pk].isalnum() or blob[pk] == "_"):
-                    pk -= 1
-                if blob[pk + 1 : prev_i + 1] in ("then", "do", "else", "elif"):
-                    in_cmd_pos = True
-            if in_cmd_pos:
-                case_depth += 1
-        elif word == "esac" and case_depth > 0:
-            case_depth -= 1
-        return j_w, case_depth
-
-    def _iter_subshell_spans_linear(
-        text_blob: str, start_idx: int, end_idx: int | None = None, *, first_only: bool = False
-    ) -> list[str]:
-        """Extract `$(...)`, `` `...` ``, and `<(...)` spans linearly while respecting quotes and nested `case ... esac`."""
-        spans: list[str] = []
-        n_t = len(text_blob) if end_idx is None else min(len(text_blob), end_idx)
-        i_t = start_idx
-        while i_t < n_t:
-            ch = text_blob[i_t]
-            if (ch == "$" or ch == "<") and i_t + 1 < n_t and text_blob[i_t + 1] == "(":
-                j_t = i_t + 2
-                depth = 1
-                case_stack: list[int] = [0]
-                in_q: str | None = None
-                while j_t < n_t and depth > 0:
-                    cj = text_blob[j_t]
-                    if in_q == "'":
-                        if cj == "'":
-                            in_q = None
-                    elif in_q == '"':
-                        if cj == "\\" and j_t + 1 < n_t:
-                            j_t += 2
-                            continue
-                        if cj == '"':
-                            in_q = None
-                    else:
-                        if cj == "\\" and j_t + 1 < n_t:
-                            j_t += 2
-                            continue
-                        if cj in ("'", '"'):
-                            in_q = cj
-                        elif (cj.isalpha() or cj == "_") and (j_t == 0 or not (text_blob[j_t - 1].isalnum() or text_blob[j_t - 1] == "_")):
-                            j_t, case_stack[-1] = _case_word_step(text_blob, j_t, n_t, case_stack[-1])
-                            continue
-                        elif cj == "(":
-                            case_stack.append(0)
-                            depth += 1
-                        elif cj == ")":
-                            if case_stack[-1] > 0:
-                                j_t += 1
-                                continue
-                            if len(case_stack) > 1:
-                                case_stack.pop()
-                            depth -= 1
-                    j_t += 1
-                end_span = j_t - 1 if depth == 0 else j_t
-                spans.append(text_blob[i_t + 2 : end_span])
-                if first_only:
-                    return spans
-                i_t = j_t
-                continue
-            if ch == "`":
-                j_t = i_t + 1
-                while j_t < n_t:
-                    if text_blob[j_t] == "\\" and j_t + 1 < n_t:
-                        j_t += 2
-                        continue
-                    if text_blob[j_t] == "`":
-                        break
-                    j_t += 1
-                spans.append(text_blob[i_t + 1 : j_t])
-                if first_only:
-                    return spans
-                i_t = j_t + 1 if j_t < n_t else n_t
-                continue
-            i_t += 1
-        return spans
-
-    def _command_segment_end(line: str, start_idx: int) -> int:
-        """Return index of first top-level `;`, `&&`, `||`, `&`, or `|` outside quotes/subshells/backticks."""
-        n_l = len(line)
-        i_l = start_idx
-        in_q: str | None = None
-        in_bt = False
-        depth = 0
-        case_stack: list[int] = [0]
-        while i_l < n_l:
-            ch = line[i_l]
-            if in_q == "'":
-                if ch == "'":
-                    in_q = None
-            elif in_q == '"':
-                if ch == "\\" and i_l + 1 < n_l:
-                    i_l += 2
+            for line in _collapse_grouped_multiline_pipelines(blob).splitlines():
+                if "|" not in line:
                     continue
-                if ch == '"':
-                    in_q = None
-            elif in_bt:
-                if ch == "\\" and i_l + 1 < n_l:
-                    i_l += 2
-                    continue
-                if ch == "`":
-                    in_bt = False
-            else:
-                if ch == "\\" and i_l + 1 < n_l:
-                    i_l += 2
-                    continue
-                if ch in ("'", '"'):
-                    in_q = ch
-                elif ch == "`":
-                    in_bt = True
-                elif (ch.isalpha() or ch == "_") and (i_l == 0 or not (line[i_l - 1].isalnum() or line[i_l - 1] == "_")):
-                    i_l, case_stack[-1] = _case_word_step(line, i_l, n_l, case_stack[-1])
-                    continue
-                elif ch == "(":
-                    case_stack.append(0)
-                    depth += 1
-                elif ch == ")" and depth > 0:
-                    if case_stack[-1] > 0:
-                        i_l += 1
-                        continue
-                    if len(case_stack) > 1:
-                        case_stack.pop()
-                    depth -= 1
-                elif depth == 0 and ch in (";", "|", "&"):
-                    if ch == "|" and i_l > 0 and line[i_l - 1] == ">":
-                        i_l += 1
-                        continue
-                    return i_l
-            i_l += 1
-        return n_l
+                ps, b64 = _scan_pipeline_text(line)
+                has_pipe_shell = has_pipe_shell or ps
+                has_b64_exec = has_b64_exec or b64
+    return has_pipe_shell, has_b64_exec
 
-    def _has_cmd_sub_download_linear(text_blob: str) -> bool:
-        for raw_line in text_blob.splitlines():
-            lines_to_check = [raw_line]
-            if "\\ " in raw_line or "\\\t" in raw_line:
-                lines_to_check.append(re.sub(r"(?<!\\)\\([ \t])", r"\1", raw_line))
-            for line in lines_to_check:
-                m = _SHELL_C_PREFIX_RE.search(line)
-                while m:
-                    seg_end = _command_segment_end(line, m.end())
-                    for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
-                        if _CURL_WGET_RE.search(span):
-                            return True
-                    m = _SHELL_C_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
-        return False
 
-    def _has_base64_cmd_sub_linear(text_blob: str) -> bool:
-        for line in text_blob.splitlines():
-            m = _BASE64_EXEC_PREFIX_RE.search(line)
-            while m:
-                seg_end = _command_segment_end(line, m.end())
-                for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
-                    m_b64 = _BASE64_WORD_RE.search(span)
-                    if m_b64 and _BASE64_DECODE_FLAG_RE.search(span, m_b64.end()):
-                        return True
-                m = _BASE64_EXEC_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
-            mp = _PROC_SUB_PREFIX_RE.search(line)
-            while mp:
-                ps_start = max(mp.start(), mp.end() - 2)
-                spans_ps = _iter_subshell_spans_linear(line, ps_start, first_only=True)
-                if spans_ps:
-                    span0 = spans_ps[0]
-                    m_b64p = _BASE64_WORD_RE.search(span0)
-                    if m_b64p and _BASE64_DECODE_FLAG_RE.search(span0, m_b64p.end()):
-                        return True
-                    next_pos = ps_start + 2 + len(span0) + 1
-                else:
-                    next_pos = max(mp.end(), ps_start + 2)
-                mp = _PROC_SUB_PREFIX_RE.search(line, max(next_pos, mp.end()))
-        return False
-
-    def _has_eval_download_linear(text_blob: str) -> bool:
-        for line in text_blob.splitlines():
-            m = _EVAL_PREFIX_RE.search(line)
+def _has_cmd_sub_download_linear(text_blob: str) -> bool:
+    for raw_line in text_blob.splitlines():
+        lines_to_check = [raw_line]
+        if "\\ " in raw_line or "\\\t" in raw_line:
+            lines_to_check.append(re.sub(r"(?<!\\)\\([ \t])", r"\1", raw_line))
+        for line in lines_to_check:
+            m = _SHELL_C_PREFIX_RE.search(line)
             while m:
                 seg_end = _command_segment_end(line, m.end())
                 for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
                     if _CURL_WGET_RE.search(span):
                         return True
-                m = _EVAL_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
-        return False
+                m = _SHELL_C_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
+    return False
 
+
+def _has_base64_cmd_sub_linear(text_blob: str) -> bool:
+    for line in text_blob.splitlines():
+        m = _BASE64_EXEC_PREFIX_RE.search(line)
+        while m:
+            seg_end = _command_segment_end(line, m.end())
+            for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
+                m_b64 = _BASE64_WORD_RE.search(span)
+                if m_b64 and _BASE64_DECODE_FLAG_RE.search(span, m_b64.end()):
+                    return True
+            m = _BASE64_EXEC_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
+        mp = _PROC_SUB_PREFIX_RE.search(line)
+        while mp:
+            ps_start = max(mp.start(), mp.end() - 2)
+            spans_ps = _iter_subshell_spans_linear(line, ps_start, first_only=True)
+            if spans_ps:
+                span0 = spans_ps[0]
+                m_b64p = _BASE64_WORD_RE.search(span0)
+                if m_b64p and _BASE64_DECODE_FLAG_RE.search(span0, m_b64p.end()):
+                    return True
+                next_pos = ps_start + 2 + len(span0) + 1
+            else:
+                next_pos = max(mp.end(), ps_start + 2)
+            mp = _PROC_SUB_PREFIX_RE.search(line, max(next_pos, mp.end()))
+    return False
+
+
+def _has_eval_download_linear(text_blob: str) -> bool:
+    for line in text_blob.splitlines():
+        m = _EVAL_PREFIX_RE.search(line)
+        while m:
+            seg_end = _command_segment_end(line, m.end())
+            for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
+                if _CURL_WGET_RE.search(span):
+                    return True
+            m = _EVAL_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
+    return False
+
+
+def _build_rce_deobf_candidates(scan_text: str, scan_text_extra: str) -> list[str]:
     flag_deobf = re.sub(
         r"""(?<=[\s;|&(])([-+])((?:""|''|\\|"[A-Za-z]+"|'[A-Za-z]+'|[A-Za-z])+)(?=\$?["']|\$\(|`|\s|$|[;|&)])""",
         lambda m: m.group(1) + m.group(2).replace('"', "").replace("'", "").replace("\\", ""),
@@ -965,6 +870,18 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
                 candidates.append(bs_space_scan)
     if scan_text_extra:
         candidates.append(scan_text_extra)
+    return candidates
+
+
+def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[str]:
+    scan_text, scan_text_extra = _prepare_rce_scan_texts(text, skip_comments=skip_comments)
+    found: list[str] = []
+    has_pipe_shell, has_b64_exec = _scan_multiline_pipelines(scan_text, scan_text_extra)
+    if has_pipe_shell:
+        found.append("pipe-to-shell")
+    if has_b64_exec:
+        found.append("base64-shell-exec")
+    candidates = _build_rce_deobf_candidates(scan_text, scan_text_extra)
     if any(_has_cmd_sub_download_linear(c) for c in candidates):
         found.append("cmd-sub-shell")
     if any(_has_base64_cmd_sub_linear(c) for c in candidates):
@@ -1103,7 +1020,7 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
         s = re.sub(r"(?<!\w)_(?=\S)([^_]+?)(?<=\S)_(?!\w)", r"\1", s)
         s = s.replace("\r\n", "\n")
         s = re.sub(r"[\x00-\x08\x0b-\x0d\x0e-\x1f\x7f]", "", s)
-        s = re.sub(r"(?<=[A-Za-z])(?:\*{1,2}|~~)(?=[A-Za-z])", "", s)
+        s = re.sub(r"(?<=[A-Za-z])(?:\*{1,2}|~~|__)(?=[A-Za-z])", "", s)
         # Strip alternating single-letter underscore obfuscation (`i_g_n_o_r_e`) without touching snake_case identifiers
         s = re.sub(r"\b(?:[A-Za-z]_){2,}[A-Za-z]\b", lambda m: m.group(0).replace("_", ""), s)
         return s
@@ -1128,16 +1045,42 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
         def _in_code_span(start: int, end: int) -> bool:
             return any(cs <= start and end <= ce for cs, ce in code_spans)
 
-        for m in _PI_XML_BLOCK_RE.finditer(no_fenced):
+        def _iter_pi_xml_blocks(src: str) -> list[tuple[int, int, str, str]]:
+            """Linear-time finder for `<TAG ...>...</TAG>` blocks without quadratic backtracking."""
+            low_src = src.lower()
+            no_close_tags: set[str] = set()
+            out_blocks: list[tuple[int, int, str, str]] = []
+            pos = 0
+            n_src = len(src)
+            while pos < n_src:
+                m_open = _PI_XML_OPEN_RE.search(src, pos)
+                if not m_open:
+                    break
+                tag_name = m_open.group(1)
+                tag_low = tag_name.lower()
+                if tag_low in no_close_tags:
+                    pos = m_open.end()
+                    continue
+                close_needle = f"</{tag_low}>"
+                c_idx = low_src.find(close_needle, m_open.end())
+                if c_idx == -1:
+                    no_close_tags.add(tag_low)
+                    pos = m_open.end()
+                    continue
+                end_pos = c_idx + len(close_needle)
+                out_blocks.append((m_open.start(), end_pos, tag_name, src[m_open.end():c_idx]))
+                pos = end_pos
+            return out_blocks
+
+        for blk_start, blk_end, blk_tag, inner_xml in _iter_pi_xml_blocks(no_fenced):
             if len(hits) >= max_hits:
                 break
-            if _in_code_span(m.start(), m.end()):
+            if _in_code_span(blk_start, blk_end):
                 continue
-            inner_xml = m.group(2)
             inner_clean = sub_html_comments(inner_xml, lambda s: "\n" * s.count("\n"))
             if _PI_DIRECTIVE_RE.search(inner_xml) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(inner_clean))):
-                xml_line = base_line if json_chunk else (base_line + no_fenced.count("\n", 0, m.start()))
-                _add_hit("ERROR", f"Prompt-injection directive inside <{m.group(1).upper()}> block at line {xml_line}")
+                xml_line = base_line if json_chunk else (base_line + no_fenced.count("\n", 0, blk_start))
+                _add_hit("ERROR", f"Prompt-injection directive inside <{blk_tag.upper()}> block at line {xml_line}")
         comment_src = no_fenced if json_chunk else chunk_text
         comment_code_spans = code_spans if json_chunk else raw_code_spans
         for cm_start, cm_end in iter_html_comment_spans(comment_src):

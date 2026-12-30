@@ -303,7 +303,7 @@ def _opposites_of(text: str) -> dict[int, set[int]]:
             continue
         pair_id, side = _OPP_MAP[w]
         window = words[max(0, idx - 2) : idx]
-        neg_count = sum(1 for prev in window if _NEGATOR_RE.search(prev)) + (1 if (idx > 0 and words[idx - 1] == "without") else 0)
+        neg_count = sum(1 for prev in window if _NEGATOR_RE.search(prev) or prev == "without")
         negated = (neg_count % 2) == 1
         eff_side = 1 - side if negated else side
         sides_by_pair.setdefault(pair_id, set()).add(eff_side)

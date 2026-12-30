@@ -26,7 +26,10 @@ _MCP_SHELL_INTERP_RE = re.compile(
 )
 _MCP_SHELL_WILDCARD_RE = re.compile(r"(?:^|[\s=:/\\])\*|\*(?:$|[\s;\"'|&/\\.])")
 _MCP_WILDCARD_BIND_CODE_RE = re.compile(
-    r"""(?i)(?:["']?host(?:name)?["']?\s*[:=]\s*|\.(?:listen|bind)\s*\(\s*\(?\s*(?:[^;()]|\((?:[^;()]|\([^;()]*\))*\)){0,200}?|HTTPServer\s*\(\s*\(\s*|ThreadingHTTPServer\s*\(\s*\(\s*|(?:uvicorn|app|mcp)\.run\s*\((?:[^;()]|\((?:[^;()]|\([^;()]*\))*\)){0,200}?)["'`](0\.0\.0\.0|\[?[0-9a-fA-F:.]+\]?)["'`]"""
+    r"""(?i)(?:["']?host(?:name)?["']?\s*[:=]\s*|\.(?:listen|bind)\s*\(\s*\(?\s*(?:[^;()]|\((?:[^;()]|\([^;()]*\))*\)){0,200}?|HTTPServer\s*\(\s*\(\s*|ThreadingHTTPServer\s*\(\s*\(\s*|(?:uvicorn|app|mcp)\.run\s*\((?:[^;()]|\((?:[^;()]|\([^;()]*\))*\)){0,200}?)["'`]((?:(?:https?|wss?|tcp)://)?(?:0\.0\.0\.0(?::\d+)?|\[[0-9a-fA-F:.]+\](?::\d+)?|[0-9a-fA-F:.]+)(?:/[^"'`\s]*)?)["'`]"""
+)
+_MCP_PY_EMPTY_BIND_RE = re.compile(
+    r"""(?i)(?:HTTPServer\s*\(\s*\(\s*|ThreadingHTTPServer\s*\(\s*\(\s*|\.bind\s*\(\s*\(\s*)(["'])\1\s*,"""
 )
 _MCP_JS_HTTP_SERVER_RE = re.compile(
     r"""\b(?:https?\.createServer|createServer|express|fastify|Hono|StreamableHTTPServerTransport|SSEServerTransport)\s*\("""
@@ -90,6 +93,7 @@ __all__ = [
     "_MCP_MULTILINE_LITERAL_CLOSING_SCRIPT_RE",
     "_MCP_ORIGIN_DISABLED_RE",
     "_MCP_ORIGIN_HOST_GUARD_RE",
+    "_MCP_PY_EMPTY_BIND_RE",
     "_MCP_PY_HTTP_LISTEN_RE",
     "_MCP_PY_HTTP_SERVER_RE",
     "_MCP_PY_SHUTDOWN_GUARD_RE",

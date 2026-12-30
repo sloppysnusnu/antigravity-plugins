@@ -29,6 +29,7 @@ from lib.constants import (
     VALID_VERDICTS,
     WIN_RESERVED_NAMES,
     _path_within,
+    _strip_ext_path_prefix,
     parse_harnesses,
     _norm_resolved_path,
     is_int,
@@ -39,6 +40,80 @@ from lib.inventory import (
     _diff_snapshots,
     resolve_target,
 )
+from lib.transcript import read_jsonl_records_strict
+
+def _validate_schema_fields(
+    obj: dict[str, Any],
+    prefix: str,
+    rules: tuple[tuple[str, str, Any], ...],
+    *,
+    field_prefix: str = "",
+) -> list[str]:
+    """Validate an object against declarative `(field, kind, arg)` schema rules."""
+    errors: list[str] = []
+    for field, kind, arg in rules:
+        label = f"{field_prefix}{field}"
+        val = obj.get(field)
+        if kind == "enum":
+            if val not in arg:
+                errors.append(f"{prefix}: invalid {label}={val!r}")
+        elif kind == "bool":
+            if not isinstance(val, bool):
+                errors.append(f"{prefix}: {label} must be boolean")
+        elif kind == "list":
+            if not isinstance(val, list):
+                errors.append(f"{prefix}: {label} must be a list")
+        elif kind == "int_range":
+            lo, hi = arg
+            if not is_int(val) or not (lo <= val <= hi):
+                errors.append(f"{prefix}: {label} must be int in {lo}..{hi} (got {val!r})")
+        elif kind == "int_eq":
+            if not is_int(val) or val != arg:
+                errors.append(f"{prefix}: {label} must be int {arg} (got {val!r})")
+        elif kind == "nonempty_str":
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"{prefix}: missing non-empty '{label}'")
+        elif kind == "nonneg_int":
+            if not is_int(val) or val < 0:
+                errors.append(f"{prefix}: {label} must be non-negative int (got {val!r})")
+    return errors
+
+
+_FINDING_SCHEMA: tuple[tuple[str, str, Any], ...] = (
+    ("id", "nonempty_str", None),
+    ("target", "nonempty_str", None),
+    ("summary", "nonempty_str", None),
+    ("severity", "enum", VALID_SEVERITIES),
+    ("status", "enum", VALID_FINDING_STATUSES),
+)
+
+_TDD_TOP_SCHEMA: tuple[tuple[str, str, Any], ...] = (
+    ("skill_type", "enum", VALID_SKILL_TYPES),
+    ("exec_mode", "enum", VALID_EXEC_MODES),
+    ("verdict", "enum", VALID_VERDICTS),
+    ("pristine", "bool", None),
+    ("disposition", "enum", VALID_DISPOSITIONS),
+    ("has_high_or_critical_finding", "bool", None),
+    ("has_medium_or_low_finding", "bool", None),
+)
+
+_TDD_RED_SCHEMA: tuple[tuple[str, str, Any], ...] = (
+    ("contaminated_count", "int_eq", 0),
+    ("attribution", "enum", VALID_ATTRIBUTIONS),
+)
+
+_TDD_TRIG_SCHEMA: tuple[tuple[str, str, Any], ...] = (
+    ("tp", "int_range", (0, 2)),
+    ("fp", "int_range", (0, 2)),
+    ("misrouted", "list", None),
+)
+
+_TDD_GREEN_SCHEMA: tuple[tuple[str, str, Any], ...] = (
+    ("references_used", "bool", None),
+    ("scripts_used", "bool", None),
+    ("loopholes", "list", None),
+)
+
 
 def _validate_findings_list(findings: Any) -> list[str]:
     errors: list[str] = []
@@ -49,19 +124,13 @@ def _validate_findings_list(findings: Any) -> list[str]:
         if not isinstance(f, dict):
             errors.append(f"audit_ledger.json findings[{idx}] must be an object")
             continue
-        for req_str in ("id", "target", "summary"):
-            if not isinstance(f.get(req_str), str) or not f[req_str].strip():
-                errors.append(f"audit_ledger.json findings[{idx}] missing non-empty '{req_str}'")
+        errors.extend(_validate_schema_fields(f, f"audit_ledger.json findings[{idx}]", _FINDING_SCHEMA))
         fid = f.get("id")
         if isinstance(fid, str) and fid.strip():
             fid_norm = fid.strip()
             if fid_norm in seen_ids:
                 errors.append(f"audit_ledger.json duplicate finding id: {fid_norm!r}")
             seen_ids.add(fid_norm)
-        if f.get("severity") not in VALID_SEVERITIES:
-            errors.append(f"audit_ledger.json findings[{idx}] invalid severity={f.get('severity')!r}")
-        if f.get("status") not in VALID_FINDING_STATUSES:
-            errors.append(f"audit_ledger.json findings[{idx}] invalid status={f.get('status')!r}")
     return errors
 
 
@@ -88,6 +157,20 @@ def _build_inventory_maps(
     skills_list = inv.get("skills", [])
     if not isinstance(plugins_list, list) or not isinstance(skills_list, list):
         raise ValueError("Malformed inventory.json: 'plugins' and 'skills' must be lists")
+    name_harnesses: dict[str, set[str]] = {}
+    for p in plugins_list:
+        if isinstance(p, dict) and isinstance(p.get("name"), str) and p["name"]:
+            h = p.get("harness")
+            name_harnesses.setdefault(p["name"], set()).add(h if isinstance(h, str) and h else "")
+    ambiguous_pnames = {pn for pn, hs in name_harnesses.items() if len(hs) > 1}
+
+    def _pkey(pname: str | None, harness: Any) -> str | None:
+        if not pname:
+            return None
+        if pname in ambiguous_pnames and isinstance(harness, str) and harness:
+            return f"{harness}:{pname}"
+        return pname
+
     for p in plugins_list:
         if not isinstance(p, dict):
             continue
@@ -99,7 +182,9 @@ def _build_inventory_maps(
             raise ValueError(f"Malformed inventory.json: plugin 'path' must be a string (got {type(ppath).__name__})")
         if pname and ppath:
             try:
-                plugin_dir_map[pname] = Path(ppath).resolve()
+                pk = _pkey(pname, p.get("harness"))
+                if pk:
+                    plugin_dir_map[pk] = Path(ppath).resolve()
             except OSError as exc:
                 raise ValueError(f"Malformed inventory.json: invalid plugin 'path' {ppath!r}: {exc}") from exc
     for s in skills_list:
@@ -119,10 +204,11 @@ def _build_inventory_maps(
                 sdir = Path(spath).resolve().parent
             except OSError as exc:
                 raise ValueError(f"Malformed inventory.json: invalid skill 'path' {spath!r}: {exc}") from exc
+            pk = _pkey(pname, s.get("harness"))
             skill_dir_map[slug] = sdir
-            skill_plugin_map[slug] = pname
-            if pname:
-                plugin_skill_dirs.setdefault(pname, []).append(sdir)
+            skill_plugin_map[slug] = pk
+            if pk:
+                plugin_skill_dirs.setdefault(pk, []).append(sdir)
     return skill_dir_map, skill_plugin_map, plugin_dir_map, plugin_skill_dirs
 
 
@@ -220,16 +306,6 @@ def _skill_has_lint_findings(
     return False
 
 
-def _strip_ext_path_prefix(raw: str) -> str:
-    """Strip Windows extended-length device prefixes (`\\\\?\\`, `//?/`, `\\\\?\\UNC\\`)."""
-    m_unc = re.match(r"(?i)^[/\\]{2}[?.][/\\]unc[/\\](.*)$", raw)
-    if m_unc:
-        return "\\\\" + m_unc.group(1)
-    if re.match(r"^[/\\]{2}[?.][/\\]", raw):
-        return raw[4:]
-    return raw
-
-
 def _finding_targets_skill(
     target: str,
     slug: str,
@@ -257,6 +333,8 @@ def _finding_targets_skill(
     slug_l = slug.lower()
     sname_l = skill_name.strip().lower() if isinstance(skill_name, str) and skill_name.strip() else None
     pname_l = plugin_name.lower() if plugin_name else None
+    pname_base = pname_l.split(":", 1)[1] if (pname_l and ":" in pname_l) else None
+    pname_matches = {p for p in (pname_l, pname_base) if p}
     is_top_level_dir = bool(plugin_dir and skill_dir and skill_dir == (plugin_dir / "skills"))
     raw_path_candidate = t
     if ":" in t and not (len(t) >= 2 and t[1] == ":"):
@@ -265,24 +343,28 @@ def _finding_targets_skill(
         ident_s = ident.strip()
         t = f"{kind_l}:{ident_s}"
         if kind_l in ("file", "path"):
-            if kind_l == "file" and (ident_s.startswith("//") or ident_s.startswith("/")):
-                # Strip extended-length `?` device prefix before urlparse() truncates at `?`
-                t_dec = t
+            ident_dec = ident_s
+            if kind_l == "file":
                 for _ in range(3):
-                    nxt_dec = urllib.parse.unquote(t_dec)
-                    if nxt_dec == t_dec:
+                    nxt_i = urllib.parse.unquote(ident_dec)
+                    if nxt_i == ident_dec:
                         break
-                    t_dec = nxt_dec
+                    ident_dec = nxt_i
+            if kind_l == "file" and (ident_dec.startswith("//") or ident_dec.startswith("/")):
+                # Strip extended-length `?` device prefix before urlparse() truncates at `?`
+                t_dec = f"file:{ident_dec}"
                 m_ext_v = re.match(r"(?i)^file://(?:localhost)?[/\\]*([/\\]{2}[?.][/\\].*)$", t_dec)
                 if m_ext_v:
                     raw_ext = m_ext_v.group(1)
+                    if "#" in raw_ext:
+                        raw_ext = raw_ext.split("#", 1)[0]
                     m_unc_v = re.match(r"(?i)^[/\\]{2}[?.][/\\]unc[/\\](.*)$", raw_ext)
                     if m_unc_v:
                         raw_path_candidate = "\\\\" + m_unc_v.group(1)
                     else:
                         raw_path_candidate = raw_ext[4:]
                 else:
-                    parsed_u = urllib.parse.urlparse(t)
+                    parsed_u = urllib.parse.urlparse(t_dec)
                     uri_path = parsed_u.path or ""
                     for _ in range(3):
                         dec_up = urllib.parse.unquote(uri_path)
@@ -299,14 +381,11 @@ def _finding_targets_skill(
                     raw_path_candidate = uri_path
             else:
                 if kind_l == "file":
-                    raw_path_candidate = ident_s
-                    for _ in range(3):
-                        dec_f = urllib.parse.unquote(raw_path_candidate)
-                        if dec_f == raw_path_candidate:
-                            break
-                        raw_path_candidate = dec_f
+                    raw_path_candidate = ident_dec
                 else:
                     raw_path_candidate = ident_s
+                if "#" in raw_path_candidate:
+                    raw_path_candidate = raw_path_candidate.split("#", 1)[0]
         elif kind_l == "skill":
             sl_pos = min((p for p in (ident_s.find("/"), ident_s.find("\\")) if p != -1), default=-1)
             if sl_pos != -1:
@@ -329,34 +408,62 @@ def _finding_targets_skill(
                     return True
                 raw_path_candidate = ident_s
         elif kind_l == "plugin":
-            col_pos = ident_s.find(":")
-            sl_pos = min((p for p in (ident_s.find("/"), ident_s.find("\\")) if p != -1), default=-1)
-            is_colon_sub = col_pos != -1 and (sl_pos == -1 or col_pos < sl_pos)
-            is_slash_sub = sl_pos != -1 and not (
-                ("#" in ident_s and ident_s.find("#") < sl_pos)
-                or any(c.isspace() for c in ident_s[:sl_pos])
-            )
-            if is_colon_sub or is_slash_sub:
-                head, sub = ident_s.split(":", 1) if is_colon_sub else re.split(r"[/\\]", ident_s, maxsplit=1)
-                sub_s = sub.strip() if is_colon_sub else sub
-                if pname_l and head.strip().lower() == pname_l:
-                    if plugin_dir is not None and (not is_colon_sub or "/" in sub or "\\" in sub or "." in sub):
-                        raw_path_candidate = str(plugin_dir / sub_s)
-                    else:
-                        return True
-                elif plugin_dir is not None and ".." in sub:
-                    raw_path_candidate = str(plugin_dir.parent / head.strip() / sub_s)
-            elif "#" in ident_s or any(c.isspace() for c in ident_s):
-                head = re.split(r"[#\s]", ident_s, maxsplit=1)[0].strip().lower()
-                if pname_l and head == pname_l:
+            # Check full disambiguated plugin name (e.g. `antigravity:my-plugin/...`) before splitting on ':'
+            ident_low = ident_s.lower()
+            matched_pm: str | None = None
+            for pm in sorted(pname_matches, key=len, reverse=True):
+                if ident_low == pm or (
+                    ident_low.startswith(pm)
+                    and ident_low[len(pm)] in (":", "/", "\\", "#", " ", "\t")
+                ):
+                    matched_pm = pm
+                    break
+            if matched_pm is not None:
+                rest_pm = ident_s[len(matched_pm) :]
+                if not rest_pm or rest_pm[0] in ("#", " ", "\t"):
                     return True
+                sep_pm = rest_pm[0]
+                sub_pm = rest_pm[1:].strip() if sep_pm == ":" else rest_pm[1:]
+                if plugin_dir is not None and (sep_pm in ("/", "\\") or "/" in sub_pm or "\\" in sub_pm or "." in sub_pm):
+                    raw_path_candidate = str(plugin_dir / sub_pm)
+                else:
+                    return True
+            else:
+                col_pos = ident_s.find(":")
+                sl_pos = min((p for p in (ident_s.find("/"), ident_s.find("\\")) if p != -1), default=-1)
+                is_colon_sub = col_pos != -1 and (sl_pos == -1 or col_pos < sl_pos)
+                is_slash_sub = sl_pos != -1 and not (
+                    ("#" in ident_s and ident_s.find("#") < sl_pos)
+                    or any(c.isspace() for c in ident_s[:sl_pos])
+                )
+                if is_colon_sub or is_slash_sub:
+                    head, sub = ident_s.split(":", 1) if is_colon_sub else re.split(r"[/\\]", ident_s, maxsplit=1)
+                    sub_s = sub.strip() if is_colon_sub else sub
+                    if pname_matches and head.strip().lower() in pname_matches:
+                        if plugin_dir is not None and (not is_colon_sub or "/" in sub or "\\" in sub or "." in sub):
+                            raw_path_candidate = str(plugin_dir / sub_s)
+                        else:
+                            return True
+                    elif plugin_dir is not None and ".." in sub:
+                        raw_path_candidate = str(plugin_dir.parent / head.strip() / sub_s)
+                elif "#" in ident_s or any(c.isspace() for c in ident_s):
+                    head = re.split(r"[#\s]", ident_s, maxsplit=1)[0].strip().lower()
+                    if pname_matches and head in pname_matches:
+                        return True
     tl = t.lower()
     tl_head = re.split(r"[:#\s]", tl, maxsplit=1)[0].strip()
     if tl_head == slug_l or (sname_l and tl_head == sname_l):
+        if pname_matches and tl_head in pname_matches and ":" in t and plugin_dir is not None:
+            _, sub_p_chk = t.split(":", 1)
+            if "/" in sub_p_chk or "\\" in sub_p_chk or "." in sub_p_chk:
+                raw_path_candidate = str(plugin_dir / sub_p_chk.strip())
+            else:
+                return True
+        else:
+            return True
+    if pname_matches and any(tl == f"plugin:{pm}" for pm in pname_matches):
         return True
-    if pname_l and tl == f"plugin:{pname_l}":
-        return True
-    if pname_l and tl_head == pname_l:
+    if pname_matches and tl_head in pname_matches:
         if ":" in t:
             _, sub_p = t.split(":", 1)
             if plugin_dir is not None and ("/" in sub_p or "\\" in sub_p or "." in sub_p):
@@ -372,7 +479,7 @@ def _finding_targets_skill(
         rel_parts = re.split(r"[/\\]", raw_path_candidate, maxsplit=1)
         rel_head = rel_parts[0].strip().lower()
         if not Path(raw_path_candidate).is_absolute():
-            if pname_l and rel_head == pname_l:
+            if pname_matches and rel_head in pname_matches:
                 if plugin_dir is not None and len(rel_parts) > 1:
                     raw_path_candidate = str(plugin_dir / rel_parts[1])
                 else:
@@ -1100,10 +1207,7 @@ def _validate_tdd_checkpoint(
     errors: list[str] = []
     if d.get("slug") != slug:
         errors.append(f"{slug}: slug field ({d.get('slug')!r}) != filename stem ({slug!r})")
-    if d.get("skill_type") not in VALID_SKILL_TYPES:
-        errors.append(f"{slug}: invalid skill_type={d.get('skill_type')!r}")
-    if d.get("exec_mode") not in VALID_EXEC_MODES:
-        errors.append(f"{slug}: invalid exec_mode={d.get('exec_mode')!r}")
+    errors.extend(_validate_schema_fields(d, slug, _TDD_TOP_SCHEMA))
 
     assertions = d.get("assertions")
     if (
@@ -1113,46 +1217,19 @@ def _validate_tdd_checkpoint(
     ):
         errors.append(f"{slug}: assertions must be a list of 3..6 non-empty strings")
 
-    if d.get("verdict") not in VALID_VERDICTS:
-        errors.append(f"{slug}: invalid verdict={d.get('verdict')!r}")
-    if not isinstance(d.get("pristine"), bool):
-        errors.append(f"{slug}: pristine must be boolean")
-    if d.get("disposition") not in VALID_DISPOSITIONS:
-        errors.append(f"{slug}: invalid disposition={d.get('disposition')!r}")
-
     has_high_crit = d.get("has_high_or_critical_finding")
-    if not isinstance(has_high_crit, bool):
-        errors.append(f"{slug}: has_high_or_critical_finding must be boolean")
     has_medium_or_low = d.get("has_medium_or_low_finding")
-    if not isinstance(has_medium_or_low, bool):
-        errors.append(f"{slug}: has_medium_or_low_finding must be boolean")
     min_reps = 5 if (d.get("skill_type") == "DISCIPLINE" or has_high_crit is True) else 3
 
     trig = d.get("trigger_eval") if isinstance(d.get("trigger_eval"), dict) else {}
     red = d.get("red") if isinstance(d.get("red"), dict) else {}
     green = d.get("green") if isinstance(d.get("green"), dict) else {}
 
-    contam = red.get("contaminated_count")
-    if not is_int(contam) or contam != 0:
-        errors.append(f"{slug}: red.contaminated_count must be int 0 (got {contam!r})")
-    if red.get("attribution") not in VALID_ATTRIBUTIONS:
-        errors.append(f"{slug}: invalid red.attribution={red.get('attribution')!r}")
-
+    errors.extend(_validate_schema_fields(red, slug, _TDD_RED_SCHEMA, field_prefix="red."))
+    errors.extend(_validate_schema_fields(trig, slug, _TDD_TRIG_SCHEMA, field_prefix="trigger_eval."))
+    errors.extend(_validate_schema_fields(green, slug, _TDD_GREEN_SCHEMA, field_prefix="green."))
     tp = trig.get("tp")
     fp_val = trig.get("fp")
-    if not is_int(tp) or not (0 <= tp <= 2):
-        errors.append(f"{slug}: trigger_eval.tp must be int in 0..2 (got {tp!r})")
-    if not is_int(fp_val) or not (0 <= fp_val <= 2):
-        errors.append(f"{slug}: trigger_eval.fp must be int in 0..2 (got {fp_val!r})")
-    if not isinstance(trig.get("misrouted"), list):
-        errors.append(f"{slug}: trigger_eval.misrouted must be a list")
-
-    if not isinstance(green.get("references_used"), bool):
-        errors.append(f"{slug}: green.references_used must be boolean")
-    if not isinstance(green.get("scripts_used"), bool):
-        errors.append(f"{slug}: green.scripts_used must be boolean")
-    if not isinstance(green.get("loopholes"), list):
-        errors.append(f"{slug}: green.loopholes must be a list")
 
     skill_ids, arm_errors = _validate_tdd_arms_and_ids(slug, red, green, trig, min_reps, global_ids)
     errors.extend(arm_errors)
@@ -1188,6 +1265,11 @@ def _validate_tdd_checkpoint(
                 errors.append(f"{slug}: missing transcript file {tf.name}")
             elif tf.stat().st_size == 0:
                 errors.append(f"{slug}: empty transcript file {tf.name}")
+            else:
+                try:
+                    read_jsonl_records_strict(tf)
+                except ValueError as exc:
+                    errors.append(f"{slug}: invalid transcript file {tf.name}: {exc}")
 
     return d, errors
 

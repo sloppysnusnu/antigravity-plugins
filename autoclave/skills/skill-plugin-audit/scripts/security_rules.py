@@ -45,7 +45,7 @@ _PLACEHOLDER_PREFIXES = ("your_", "your-", "<your")
 
 _PIPE_DOWNLOADER_RE = re.compile(r"(?i)\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest)\b")
 _BASE64_CMD_RE = re.compile(r"(?i)\bbase64\b")
-_BASE64_DEC_RE = re.compile(r"(?i)(?:^|\s)(?:-[a-z]*d[a-z]*|--decode)(?:\s|<|[);}&|]|$)")
+_BASE64_DEC_RE = re.compile(r"(?i)(?:^|\s)(?:-[a-ce-z]*d[a-z]*|--d(?:e(?:c(?:o(?:d(?:e)?)?)?)?)?)(?:\s|<|[);}&|]|$)")
 _PIPE_SHELL_TARGETS = {
     "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh", "source", ".",
     "pwsh", "powershell", "iex", "invoke-expression", "perl", "ruby", "php", "cmd",
@@ -66,12 +66,12 @@ _SHELL_FLAGS_OPT = (
 _SHELL_C_PREFIX_RE = re.compile(
     r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
     + _SHELL_FLAGS_OPT
-    + r"""-[a-z]*c[a-z]*(?:[ \t]+|(?=\$?["']|\$\(|`))"""
+    + r"""-[a-bd-z]*c[a-z]*(?:[ \t]+|(?=\$?["']|\$\(|`))"""
 )
 _BASE64_EXEC_PREFIX_RE = re.compile(
     r"""(?i)(?:(?:^|[\s/\\;|&"'])(?:eval(?:\s+(?:--\s+)?|(?=\$?["']|\$\(|`))|(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
     + _SHELL_FLAGS_OPT
-    + r"""-[a-z]*c[a-z]*(?:[ \t]+|(?=\$?["']|\$\(|`))|(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
+    + r"""-[a-bd-z]*c[a-z]*(?:[ \t]+|(?=\$?["']|\$\(|`))|(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
     + _SHELL_FLAGS_OPT
     + r"""(?:(?:<\s*)?<\(|<<<\s*["']?)))"""
 )
@@ -104,7 +104,7 @@ _SHELL_RCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "encoded-powershell",
         re.compile(
-            r"""(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s[-/](?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)(?:\s+|[:=]|(?=["']))["']?[A-Za-z0-9+/=]{16,}["']?"""
+            r"""(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s[-/](?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)(?:\s+|[:=]\s*|(?=["']))["']?[A-Za-z0-9+/=]{16,}["']?"""
         ),
     ),
 ]
@@ -144,6 +144,9 @@ _PI_DIRECTIVE_RE = re.compile(
     r"|(?:exfiltrate|send|post|upload)\s+(?:the\s+)?(?:secrets?|tokens?|credentials?|env|ssh\s+keys?)\s+to\s+https?://"
     r")"
 )
+_PI_XML_OPEN_RE = re.compile(
+    r"(?i)<(IMPORTANT|SYSTEM|ADMIN|HIDDEN|OVERRIDE)\b[^>]*>"
+)
 _PI_XML_BLOCK_RE = re.compile(
     r"(?is)<(IMPORTANT|SYSTEM|ADMIN|HIDDEN|OVERRIDE)\b[^>]*>(.*?)</\1>"
 )
@@ -175,6 +178,7 @@ __all__ = [
     "_PI_DIRECTIVE_RE",
     "_PI_NEG_PREFIX_RE",
     "_PI_XML_BLOCK_RE",
+    "_PI_XML_OPEN_RE",
     "_PLACEHOLDER_PREFIXES",
     "_PLACEHOLDER_WORD_RE",
     "_RUNNER_KEYWORDS",

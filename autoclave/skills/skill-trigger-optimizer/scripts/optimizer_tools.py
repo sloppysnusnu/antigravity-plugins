@@ -258,6 +258,8 @@ def build_rewriter_brief(
         }
         if isinstance(q.get("competitor"), str) and q["competitor"].strip():
             entry["competitor"] = q["competitor"].strip()
+        if qid in train_queries:
+            raise ValueError(f"Duplicate train query id {qid!r} in eval_set.")
         train_queries[qid] = entry
 
     if isinstance(competitors_data, dict):
@@ -316,11 +318,22 @@ def build_rewriter_brief(
 
         raw_misses = att.get("misses")
         if raw_misses is None:
-            raw_misses = att.get("results", [])
+            if "results" in att:
+                raw_misses = att.get("results", [])
+            elif "per_query" in att:
+                raise ValueError(
+                    "Attempt entry contains 'per_query' (raw score output) without 'misses' or 'results'; "
+                    "pass train attempt records with 'misses' or 'results'."
+                )
+            else:
+                raw_misses = []
+        if not isinstance(raw_misses, list):
+            raise ValueError(
+                f"Attempt {att.get('id', '?')!r} 'misses' must be a list (got {type(raw_misses).__name__})."
+            )
         misses_out: list[dict[str, Any]] = []
         seen_misses: set[tuple[str, Any, Any]] = set()
-        if isinstance(raw_misses, list):
-            for mr in raw_misses:
+        for mr in raw_misses:
                 if not isinstance(mr, dict):
                     continue
                 qid = mr.get("query_id") or mr.get("id")

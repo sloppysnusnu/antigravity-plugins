@@ -42,6 +42,7 @@ from mcp_rules import (
     _MCP_MULTILINE_LITERAL_CLOSING_SCRIPT_RE,
     _MCP_ORIGIN_DISABLED_RE,
     _MCP_ORIGIN_HOST_GUARD_RE,
+    _MCP_PY_EMPTY_BIND_RE,
     _MCP_PY_HTTP_LISTEN_RE,
     _MCP_PY_HTTP_SERVER_RE,
     _MCP_PY_SHUTDOWN_GUARD_RE,
@@ -209,6 +210,9 @@ def _iter_mcp_tool_defs(obj: Any, fp: Path) -> list[dict[str, Any]]:
                 for item in node["tools"]:
                     if isinstance(item, dict):
                         tools.append(item)
+                for k, v in node.items():
+                    if k != "tools" and isinstance(v, (dict, list)):
+                        _walk(v)
             elif "inputSchema" in node or "input_schema" in node:
                 tools.append(node)
             elif is_root and in_mcp_dir and ("name" in node or "parameters" in node):
@@ -695,6 +699,17 @@ def _find_mcp_code_wildcard_and_origin_issues(text: str, ext: str) -> list[tuple
                 bind_line,
             )
         )
+
+    if ext == ".py":
+        for m_eb in _MCP_PY_EMPTY_BIND_RE.finditer(cleaned):
+            bind_line = cleaned.count("\n", 0, m_eb.start()) + 1
+            hits.append(
+                (
+                    "ERROR",
+                    "Local server binds wildcard address ('') instead of 127.0.0.1/localhost",
+                    bind_line,
+                )
+            )
 
     for idx, ln in enumerate(lines, start=1):
         if server_line is None and http_re.search(ln):

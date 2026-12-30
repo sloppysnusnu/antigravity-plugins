@@ -8,7 +8,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
-from .flow import _parse_flow_mapping, _validate_flow_sequence
+from .flow import _parse_flow_mapping, _strip_flow_comments, _validate_flow_sequence
 from .scalars import (
     _YAML_BLOCK_HEADER_RE,
     _YAML_KEY_LINE_RE,
@@ -21,7 +21,6 @@ from .scalars import (
     _next_yaml_eol,
     _parse_yaml_double_quoted,
     _parse_yaml_single_quoted,
-    _strip_yaml_scalar,
 )
 
 def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
@@ -195,6 +194,255 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
     return None, 0, True
 
 
+def _is_nested_flow_key_line(first_ls: str) -> bool:
+    """Return True if a leading flow collection is followed by `:` outside quotes (nested mapping key)."""
+    fq_k: str | None = None
+    fd_k = 0
+    fk_prev_cq = False
+    fk_colon_after_cq = False
+    fk_i = 0
+    n_ls = len(first_ls)
+    while fk_i < n_ls:
+        fc = first_ls[fk_i]
+        if fq_k == '"':
+            if fc == "\\" and fk_i + 1 < n_ls:
+                fk_i += 2
+                continue
+            if fc == '"':
+                fq_k = None
+                fk_prev_cq = True
+                fk_colon_after_cq = False
+        elif fq_k == "'":
+            if fc == "'" and fk_i + 1 < n_ls and first_ls[fk_i + 1] == "'":
+                fk_i += 2
+                continue
+            if fc == "'":
+                fq_k = None
+                fk_prev_cq = True
+                fk_colon_after_cq = False
+        else:
+            if fc == "#" and (fk_i == 0 or first_ls[fk_i - 1] in (" ", "\t")):
+                break
+            if fc in ('"', "'"):
+                if (
+                    (_is_flow_quote_start(first_ls, fk_i) or (fk_i > 0 and first_ls[fk_i - 1] == ":" and fk_colon_after_cq))
+                    and not (fk_i > 0 and first_ls[fk_i - 1] == ":" and not fk_colon_after_cq)
+                ):
+                    fq_k = fc
+                    fk_i += 1
+                    continue
+                fk_prev_cq = False
+                fk_colon_after_cq = False
+            elif fc in ("{", "["):
+                fd_k += 1
+                fk_prev_cq = False
+                fk_colon_after_cq = False
+            elif fc in ("}", "]") and fd_k > 0:
+                fd_k -= 1
+                fk_prev_cq = False
+                fk_colon_after_cq = False
+                if fd_k == 0:
+                    return bool(re.match(r"^[ \t]*:(?:[ \t]|$)", first_ls[fk_i + 1 :]))
+            elif fc == ":":
+                fk_colon_after_cq = fk_prev_cq
+                fk_prev_cq = False
+            elif fc not in (" ", "\t", "\r"):
+                fk_prev_cq = False
+                fk_colon_after_cq = False
+        fk_i += 1
+    return False
+
+
+def _consume_block_scalar(
+    lines: list[str],
+    start_idx: int,
+    key: str,
+    style: str,
+    chomp: str,
+    explicit_indent: int | None,
+    errors: list[str],
+) -> tuple[str, int]:
+    """Consume indented block scalar lines starting at `start_idx`; return `(value, next_idx)`."""
+    n = len(lines)
+    i = start_idx
+    auto_indent: int | None = None
+    block_lines: list[str] = []
+    while i < n:
+        nxt = lines[i]
+        if nxt == "" or nxt.strip() == "":
+            block_lines.append("")
+            i += 1
+            continue
+        if nxt.startswith("\t"):
+            errors.append(f"Tab indentation is forbidden in YAML frontmatter (line {i + 2})")
+            block_lines.append(nxt.lstrip("\t"))
+            i += 1
+            continue
+        if nxt.startswith(" "):
+            lead = len(nxt) - len(nxt.lstrip(" "))
+            if explicit_indent is not None:
+                if lead < explicit_indent:
+                    errors.append(
+                        f"Under-indented line in explicit block scalar for {key!r} (expected >= {explicit_indent} spaces, line {i + 2})"
+                    )
+            else:
+                if auto_indent is None:
+                    auto_indent = lead
+                elif lead < auto_indent:
+                    errors.append(
+                        f"Under-indented line in block scalar for {key!r} (expected >= {auto_indent} spaces, line {i + 2})"
+                    )
+            block_lines.append(nxt)
+            i += 1
+            continue
+        break
+    return _assemble_block_scalar(block_lines, style, chomp, explicit_indent), i
+
+
+def _consume_empty_scalar_block(lines: list[str], start_idx: int, errors: list[str]) -> tuple[str, int]:
+    """Consume nested indented/sequence lines following an empty scalar key; return `(value, next_idx)`."""
+    n = len(lines)
+    i = start_idx
+    cont_lines: list[str] = []
+    sub_q: str | None = None
+    sub_flow_depth = 0
+    sub_flow_can_q = True
+    sub_flow_prev_cq = False
+    sub_block_scalar = False
+    sub_block_indent = -1
+    sub_pending_indent = 0
+    sub_pending = False
+    while i < n:
+        nxt = lines[i]
+        if sub_q is not None or sub_flow_depth > 0:
+            cont_lines.append(nxt.strip())
+            if sub_flow_depth > 0:
+                sub_q, sub_flow_depth, sub_flow_can_q, sub_flow_prev_cq = _advance_yaml_flow_and_quote_state_ex(
+                    nxt, sub_q, sub_flow_depth, 0, sub_flow_can_q, sub_flow_prev_cq
+                )
+            else:
+                sub_q = _advance_yaml_quote_state(nxt, sub_q, 0)
+            i += 1
+            continue
+        if sub_block_scalar:
+            nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+            if nxt.strip() == "" or nxt_indent > sub_block_indent:
+                cont_lines.append(nxt.strip())
+                i += 1
+                continue
+            sub_block_scalar = False
+            sub_block_indent = -1
+        if not nxt.strip():
+            cont_lines.append("")
+            i += 1
+            continue
+        if nxt.startswith("\t"):
+            errors.append(f"Tab indentation is forbidden in YAML frontmatter (line {i + 2})")
+            cont_lines.append(nxt.strip())
+            i += 1
+            continue
+        if nxt.startswith(" ") or re.match(r"^-(?:[ \t]|$)", nxt):
+            if nxt.lstrip(" ").startswith("#"):
+                i += 1
+                continue
+            ls_n = nxt.lstrip(" ")
+            sub_v = ""
+            next_sub_pending = False
+            sub_blk_ind_n = sub_pending_indent
+            if ls_n.startswith(("- ", "-\t")) or ls_n == "-":
+                seq_cur_n = ls_n
+                last_dash_n = len(nxt) - len(ls_n)
+                while seq_cur_n.startswith(("- ", "-\t")):
+                    last_dash_n = len(nxt) - len(seq_cur_n)
+                    seq_cur_n = seq_cur_n[1:].lstrip(" \t")
+                if seq_cur_n == "" or seq_cur_n == "-" or seq_cur_n.startswith("#"):
+                    next_sub_pending = True
+                    sub_pending_indent = (len(nxt) - len(seq_cur_n)) if seq_cur_n == "-" else last_dash_n
+                else:
+                    sub_v = seq_cur_n
+                    m_sn_seq = _YAML_KEY_LINE_RE.match(sub_v)
+                    if m_sn_seq:
+                        _, sub_v, _ = _extract_yaml_key_and_val(m_sn_seq)
+                        sub_blk_ind_n = len(nxt) - len(seq_cur_n)
+                    else:
+                        sub_blk_ind_n = last_dash_n
+                    if sub_v == "" or sub_v.startswith("#"):
+                        next_sub_pending = True
+                        sub_pending_indent = sub_blk_ind_n
+            else:
+                m_sn = _YAML_KEY_LINE_RE.match(ls_n)
+                if m_sn:
+                    _, sub_v, _ = _extract_yaml_key_and_val(m_sn)
+                    sub_blk_ind_n = len(nxt) - len(ls_n)
+                    if sub_v == "" or sub_v.startswith("#"):
+                        next_sub_pending = True
+                        sub_pending_indent = sub_blk_ind_n
+                elif sub_pending:
+                    sub_v = ls_n
+                    sub_blk_ind_n = sub_pending_indent
+            sub_pending = next_sub_pending
+            if _YAML_BLOCK_HEADER_RE.match(sub_v):
+                sub_block_scalar = True
+                sub_block_indent = sub_blk_ind_n
+            elif sub_v.startswith(('"', "'")):
+                sub_q = _advance_yaml_quote_state(sub_v, sub_v[0], 1)
+            elif sub_v.startswith(("{", "[")):
+                sub_q, sub_flow_depth, sub_flow_can_q, sub_flow_prev_cq = _advance_yaml_flow_and_quote_state_ex(
+                    sub_v, None, 0, 0, True, False
+                )
+            cont_lines.append(nxt.strip())
+            i += 1
+            continue
+        break
+    while cont_lines and cont_lines[-1] == "":
+        cont_lines.pop()
+    return " ".join(p for p in cont_lines if p), i
+
+
+def _consume_plain_scalar(lines: list[str], start_idx: int, val_raw: str, errors: list[str]) -> tuple[str, int]:
+    """Consume plain scalar plus indented continuation lines; return `(value, next_idx)`."""
+    n = len(lines)
+    i = start_idx
+    plain_out: list[str] = [re.sub(r"[ \t]+#.*$", "", val_raw).strip()]
+    while i < n:
+        nxt = lines[i]
+        if not nxt.strip():
+            j = i
+            blanks = 0
+            while j < n and (not lines[j].strip() or lines[j].lstrip(" ").startswith("#")):
+                if not lines[j].strip():
+                    blanks += 1
+                j += 1
+            if j < n and lines[j].startswith(" ") and not lines[j].lstrip(" ").startswith("#"):
+                if blanks:
+                    plain_out.append("\n" * blanks)
+                i = j
+                continue
+            break
+        if nxt.lstrip(" ").startswith("#"):
+            i += 1
+            continue
+        if nxt.startswith("\t"):
+            errors.append(f"Tab indentation is forbidden in YAML frontmatter (line {i + 2})")
+            seg_txt = re.sub(r"[ \t]+#.*$", "", nxt.strip()).strip()
+            if seg_txt:
+                if plain_out and not plain_out[-1].endswith("\n"):
+                    plain_out.append(" ")
+                plain_out.append(seg_txt)
+            i += 1
+            continue
+        if nxt.startswith(" "):
+            seg_txt = re.sub(r"[ \t]+#.*$", "", nxt.strip()).strip()
+            if seg_txt:
+                if plain_out and not plain_out[-1].endswith("\n"):
+                    plain_out.append(" ")
+                plain_out.append(seg_txt)
+            i += 1
+            continue
+        break
+    return "".join(plain_out), i
+
+
 def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]]:
     """Hardened zero-dep YAML 1.2 string-first frontmatter parser.
 
@@ -212,12 +460,8 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
     fm_stripped = fm.strip()
     if not fm_stripped:
         return {}, fm_len, []
-    # Skip leading blank/comment lines when checking for a flow mapping `{...}`
     raw_fm_lines = re.split(r"\r\n|\n|\r", fm)
-    first_content_lines = [
-        ln for ln in raw_fm_lines
-        if ln.strip() and not ln.lstrip(" ").startswith("#")
-    ]
+    first_content_lines = [ln for ln in raw_fm_lines if ln.strip() and not ln.lstrip(" ").startswith("#")]
     if first_content_lines and first_content_lines[0].lstrip(" ").startswith("{"):
         flow_map, flow_errs = _parse_flow_mapping(fm_stripped)
         return flow_map, fm_len, flow_errs
@@ -228,13 +472,14 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
     while i < n:
         line = lines[i]
         lineno = i + 2  # line 1 is opening '---'
-        if not line.strip() or line.lstrip(" ").startswith("#"):
+        if not line.strip() or line.lstrip(" ").startswith("#") or line.startswith("\t"):
             if line.startswith("\t"):
                 errors.append(f"Tab indentation is forbidden in YAML frontmatter (line {lineno})")
             i += 1
             continue
-        if line.startswith("\t"):
-            errors.append(f"Tab indentation is forbidden in YAML frontmatter (line {lineno})")
+
+        if line == "-" or line.startswith(("- ", "-\t")):
+            errors.append(f"Invalid YAML frontmatter line {lineno}: {line!r} (top-level sequences are not valid frontmatter mappings)")
             i += 1
             continue
 
@@ -266,61 +511,7 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                 first_ls = lines[j_peek].lstrip(" ")
                 is_nested_key = bool(_YAML_KEY_LINE_RE.match(first_ls))
                 if not is_nested_key and first_ls.startswith(("{", "[")):
-                    # Only treat a leading flow collection as a nested mapping key if `:` follows its matching outer closer outside quotes
-                    fq_k: str | None = None
-                    fd_k = 0
-                    fk_prev_cq = False
-                    fk_colon_after_cq = False
-                    fk_i = 0
-                    while fk_i < len(first_ls):
-                        fc = first_ls[fk_i]
-                        if fq_k == '"':
-                            if fc == "\\" and fk_i + 1 < len(first_ls):
-                                fk_i += 2
-                                continue
-                            if fc == '"':
-                                fq_k = None
-                                fk_prev_cq = True
-                                fk_colon_after_cq = False
-                        elif fq_k == "'":
-                            if fc == "'" and fk_i + 1 < len(first_ls) and first_ls[fk_i + 1] == "'":
-                                fk_i += 2
-                                continue
-                            if fc == "'":
-                                fq_k = None
-                                fk_prev_cq = True
-                                fk_colon_after_cq = False
-                        else:
-                            if fc == "#" and (fk_i == 0 or first_ls[fk_i - 1] in (" ", "\t")):
-                                break
-                            if fc in ('"', "'"):
-                                if (
-                                    (_is_flow_quote_start(first_ls, fk_i) or (fk_i > 0 and first_ls[fk_i - 1] == ":" and fk_colon_after_cq))
-                                    and not (fk_i > 0 and first_ls[fk_i - 1] == ":" and not fk_colon_after_cq)
-                                ):
-                                    fq_k = fc
-                                    fk_i += 1
-                                    continue
-                                fk_prev_cq = False
-                                fk_colon_after_cq = False
-                            elif fc in ("{", "["):
-                                fd_k += 1
-                                fk_prev_cq = False
-                                fk_colon_after_cq = False
-                            elif fc in ("}", "]") and fd_k > 0:
-                                fd_k -= 1
-                                fk_prev_cq = False
-                                fk_colon_after_cq = False
-                                if fd_k == 0:
-                                    is_nested_key = bool(re.match(r"^[ \t]*:(?:[ \t]|$)", first_ls[fk_i + 1 :]))
-                                    break
-                            elif fc == ":":
-                                fk_colon_after_cq = fk_prev_cq
-                                fk_prev_cq = False
-                            elif fc not in (" ", "\t", "\r"):
-                                fk_prev_cq = False
-                                fk_colon_after_cq = False
-                        fk_i += 1
+                    is_nested_key = _is_nested_flow_key_line(first_ls)
                 if not is_nested_key and (first_ls.startswith(('"', "'", "{", "[", "|", ">")) or _YAML_BLOCK_HEADER_RE.match(first_ls)):
                     val_raw = first_ls
                     i = j_peek
@@ -335,40 +526,9 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
             chomp = bm.group("chomp1") or bm.group("chomp2") or ""
             ind_s = bm.group("indent1") or bm.group("indent2")
             explicit_indent = int(ind_s) if ind_s else None
-            auto_indent: int | None = None
-            block_lines: list[str] = []
-            i += 1
-            while i < n:
-                nxt = lines[i]
-                if nxt == "" or nxt.strip() == "":
-                    block_lines.append("")
-                    i += 1
-                    continue
-                if nxt.startswith("\t"):
-                    errors.append(f"Tab indentation is forbidden in YAML frontmatter (line {i + 2})")
-                    block_lines.append(nxt.lstrip("\t"))
-                    i += 1
-                    continue
-                if nxt.startswith(" "):
-                    lead = len(nxt) - len(nxt.lstrip(" "))
-                    if explicit_indent is not None:
-                        if lead < explicit_indent:
-                            errors.append(
-                                f"Under-indented line in explicit block scalar for {key!r} (expected >= {explicit_indent} spaces, line {i + 2})"
-                            )
-                    else:
-                        if auto_indent is None:
-                            auto_indent = lead
-                        elif lead < auto_indent:
-                            errors.append(
-                                f"Under-indented line in block scalar for {key!r} (expected >= {auto_indent} spaces, line {i + 2})"
-                            )
-                    block_lines.append(nxt)
-                    i += 1
-                    continue
-                break
+            blk_val, i = _consume_block_scalar(lines, i + 1, key, style, chomp, explicit_indent, errors)
             if not is_dup_key:
-                mapping[key] = _assemble_block_scalar(block_lines, style, chomp, explicit_indent)
+                mapping[key] = blk_val
             continue
 
         if val_raw.startswith('"') or val_raw.startswith("'"):
@@ -378,9 +538,8 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
             q_open = _advance_yaml_quote_state(val_raw, qchar, 1)
             i += 1
             while q_open is not None and i < n:
-                nxt = lines[i]
-                q_parts.append(nxt)
-                q_open = _advance_yaml_quote_state(nxt, q_open, 0)
+                q_parts.append(lines[i])
+                q_open = _advance_yaml_quote_state(lines[i], q_open, 0)
                 i += 1
             parsed_val, qerr = parse_fn("\n".join(q_parts))
             if qerr:
@@ -394,9 +553,8 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
             fq, fd, f_can_q, f_prev_cq = _advance_yaml_flow_and_quote_state_ex(val_raw, None, 0, 0, True, False)
             i += 1
             while (fq is not None or fd > 0) and i < n:
-                nxt = lines[i]
-                f_parts.append(nxt)
-                fq, fd, f_can_q, f_prev_cq = _advance_yaml_flow_and_quote_state_ex(nxt, fq, fd, 0, f_can_q, f_prev_cq)
+                f_parts.append(lines[i])
+                fq, fd, f_can_q, f_prev_cq = _advance_yaml_flow_and_quote_state_ex(lines[i], fq, fd, 0, f_can_q, f_prev_cq)
                 i += 1
             flow_text = "\n".join(f_parts).strip()
             if val_raw.startswith("{"):
@@ -407,210 +565,17 @@ def parse_frontmatter_mapping(text: str) -> tuple[dict[str, str], int, list[str]
                 for fe in _validate_flow_sequence(flow_text):
                     errors.append(f"Key {key!r} (line {lineno}): {fe}")
             if not is_dup_key:
-                # Strip any trailing `# comment` outside quotes/brackets
-                clean_chars: list[str] = []
-                cq: str | None = None
-                cq_can_q = True
-                cq_closed_q = False
-                ci = 0
-                while ci < len(flow_text):
-                    cc = flow_text[ci]
-                    if cq == '"':
-                        clean_chars.append(cc)
-                        if cc == "\\" and ci + 1 < len(flow_text):
-                            clean_chars.append(flow_text[ci + 1])
-                            ci += 2
-                            continue
-                        if cc == '"':
-                            cq = None
-                            cq_can_q = False
-                            cq_closed_q = True
-                    elif cq == "'":
-                        clean_chars.append(cc)
-                        if cc == "'" and ci + 1 < len(flow_text) and flow_text[ci + 1] == "'":
-                            clean_chars.append("'")
-                            ci += 2
-                            continue
-                        if cc == "'":
-                            cq = None
-                            cq_can_q = False
-                            cq_closed_q = True
-                    else:
-                        if cc == "#" and (ci == 0 or flow_text[ci - 1] in (" ", "\t", "\n", "\r")):
-                            nl_i = flow_text.find("\n", ci)
-                            if nl_i == -1:
-                                break
-                            clean_chars.append("\n")
-                            ci = nl_i + 1
-                            continue
-                        if cc in ('"', "'"):
-                            if cq_can_q:
-                                cq = cc
-                            else:
-                                cq_can_q = False
-                            cq_closed_q = False
-                        elif cc in ("{", "[", ","):
-                            cq_can_q = True
-                            cq_closed_q = False
-                        elif cc == ":":
-                            cq_can_q = (
-                                cq_closed_q
-                                or ci + 1 >= len(flow_text)
-                                or flow_text[ci + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
-                            )
-                            cq_closed_q = False
-                        elif cc not in (" ", "\t", "\n", "\r"):
-                            cq_can_q = False
-                            cq_closed_q = False
-                        clean_chars.append(cc)
-                    ci += 1
-                mapping[key] = "".join(clean_chars).strip()
+                mapping[key] = _strip_flow_comments(flow_text).strip()
             continue
 
         if val_raw == "" or val_raw.startswith("#"):
-            # Empty scalar (or inline comment after colon) with optional indented or indentless sequence items
-            cont_lines: list[str] = []
-            sub_q: str | None = None
-            sub_flow_depth = 0
-            sub_flow_can_q = True
-            sub_flow_prev_cq = False
-            sub_block_scalar = False
-            sub_block_indent = -1
-            sub_pending_indent = 0
-            sub_pending = False
-            i += 1
-            while i < n:
-                nxt = lines[i]
-                if sub_q is not None or sub_flow_depth > 0:
-                    cont_lines.append(nxt.strip())
-                    if sub_flow_depth > 0:
-                        sub_q, sub_flow_depth, sub_flow_can_q, sub_flow_prev_cq = _advance_yaml_flow_and_quote_state_ex(
-                            nxt, sub_q, sub_flow_depth, 0, sub_flow_can_q, sub_flow_prev_cq
-                        )
-                    else:
-                        sub_q = _advance_yaml_quote_state(nxt, sub_q, 0)
-                    i += 1
-                    continue
-                if sub_block_scalar:
-                    nxt_indent = len(nxt) - len(nxt.lstrip(" "))
-                    if nxt.strip() == "" or nxt_indent > sub_block_indent:
-                        cont_lines.append(nxt.strip())
-                        i += 1
-                        continue
-                    sub_block_scalar = False
-                    sub_block_indent = -1
-                if not nxt.strip():
-                    cont_lines.append("")
-                    i += 1
-                    continue
-                if nxt.startswith("\t"):
-                    errors.append(f"Tab indentation is forbidden in YAML frontmatter (line {i + 2})")
-                    cont_lines.append(nxt.strip())
-                    i += 1
-                    continue
-                if nxt.startswith(" ") or re.match(r"^-(?:[ \t]|$)", nxt):
-                    if nxt.lstrip(" ").startswith("#"):
-                        i += 1
-                        continue
-                    ls_n = nxt.lstrip(" ")
-                    sub_v = ""
-                    next_sub_pending = False
-                    sub_blk_ind_n = sub_pending_indent
-                    if ls_n.startswith(("- ", "-\t")) or ls_n == "-":
-                        seq_cur_n = ls_n
-                        last_dash_n = len(nxt) - len(ls_n)
-                        while seq_cur_n.startswith(("- ", "-\t")):
-                            last_dash_n = len(nxt) - len(seq_cur_n)
-                            seq_cur_n = seq_cur_n[1:].lstrip(" \t")
-                        if seq_cur_n == "" or seq_cur_n == "-" or seq_cur_n.startswith("#"):
-                            next_sub_pending = True
-                            sub_pending_indent = (len(nxt) - len(seq_cur_n)) if seq_cur_n == "-" else last_dash_n
-                        else:
-                            sub_v = seq_cur_n
-                            m_sn_seq = _YAML_KEY_LINE_RE.match(sub_v)
-                            if m_sn_seq:
-                                _, sub_v, _ = _extract_yaml_key_and_val(m_sn_seq)
-                                sub_blk_ind_n = len(nxt) - len(seq_cur_n)
-                            else:
-                                sub_blk_ind_n = last_dash_n
-                            if sub_v == "" or sub_v.startswith("#"):
-                                next_sub_pending = True
-                                sub_pending_indent = sub_blk_ind_n
-                    else:
-                        m_sn = _YAML_KEY_LINE_RE.match(ls_n)
-                        if m_sn:
-                            _, sub_v, _ = _extract_yaml_key_and_val(m_sn)
-                            sub_blk_ind_n = len(nxt) - len(ls_n)
-                            if sub_v == "" or sub_v.startswith("#"):
-                                next_sub_pending = True
-                                sub_pending_indent = sub_blk_ind_n
-                        elif sub_pending:
-                            sub_v = ls_n
-                            sub_blk_ind_n = sub_pending_indent
-                    sub_pending = next_sub_pending
-                    if _YAML_BLOCK_HEADER_RE.match(sub_v):
-                        sub_block_scalar = True
-                        sub_block_indent = sub_blk_ind_n
-                    elif sub_v.startswith(('"', "'")):
-                        sub_q = _advance_yaml_quote_state(sub_v, sub_v[0], 1)
-                    elif sub_v.startswith(("{", "[")):
-                        sub_q, sub_flow_depth, sub_flow_can_q, sub_flow_prev_cq = _advance_yaml_flow_and_quote_state_ex(
-                            sub_v, None, 0, 0, True, False
-                        )
-                    cont_lines.append(nxt.strip())
-                    i += 1
-                    continue
-                break
-            while cont_lines and cont_lines[-1] == "":
-                cont_lines.pop()
+            empty_val, i = _consume_empty_scalar_block(lines, i + 1, errors)
             if not is_dup_key:
-                mapping[key] = " ".join(p for p in cont_lines if p)
+                mapping[key] = empty_val
             continue
 
-        # Plain scalar (possibly multiline indented continuation; preserve blank lines as \n)
-        plain_out: list[str] = [re.sub(r"[ \t]+#.*$", "", val_raw).strip()]
-        i += 1
-        while i < n:
-            nxt = lines[i]
-            if not nxt.strip():
-                j = i
-                blanks = 0
-                while j < n and (not lines[j].strip() or lines[j].lstrip(" ").startswith("#")):
-                    if not lines[j].strip():
-                        blanks += 1
-                    j += 1
-                if j < n and lines[j].startswith(" ") and not lines[j].lstrip(" ").startswith("#"):
-                    if blanks:
-                        plain_out.append("\n" * blanks)
-                    i = j
-                    continue
-                break
-            if nxt.lstrip(" ").startswith("#"):
-                i += 1
-                continue
-            if nxt.startswith("\t"):
-                errors.append(f"Tab indentation is forbidden in YAML frontmatter (line {i + 2})")
-                seg_txt = re.sub(r"[ \t]+#.*$", "", nxt.strip()).strip()
-                if seg_txt:
-                    if plain_out and not plain_out[-1].endswith("\n"):
-                        plain_out.append(" ")
-                    plain_out.append(seg_txt)
-                i += 1
-                continue
-            if nxt.startswith(" "):
-                if nxt.lstrip(" ").startswith("#"):
-                    i += 1
-                    continue
-                seg_txt = re.sub(r"[ \t]+#.*$", "", nxt.strip()).strip()
-                if seg_txt:
-                    if plain_out and not plain_out[-1].endswith("\n"):
-                        plain_out.append(" ")
-                    plain_out.append(seg_txt)
-                i += 1
-                continue
-            break
+        plain_val, i = _consume_plain_scalar(lines, i + 1, val_raw, errors)
         if not is_dup_key:
-            plain_val = "".join(plain_out)
             if ": " in plain_val or ":\t" in plain_val or ":\n" in plain_val or ":\r" in plain_val or plain_val.endswith(":"):
                 errors.append(f"Key {key!r} (line {lineno}): Unquoted ':' in plain scalar value")
             mapping[key] = plain_val

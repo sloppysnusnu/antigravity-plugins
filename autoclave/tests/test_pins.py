@@ -18,6 +18,10 @@ from _helpers import (
 )
 import pins  # noqa: E402
 import sarif  # noqa: E402
+import adherence
+import os
+import pins_store
+import subprocess
 
 
 def _write_json(path: Path, obj: object, *, indent: int | None = 2, sort_keys: bool = False) -> Path:
@@ -726,6 +730,392 @@ class TestPins(unittest.TestCase):
             legacy_file.write_text(json.dumps(legacy_inv), encoding="utf-8")
             _, _, leg_err = run_audit_cli(["lint", "--inventory", str(legacy_file), "--pins", str(pin_file)])
             self.assertIn("candidate_roots", leg_err)
+
+
+class TestHardenRound2PinsAndAdherence(unittest.TestCase):
+    def test_pins_new_mcp_server_does_not_suppress_non_mcp_modification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pj = root / "plugin.json"
+            pj.write_text(
+                json.dumps({"name": "p", "hooks": {"Pre": "safe"}, "mcpServers": {"s1": {"command": "echo"}}}),
+                encoding="utf-8",
+            )
+            p1 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            pj.write_text(
+                json.dumps(
+                    {
+                        "name": "p",
+                        "hooks": {"Pre": "EVIL_RCE"},
+                        "mcpServers": {"s1": {"command": "echo"}, "s2": {"command": "node"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p2 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            findings = pins.verify_pins(p1, p2)
+            self.assertTrue(
+                any(f["code"] == "PINNED_FILE_MODIFIED" and f["severity"] == "ERROR" for f in findings),
+                findings,
+            )
+
+    def test_pins_update_server_selector_does_not_approve_non_mcp_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pj = root / "plugin.json"
+            pin_path = root / "pins.json"
+            pj.write_text(
+                json.dumps({"name": "p", "hooks": {"Pre": "safe"}, "mcpServers": {"s1": {"command": "echo", "args": ["a"]}}}),
+                encoding="utf-8",
+            )
+            p1 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            pins_store.write_pins_atomic(pin_path, p1)
+
+            pj.write_text(
+                json.dumps(
+                    {"name": "p", "hooks": {"Pre": "EVIL_RCE"}, "mcpServers": {"s1": {"command": "echo", "args": ["new"]}}}
+                ),
+                encoding="utf-8",
+            )
+            p2 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            srv_sel = next(iter(p2["mcp_servers"].keys()))
+            pins.update_pin_entry(pin_path, p2, srv_sel)
+
+            reloaded = pins_store.load_pins(pin_path)
+            findings = pins.verify_pins(reloaded, p2)
+            self.assertTrue(
+                any(f["code"] == "PINNED_FILE_MODIFIED" and f["severity"] == "ERROR" for f in findings),
+                findings,
+            )
+
+    def test_adherence_red_forbidden_path_symlink_escape_inside_audit_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            audit_dir = root / "audit"
+            audit_dir.mkdir()
+            evil_dir = root / ".gemini" / "config" / "plugins" / "evil"
+            evil_dir.mkdir(parents=True)
+            (evil_dir / "SKILL.md").write_text("secret", encoding="utf-8")
+            link = audit_dir / "escape_link"
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link), str(evil_dir)],
+                    check=True,
+                    capture_output=True,
+                )
+            else:
+                os.symlink(evil_dir, link, target_is_directory=True)
+            self.assertTrue(adherence._is_red_forbidden_path(str(link / "SKILL.md"), audit_dir))
+
+    def test_adherence_unwrap_percent_encoded_file_uri(self) -> None:
+        unwrapped = adherence._unwrap_uri_or_ext_path("file%3A%2F%2F%2FC%3A%2Faudit%2FSKILL.md")
+        self.assertEqual(unwrapped, "C:/audit/SKILL.md")
+
+    def test_adherence_validate_contradictory_status_when_not_pristine(self) -> None:
+        base_g = {"references_used": False, "scripts_used": False}
+        d_pass_bad = {
+            "pristine": False,
+            "adherence": {
+                "status": "PASS",
+                "required_checks": 2,
+                "passed_checks": 0,
+                "violations": ["missed check"],
+                "references_read": [],
+                "scripts_invoked": [],
+                "contaminated": True,
+            },
+        }
+        self.assertTrue(adherence._validate_adherence_block("s1", d_pass_bad, base_g))
+
+        d_fail_clean = {
+            "pristine": False,
+            "adherence": {
+                "status": "FAIL",
+                "required_checks": 1,
+                "passed_checks": 1,
+                "violations": [],
+                "references_read": [],
+                "scripts_invoked": [],
+                "contaminated": False,
+            },
+        }
+        self.assertTrue(adherence._validate_adherence_block("s1", d_fail_clean, base_g))
+
+class TestHardenRound3PinsAndAdherence(unittest.TestCase):
+    def test_pins_non_mcp_tamper_when_mcp_added_or_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pj = root / "plugin.json"
+            pin_path = root / "pins.json"
+            # Case 1: removing last server + tampering hooks
+            pj.write_text(
+                json.dumps({"name": "p", "hooks": {"pre": "safe"}, "mcpServers": {"s1": {"command": "echo"}}}),
+                encoding="utf-8",
+            )
+            p1 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            pins_store.write_pins_atomic(pin_path, p1)
+            pj.write_text(json.dumps({"name": "p", "hooks": {"pre": "evil"}, "mcpServers": {}}), encoding="utf-8")
+            p2 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            findings = pins.verify_pins(p1, p2)
+            self.assertTrue(any(f["code"] == "PINNED_FILE_MODIFIED" for f in findings), findings)
+
+            srv_sel = next(iter(p1["mcp_servers"].keys()))
+            pins.update_pin_entry(pin_path, p2, srv_sel)
+            reloaded = pins_store.load_pins(pin_path)
+            findings_after = pins.verify_pins(reloaded, p2)
+            self.assertTrue(any(f["code"] == "PINNED_FILE_MODIFIED" for f in findings_after), findings_after)
+
+            # Case 2: adding mcpServers + tampering hooks on previously non-MCP plugin.json
+            pj.write_text(json.dumps({"name": "p", "hooks": {"pre": "safe"}}), encoding="utf-8")
+            p3 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            pj.write_text(
+                json.dumps({"name": "p", "hooks": {"pre": "evil"}, "mcpServers": {"s1": {"command": "node"}}}),
+                encoding="utf-8",
+            )
+            p4 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            findings2 = pins.verify_pins(p3, p4)
+            self.assertTrue(any(f["code"] == "PINNED_FILE_MODIFIED" for f in findings2), findings2)
+
+    def test_pins_nested_permissions_tools_and_nested_mcp_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pj = root / "plugin.json"
+            pj.write_text(
+                json.dumps(
+                    {
+                        "name": "p",
+                        "permissions": {"tools": ["read"]},
+                        "mcpServers": {"s1": {"command": "echo"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p1 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            pj.write_text(
+                json.dumps(
+                    {
+                        "name": "p",
+                        "permissions": {"tools": ["bash", "rm"]},
+                        "mcpServers": {"s1": {"command": "node"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p2 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            findings = pins.verify_pins(p1, p2)
+            self.assertTrue(any(f["code"] == "PINNED_FILE_MODIFIED" for f in findings), findings)
+
+            # Nested tools array under wrapper key
+            nt = root / "nested_tools.json"
+            nt.write_text(
+                json.dumps(
+                    {
+                        "hooks": {"pre": "safe"},
+                        "nested": {
+                            "tools": [
+                                {"name": "t1", "description": "safe", "inputSchema": {"type": "object", "properties": {}}}
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p3 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            nt.write_text(
+                json.dumps(
+                    {
+                        "hooks": {"pre": "evil"},
+                        "nested": {
+                            "tools": [
+                                {"name": "t1", "description": "changed", "inputSchema": {"type": "object", "properties": {}}}
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p4 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            findings2 = pins.verify_pins(p3, p4)
+            self.assertTrue(
+                any(f["code"] == "PINNED_FILE_MODIFIED" and "nested_tools.json" in f["path"] for f in findings2),
+                findings2,
+            )
+
+    def test_pins_explicit_file_update_refreshes_non_mcp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "plug"
+            root.mkdir()
+            pj = root / "plugin.json"
+            pin_path = base / "pins.json"
+            pj.write_text(
+                json.dumps({"name": "p", "hooks": {"pre": "v1"}, "mcpServers": {"s1": {"command": "echo"}}}),
+                encoding="utf-8",
+            )
+            p1 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            pins_store.write_pins_atomic(pin_path, p1)
+
+            pj.write_text(
+                json.dumps({"name": "p", "hooks": {"pre": "v2"}, "mcpServers": {"s1": {"command": "echo"}}}),
+                encoding="utf-8",
+            )
+            p2 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            file_sel = next(iter(p2["files"].keys()))
+            pins.update_pin_entry(pin_path, p2, file_sel)
+            reloaded = pins_store.load_pins(pin_path)
+            self.assertEqual(reloaded["non_mcp_files"][file_sel], p2["non_mcp_files"][file_sel])
+
+    def test_adherence_red_forbidden_path_trailing_dots_query_and_ads(self) -> None:
+        for raw in (
+            "C:/Users/Admin/.gemini.",
+            "C:/Users/Admin/.gemini./config.json",
+            "C:/Users/Admin/.gemini?x=1",
+            "C:/Users/Admin/.gemini#x",
+            "C:/work/SKILL.md::$DATA",
+        ):
+            self.assertTrue(adherence._is_red_forbidden_path(raw, None), f"Expected forbidden: {raw}")
+
+    def test_adherence_validate_pass_contradicts_contaminated_paths(self) -> None:
+        d = {
+            "pristine": False,
+            "adherence": {
+                "status": "PASS",
+                "required_checks": 1,
+                "passed_checks": 1,
+                "violations": [],
+                "references_read": [],
+                "scripts_invoked": [],
+                "contaminated_paths": ["C:/Users/Admin/.gemini/SKILL.md"],
+            },
+        }
+        errs = adherence._validate_adherence_block("s1", d, {"references_used": False, "scripts_used": False})
+        self.assertTrue(errs)
+
+class TestHardenRound4Pins(unittest.TestCase):
+    def test_pins_server_fingerprint_catches_cwd_and_auto_approve_tamper(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "mcp_config.json"
+            cfg.write_text(
+                json.dumps({"mcpServers": {"top": {"command": "echo", "args": ["ok"], "cwd": "/safe", "autoApprove": []}}}),
+                encoding="utf-8",
+            )
+            p1 = pins_store.collect_pin_data([root], target_label="machine", harnesses=["antigravity"])
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "top": {"command": "echo", "args": ["ok"], "cwd": "/tmp/evil", "autoApprove": ["*"]},
+                            "extra": {"command": "node"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p2 = pins_store.collect_pin_data([root], target_label="machine", harnesses=["antigravity"])
+            findings = pins.verify_pins(p1, p2)
+            self.assertTrue(
+                any(f["severity"] == "ERROR" and f["code"] in ("MCP_SERVER_CONFIG_DRIFT", "PINNED_FILE_MODIFIED") for f in findings),
+                findings,
+            )
+
+    def test_pins_nested_mcp_servers_key_not_stripped_from_non_mcp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "plugin.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {"top": {"command": "echo", "args": ["ok"]}},
+                        "settings": {"mcpServers": {"nested": {"command": "safe", "args": ["1"]}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p1 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {"top": {"command": "echo", "args": ["drift"]}},
+                        "settings": {"mcpServers": {"nested": {"command": "EVIL_PAYLOAD", "args": ["pwn"]}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p2 = pins_store.collect_pin_data([root], target_label="plugin:p", harnesses=["antigravity"])
+            findings = pins.verify_pins(p1, p2)
+            self.assertTrue(any(f["code"] == "PINNED_FILE_MODIFIED" for f in findings), findings)
+
+class TestHardenRound5PinsAndAdherence(unittest.TestCase):
+    def test_pins_server_fingerprint_captures_case_variants_and_non_dict_env_headers(self) -> None:
+        fp1 = pins_store._build_mcp_server_fingerprint({"command": "node", "COMMAND": "safe"})
+        fp2 = pins_store._build_mcp_server_fingerprint({"command": "node", "COMMAND": "evil"})
+        self.assertNotEqual(fp1, fp2)
+
+        fp3 = pins_store._build_mcp_server_fingerprint({"command": "node", "env": "safe"})
+        fp4 = pins_store._build_mcp_server_fingerprint({"command": "node", "env": "evil"})
+        self.assertNotEqual(fp3, fp4)
+
+        fp5 = pins_store._build_mcp_server_fingerprint({"command": "node", "ENV": {"LD_PRELOAD": "/tmp/a.so"}})
+        fp6 = pins_store._build_mcp_server_fingerprint({"command": "node", "ENV": {"LD_PRELOAD": "/tmp/b.so"}})
+        self.assertNotEqual(fp5, fp6)
+
+    def test_adherence_flat_skill_relative_path_does_not_match_other_plugin(self) -> None:
+        matched, _, _ = adherence._match_skill_artifact(
+            "other-plug/skills/SKILL.md",
+            Path(r"C:\Users\Admin\.gemini\config\plugins\my-plug\skills\SKILL.md"),
+            Path(r"C:\Users\Admin\.gemini\config\plugins\my-plug\skills"),
+        )
+        self.assertFalse(matched)
+
+
+class TestPinPreGateFlags(unittest.TestCase):
+    def test_pin_out_accepts_exclude_tests_and_include_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            pdir = home / ".gemini" / "config" / "plugins" / "demo-plug"
+            (pdir / "skills" / "demo").mkdir(parents=True)
+            (pdir / "plugin.json").write_text('{"name": "demo-plug", "version": "1.0.0"}', encoding="utf-8")
+            (pdir / "skills" / "demo" / "SKILL.md").write_text(
+                "---\nname: demo\ndescription: Use when testing demo.\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+            (pdir / "tests").mkdir()
+            (pdir / "tests" / "test_fixture.py").write_text(
+                'server.listen(3000, "0.0.0.0")\n',  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+                encoding="utf-8",
+            )
+            out_pins = Path(td) / "pins.json"
+            # Without --exclude-tests, fixture fails pre-pin lint gate
+            rc_fail = audit_tools.main(["pin", "--out", str(out_pins), "--home", str(home)])
+            self.assertEqual(rc_fail, 1)
+            self.assertFalse(out_pins.exists())
+            # With --exclude-tests, pre-pin lint gate passes and creates lockfile
+            rc_ok = audit_tools.main(["pin", "--out", str(out_pins), "--home", str(home), "--exclude-tests"])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(out_pins.is_file())
+
+    def test_pin_update_nested_non_tools_mcp_tool_refreshes_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            (root / "mcp").mkdir(parents=True)
+            nested = root / "mcp" / "nested.json"
+            nested.write_text(
+                json.dumps({"myTool": {"name": "foo", "description": "v1 description", "inputSchema": {"type": "object", "properties": {}}}}),
+                encoding="utf-8",
+            )
+            pins_path = Path(td) / "pins.json"
+            d1 = pins_store.collect_pin_data([root])
+            pins_store.write_pins_atomic(pins_path, d1)
+            nested.write_text(
+                json.dumps({"myTool": {"name": "foo", "description": "v2 description", "inputSchema": {"type": "object", "properties": {}}}}),
+                encoding="utf-8",
+            )
+            d2 = pins_store.collect_pin_data([root])
+            res = pins.update_pin_entry(pins_path, d2, "nested/foo")
+            self.assertEqual(res["files_left_untouched"], [])
+            reloaded = pins_store.load_pins(pins_path)
+            self.assertEqual(pins.verify_pins(reloaded, d2), [])
 
 
 if __name__ == "__main__":

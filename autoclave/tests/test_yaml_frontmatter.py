@@ -31,6 +31,10 @@ from _helpers import (
     verify,
     yaml_frontmatter,
 )
+import os
+from lib import transcript
+import yaml_rewrite
+import time
 
 
 class TestYamlFrontmatter(unittest.TestCase):
@@ -458,6 +462,127 @@ class TestYamlFrontmatter(unittest.TestCase):
         for sample in ("[[[[[[[[{a: 1}]]]]]]]]", "[[[[[[[[{}]]]]]]]]"):
             errs = flow._validate_flow_sequence(sample)
             self.assertTrue(any("depth" in e.lower() for e in errs), (sample, errs))
+
+
+class TestHardenRound1YamlFrontmatter(unittest.TestCase):
+    def test_is_flow_quote_start_json_style_hash_on_previous_line(self) -> None:
+        s1 = '{"a":"b # x",\n"c":"d"}'
+        self.assertTrue(yaml_frontmatter.scalars._is_flow_quote_start(s1, s1.index('"c"')))
+        s2 = '  {"a":"b # x",\n  "c": 1}'
+        self.assertTrue(yaml_frontmatter.scalars._is_flow_quote_start(s2, s2.index('"c"')))
+        s3 = "{'a':'b # x',\n'c':'d'}"
+        self.assertTrue(yaml_frontmatter.scalars._is_flow_quote_start(s3, s3.index("'c'")))
+
+class TestHardenRound2YamlFrontmatter(unittest.TestCase):
+    def test_flow_mapping_json_complex_key_preserves_just_closed_q(self) -> None:
+        m, _, errs = yaml_frontmatter.parse_frontmatter_mapping('---\n{{"k":"a}: b"}: "val"}\n---\n')
+        self.assertEqual(errs, [])
+        self.assertEqual(m, {'{"k":"a}: b"}': "val"})
+
+    def test_is_flow_quote_start_plain_scalar_quote_before_colon(self) -> None:
+        self.assertFalse(yaml_frontmatter.scalars._is_flow_quote_start('{foo: bar":"qux}', 11))
+        m, _, errs = yaml_frontmatter.parse_frontmatter_mapping('---\nmeta:\n  {foo: bar":"qux}: 1\n---\n')
+        self.assertEqual(errs, [], (m, errs))
+
+    def test_unquoted_colon_before_newline_rejected(self) -> None:
+        for raw in (
+            "---\ntags: [a:\nb]\n---\n",
+            "---\nmeta: {a: b:\nc}\n---\n",
+            "---\n{a: b:\nc}\n---\n",
+            "---\ndescription: foo:\n\n  bar\n---\n",
+        ):
+            _, _, errs = yaml_frontmatter.parse_frontmatter_mapping(raw)
+            self.assertTrue(errs, f"Expected colon error for: {raw!r}")
+
+class TestHardenRound3YamlAndLib(unittest.TestCase):
+    def test_is_flow_quote_start_multiline_quoted_json_key(self) -> None:
+        fm = '{"a\nb":"c, d}", "description": "old"}'
+        self.assertTrue(yaml_frontmatter.scalars._is_flow_quote_start(fm, fm.index('"c')))
+        out = yaml_rewrite._rewrite_flow_mapping_description(fm, "new desc")
+        self.assertIsNotNone(out)
+
+    def test_transcript_function_parameters_and_flat_function_dict(self) -> None:
+        parsed = transcript.extract_single_tool_entry(
+            {"function": {"name": "read_file", "parameters": {"Path": "C:/a/SKILL.md"}}}
+        )
+        self.assertEqual(parsed, ("read_file", {"Path": "C:/a/SKILL.md"}))
+
+        calls1 = transcript.extract_tool_calls_from_record(
+            {"type": "tool_call", "function": {"name": "read_file", "arguments": {"Path": "C:/a/SKILL.md"}}}
+        )
+        self.assertEqual(calls1, [("read_file", {"Path": "C:/a/SKILL.md"})])
+
+        calls2 = transcript.extract_tool_calls_from_record(
+            {"type": "function_call", "function": {"name": "read_file", "params": {"Path": "C:/a/SKILL.md"}}}
+        )
+        self.assertEqual(calls2, [("read_file", {"Path": "C:/a/SKILL.md"})])
+
+class TestHardenRound4Yaml(unittest.TestCase):
+    def test_is_flow_quote_start_hash_inside_multiline_quoted_scalar(self) -> None:
+        self.assertFalse(yaml_frontmatter.scalars._is_flow_quote_start('{"a\n, # x"\n"c"}', 11))
+        self.assertFalse(yaml_frontmatter.scalars._is_flow_quote_start('{"a\n: # x"\n"c"}', 11))
+        self.assertFalse(yaml_frontmatter.scalars._is_flow_quote_start('{"a\n{ # x"\n"c"}', 11))
+        self.assertFalse(yaml_frontmatter.scalars._is_flow_quote_start('{"a\n  x"\n  # c\n  "b"}', 17))
+
+class TestHardenRound5YamlAndCoreLib(unittest.TestCase):
+    def test_multiline_flow_closing_quote_does_not_invert_state(self) -> None:
+        raw1 = '---\n{"a\n": "hello }\n---\n", "b": "real"}\n---\nbody\n'
+        m1, _, errs1 = yaml_frontmatter.parse_frontmatter_mapping(raw1)
+        self.assertEqual(errs1, [])
+        self.assertEqual(m1.get("b"), "real")
+
+        raw2 = '---\n{a: "x\n", "b }": "y",\n---\n"c": "z"}\n---\nbody\n'
+        m2, fm_len2, errs2 = yaml_frontmatter.parse_frontmatter_mapping(raw2)
+        self.assertEqual(errs2, [])
+        self.assertEqual(m2.get("b }"), "y")
+        self.assertGreater(fm_len2, 35)
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction repoint diff test")
+    def test_windows_junction_repoint_detected_in_diff_snapshots(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t1 = root / "target1"
+            t2 = root / "target2"
+            t1.mkdir()
+            t2.mkdir()
+            (t1 / "a.txt").write_text("v1", encoding="utf-8")
+            (t2 / "a.txt").write_text("EVIL", encoding="utf-8")
+            sdir = root / "my-skill"
+            sdir.mkdir()
+            junc = sdir / "ref_junc"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(t1)], check=True, capture_output=True)
+            snap1 = inventory.collect_hashes([sdir], target_label="skill:my-skill")
+            subprocess.run(["cmd", "/c", "rmdir", str(junc)], check=True, capture_output=True)
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(t2)], check=True, capture_output=True)
+            snap2 = inventory.collect_hashes([sdir], target_label="skill:my-skill")
+            diff = inventory._diff_snapshots(snap1, snap2)
+            self.assertEqual(diff["status"], "INTEGRITY_FAILED", diff)
+            self.assertTrue(diff["symlinks_changed"], diff)
+
+    def test_collect_hashes_does_not_follow_stray_skills_skills_junction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside_secret"
+            outside.mkdir()
+            (outside / "secret.txt").write_text("topsecret", encoding="utf-8")
+            skills_root = root / ".agents" / "skills"
+            nested = skills_root / "skills"
+            nested.mkdir(parents=True)
+            link_path = nested / "escape"
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(outside)], check=True, capture_output=True)
+            else:
+                os.symlink(outside, link_path, target_is_directory=True)
+            snap = inventory.collect_hashes([skills_root], target_label="machine")
+            self.assertFalse(any("secret.txt" in p for p in snap["files"]), snap["files"])
+
+    def test_transcript_blank_tool_key_does_not_fall_through_to_name(self) -> None:
+        self.assertEqual(transcript.extract_tool_calls_from_record({"type": "assistant", "tool": "   ", "name": "alice"}), [])
+        self.assertEqual(transcript.extract_tool_calls_from_record({"type": "message", "tool_name": "", "name": "bob"}), [])
+
+    def test_comment_only_flow_sequence_is_valid(self) -> None:
+        _, _, errs = yaml_frontmatter.parse_frontmatter_mapping("---\nitems: [\n  # just a comment\n]\n---\nbody\n")
+        self.assertEqual(errs, [])
 
 
 if __name__ == "__main__":

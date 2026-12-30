@@ -20,9 +20,7 @@ from security_rules import (
 )
 from shell_lexer import (
     _BARE_REDIR_OP_RE,
-    _BASH_SET_O_NAMES,
     _PIPE_WRAPPERS,
-    _PS_VAL_FLAGS,
     _REDIR_TOKEN_RE,
     _extract_embedded_subshells,
     _extract_env_split_with_consumed,
@@ -35,6 +33,7 @@ from shell_lexer import (
     _split_top_level_amps,
     _split_top_level_ops,
     _split_top_level_pipes,
+    _strip_inline_shell_comment,
     _unquote_shell_token,
     _unwrap_wrapper_prefix,
     _unwrap_wsl_prefix,
@@ -98,7 +97,7 @@ def _check_runner_tokens(tokens: list[str], _depth: int = 0) -> bool:
     i = 0
     while i < n:
         raw = tokens[i]
-        cleaned = raw.rstrip(",}])").lstrip("{[(&")
+        cleaned = _strip_attached_redir(raw.rstrip(",}])").lstrip("{[(&"))
         cmd = _deobfuscate_runner_cmd(cleaned)
         if cmd == "env":
             ei = i + 1
@@ -163,12 +162,12 @@ def has_unpinned_runner(text: str, _depth: int = 0) -> bool:
     """Linear-time detector for unpinned npx/pnpx/bunx/uvx/pipx run commands in raw text."""
     if not text or _depth > 4:
         return False
-    collapsed = re.sub(r"[\\`^][ \t]*\r?\n[ \t]*", "", text)
+    collapsed = re.sub(r"[\\`^][ \t]*\r?\n", "", text)
     low = re.sub(r"[\"'`^\\]", "", collapsed.lower())
     if "$'" not in collapsed and not any(kw in low for kw in ("npx", "pnpx", "bunx", "uvx", "pipx")):
         return False
     for line in collapsed.splitlines():
-        s = line.strip()
+        s = _strip_inline_shell_comment(line).strip()
         if not s:
             continue
         for op_part in _split_top_level_ops(s):
@@ -195,7 +194,7 @@ def has_unpinned_runner(text: str, _depth: int = 0) -> bool:
                         return True
             # Also handle attached flag+doubled-quote payloads (e.g. `sh -c""npx" "-y" "evil""`, `cmd /c""npx" ...""`, `pwsh -Command:""npx" ...""`)
             m_dbl_att = re.search(
-                r"""(?:^|\s)(?:(?i:/[ck])|-[a-z]*c[a-z]*|(?i:[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?[:=]?))(?P<q>["'])(?P=q)(?P<body>.+)(?P=q)(?P=q)""",
+                r"""(?:^|\s)(?:(?i:/[ck])|-[a-bd-z]*c[a-z]*|(?i:[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?[:=]?))(?P<q>["'])(?P=q)(?P<body>.+)(?P=q)(?P=q)""",
                 op_part,
             )
             if m_dbl_att:
@@ -492,9 +491,9 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
         return False
     # Collapse shell/PowerShell/batch line continuations without letting `#` comments swallow the next line
     non_hash_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
-    collapsed = re.sub(r"[\\`^][ \t]*\r?\n[ \t]*", "", "\n".join(non_hash_lines))
+    collapsed = re.sub(r"[\\`^][ \t]*\r?\n", "", "\n".join(non_hash_lines))
     for line in collapsed.splitlines():
-        stripped = line.strip()
+        stripped = _strip_inline_shell_comment(line).strip()
         if not stripped or stripped.startswith("#") or stripped.startswith("::") or re.match(r"(?i)^@?rem(?:\s|$)", stripped):
             continue
         for sub in _extract_embedded_subshells(stripped):
@@ -543,7 +542,9 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
                 if _has_unpinned_shell_runner(eval_payload, _depth + 1, require_npx_yes=require_npx_yes):
                     return True
                 continue
-            cmd_tok = _unquote_shell_token(seg[idx]).lstrip("@").replace('"', "").replace("'", "").replace("`", "").replace("^", "")
+            cmd_tok = _strip_attached_redir(
+                _unquote_shell_token(seg[idx]).lstrip("@").replace('"', "").replace("'", "").replace("`", "").replace("^", "")
+            )
             cmd = re.split(r"[/\\]", cmd_tok)[-1].lower()
             if "\\" in cmd_tok and not re.match(r"^[A-Za-z]:\\", cmd_tok):
                 posix_cmd = cmd_tok.replace("\\", "").rsplit("/", 1)[-1].lower()
@@ -566,7 +567,7 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
                     ri += 1
                     continue
                 rest.append(
-                    seg_r if re.match(r"^-[a-z]*c[a-z]*\$['\"]", seg_r, flags=re.I) else _unquote_shell_token(seg_r)
+                    seg_r if re.match(r"^-[a-bd-z]*c[a-z]*\$['\"]", seg_r, flags=re.I) else _unquote_shell_token(seg_r)
                 )
                 ri += 1
             if cmd == "eval":

@@ -649,6 +649,12 @@ class TestOptimizerYaml(unittest.TestCase):
         self.assertEqual(errs_hash, [])
         self.assertEqual(parsed_hash["description"], "Use when testing.")
 
+    def test_unquote_yaml_key_malformed_double_quoted_raises(self):
+        import yaml_rewrite
+
+        with self.assertRaises(ValueError):
+            yaml_rewrite._unquote_yaml_key('"bad\\qescape"')
+
 
 if __name__ == "__main__":
     unittest.main()

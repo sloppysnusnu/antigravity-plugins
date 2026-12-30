@@ -381,9 +381,21 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def _strip_ext_path_prefix(raw: str) -> str:
+    """Strip Windows extended-length device prefixes (`\\\\?\\`, `//?/`, `\\\\?\\UNC\\`)."""
+    m_unc = re.match(r"(?i)^[/\\]{2}[?.][/\\]unc[/\\](.*)$", raw)
+    if m_unc:
+        return "\\\\" + m_unc.group(1)
+    if re.match(r"^[/\\]{2}[?.][/\\]", raw):
+        return raw[4:]
+    return raw
+
+
 def _path_within(child: Path, parent: Path) -> bool:
     try:
-        Path(os.path.normpath(str(child))).relative_to(Path(os.path.normpath(str(parent))))
+        c = Path(os.path.normpath(_strip_ext_path_prefix(str(child))))
+        p = Path(os.path.normpath(_strip_ext_path_prefix(str(parent))))
+        c.relative_to(p)
         return True
     except ValueError:
         return False

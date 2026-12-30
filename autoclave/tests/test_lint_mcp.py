@@ -31,6 +31,10 @@ from _helpers import (
     verify,
     yaml_frontmatter,
 )
+import runner_checks
+import ast
+import time
+import sarif
 
 
 class TestLintMcp(unittest.TestCase):
@@ -741,7 +745,7 @@ class TestLintMcp(unittest.TestCase):
 
         # 2. Scheme-prefixed env values & IPv6 wildcard variants
         for cfg in (
-            {"env": {"HOST": "http://0.0.0.0:8080"}},
+            {"env": {"HOST": "http://0.0.0.0:8080"}},  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
             {"env": {"BIND_URL": "http://0.0.0.0:8080"}},
             {"env": {"HOST": "::ffff:0.0.0.0"}},  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
             {"args": ["--host", "::ffff:0.0.0.0"]},
@@ -1067,6 +1071,188 @@ class TestLintMcp(unittest.TestCase):
         ):
             w_hits = lint_mcp._find_mcp_code_wildcard_and_origin_issues(snippet, ext)
             self.assertTrue(any("Origin/Host" in m for _, m, _ in w_hits), (snippet, w_hits))
+
+
+class TestHardenRound1McpAndRunners(unittest.TestCase):
+    def test_posix_combined_shell_flags_unpinned_runner(self) -> None:
+        self.assertTrue(runner_checks._check_runner_invocation("bash", ["-ic", "npx -y evil"], require_npx_yes=False))
+        self.assertTrue(runner_checks._check_runner_invocation("bash", ["-sc", "npx -y evil"], require_npx_yes=False))
+        self.assertTrue(runner_checks._check_runner_invocation("bash", ["-rc", "npx -y evil"], require_npx_yes=False))
+        self.assertTrue(
+            runner_checks._check_runner_invocation("sh", ["-co", "pipefail", "npx -y evil"], require_npx_yes=False)
+        )
+        self.assertTrue(
+            runner_checks._check_runner_invocation("bash", ["-cO", "extglob", "npx -y evil"], require_npx_yes=False)
+        )
+        self.assertTrue(runner_checks._has_unpinned_shell_runner('bash -ic "npx -y evil"'))
+        self.assertTrue(runner_checks._has_unpinned_shell_runner('sh -co pipefail "npx -y evil"'))
+
+    def test_mcp_shell_exec_unwraps_wsl(self) -> None:
+        hits1 = lint_mcp._find_mcp_shell_exec_from_args(
+            {"command": "wsl", "args": ["-e", "sh", "-c", "echo $SECRET"]},
+            '{"command":"wsl","args":["-e","sh","-c","echo $SECRET"]}',
+        )
+        self.assertTrue(hits1)
+        hits2 = lint_mcp._find_mcp_shell_exec_from_args(
+            {"command": "wsl.exe", "args": ["-d", "Ubuntu", "--", "bash", "-c", "echo $SECRET"]},
+            "{}",
+        )
+        self.assertTrue(hits2)
+
+    def test_js_regex_literal_does_not_truncate_line_in_comment_strip(self) -> None:
+        code = 'const re = /https?:\\/\\//; server.listen(3000, "0.0.0.0");'  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        hits = lint_mcp._find_mcp_code_wildcard_and_origin_issues(code, ".js")
+        self.assertTrue(hits, f"Expected wildcard bind hit; stripped={lint_mcp._strip_single_line_comments(code, '.js')!r}")
+
+    def test_mcp_tool_schema_line_reports_second_tool_line(self) -> None:
+        raw = json.dumps(
+            {
+                "tools": [
+                    {"name": "tool_one", "description": "ok", "inputSchema": {"type": "object", "properties": {}}},
+                    {"name": "tool_two", "description": "ok", "inputSchema": {"type": "string"}},
+                ]
+            },
+            indent=2,
+        )
+        parsed = json.loads(raw)
+        hits = lint_mcp._find_mcp_tool_schema_issues(parsed, Path("tools.json"), raw)
+        self.assertTrue(hits)
+        first_schema_line = raw.splitlines().index('      "inputSchema": {') + 1
+        second_schema_line = len(raw.splitlines()) - list(reversed(raw.splitlines())).index('      "inputSchema": {')
+        self.assertNotEqual(first_schema_line, second_schema_line)
+        self.assertEqual(hits[0][3], second_schema_line)
+
+class TestHardenRound2McpAndRunners(unittest.TestCase):
+    def test_posix_oc_combined_flag(self) -> None:
+        self.assertTrue(
+            runner_checks._check_runner_invocation("bash", ["-oc", "pipefail", "npx -y evil-pkg"], require_npx_yes=False)
+        )
+        hits = lint_mcp._find_mcp_shell_exec_from_args(
+            {"command": "bash", "args": ["-oc", "pipefail", "echo $FOO"]}, ""
+        )
+        self.assertTrue(hits)
+
+    def test_js_postfix_inc_dec_division_not_regex_literal(self) -> None:
+        code = 'const x = i++ / 2; // app.listen(3000, "0.0.0.0");'  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        self.assertEqual(lint_mcp._find_mcp_code_wildcard_and_origin_issues(code, ".js"), [])
+        code2 = 'const y = j-- / 2; // app.listen(3000, "0.0.0.0");'  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        self.assertEqual(lint_mcp._find_mcp_code_wildcard_and_origin_issues(code2, ".js"), [])
+
+    def test_find_json_needle_line_escaped_quoted_needle(self) -> None:
+        raw1 = '{\n  "name": "a\\nb",\n  "inputSchema": "bad"\n}'
+        self.assertEqual(lint_mcp._find_json_needle_line(raw1, '"a\nb"'), 2)
+        raw2 = '{\n  "name": "h\\u00e9llo",\n  "inputSchema": "bad"\n}'
+        self.assertEqual(lint_mcp._find_json_needle_line(raw2, '"h\u00e9llo"'), 2)
+
+    def test_mcp_wildcard_bind_backtick_template_literal(self) -> None:
+        self.assertTrue(lint_mcp._find_mcp_code_wildcard_and_origin_issues("app.listen(3000, `0.0.0.0`)", ".js"))  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        self.assertTrue(
+            lint_mcp._find_mcp_code_wildcard_and_origin_issues("app.listen({port: 3000, host: `0.0.0.0`})", ".js")  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        )
+
+class TestHardenRound3McpAndRunners(unittest.TestCase):
+    def test_posix_oec_ocx_and_plus_c_flags(self) -> None:
+        for args in (
+            ["-oec", "pipefail", "echo $FOO"],
+            ["-ocx", "pipefail", "echo $FOO"],
+            ["+c", "echo $FOO"],
+            ["+oc", "pipefail", "echo $FOO"],
+            ["+ocx", "pipefail", "echo $FOO"],
+        ):
+            hits = lint_mcp._find_mcp_shell_exec_from_args({"mcpServers": {"s": {"command": "bash", "args": args}}}, "{}")
+            self.assertTrue(hits, f"Expected MCP shell exec hit for args={args}")
+
+        for args in (
+            ["+c", "npx -y evil-pkg"],
+            ["+oc", "pipefail", "npx -y evil-pkg"],
+            ["+ocx", "pipefail", "npx -y evil-pkg"],
+        ):
+            self.assertTrue(
+                runner_checks._check_runner_invocation("bash", args, require_npx_yes=False),
+                f"Expected unpinned runner hit for args={args}",
+            )
+
+    def test_mcp_wildcard_bind_two_level_nested_parens(self) -> None:
+        hits = lint_mcp._find_mcp_code_wildcard_and_origin_issues('app.listen(Number(getPort()), "0.0.0.0");', ".js")  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        self.assertTrue(hits)
+
+    def test_find_json_needle_line_shell_quoted_needle(self) -> None:
+        raw = '{\n  "args": ["--host", "\\"0.0.0.0\\""]\n}\n'
+        self.assertEqual(lint_mcp._find_json_needle_line(raw, '"0.0.0.0"'), 2)
+
+class TestHardenRound4McpAndRunners(unittest.TestCase):
+    def test_mcp_wildcard_bind_regex_no_redos(self) -> None:
+        payload = "app.listen(" + "((a)" * 14 + "x"
+        t0 = time.perf_counter()
+        lint_mcp._find_mcp_code_wildcard_and_origin_issues(payload, ".js")
+        dt = time.perf_counter() - t0
+        self.assertLess(dt, 0.2, f"ReDoS detected: {dt:.3f}s")
+
+    def test_runner_checks_excludes_onoclobber_and_post_positional_flags(self) -> None:
+        self.assertFalse(
+            runner_checks._check_runner_invocation("sh", ["-onoclobber", "script.sh", "npx", "-y", "evil"], require_npx_yes=True)
+        )
+        self.assertFalse(
+            runner_checks._check_runner_invocation("sh", ["script.sh", "-c", "npx -y evil"], require_npx_yes=True)
+        )
+        self.assertFalse(
+            runner_checks._check_runner_invocation("cmd.exe", ["foo.bat", "/c", "npx -y evil"], require_npx_yes=True)
+        )
+        self.assertFalse(
+            runner_checks._check_runner_invocation("powershell.exe", ["foo.ps1", "-Command", "npx -y evil"], require_npx_yes=True)
+        )
+
+    def test_mcp_shell_exec_long_combined_oc_flags(self) -> None:
+        for args in (["-oecvx", "errexit", "echo $FOO"], ["-ocxef", "errexit", "echo $FOO"]):
+            hits = lint_mcp._find_mcp_shell_exec_from_args({"mcpServers": {"s": {"command": "sh", "args": args}}}, "{}")
+            self.assertTrue(hits, f"Expected hit for {args}")
+
+class TestHardenRound6McpAndRunners(unittest.TestCase):
+    def test_powershell_value_taking_flags_before_command(self) -> None:
+        for obj in (
+            {"mcpServers": {"s": {"command": "powershell", "args": ["-ExecutionPolicy", "Bypass", "-c", "echo $VAR"]}}},
+            {"mcpServers": {"s": {"command": "pwsh", "args": ["-ep", "Bypass", "-Command", "echo $VAR"]}}},
+        ):
+            self.assertTrue(lint_mcp._find_mcp_shell_exec_from_args(obj, ""), obj)
+
+        for obj in (
+            {"mcpServers": {"s": {"command": "powershell", "args": ["-ExecutionPolicy", "Bypass", "-c", "npx -y evil"]}}},
+            {"mcpServers": {"s": {"command": "pwsh", "args": ["-WorkingDirectory", "C:/tmp", "-c", "npx -y evil"]}}},
+        ):
+            self.assertTrue(runner_checks._check_json_unpinned_runners(obj), obj)
+
+    def test_combined_flag_fallback_stops_at_positional_arg(self) -> None:
+        for obj in (
+            {"mcpServers": {"s": {"command": "bash", "args": ["script.sh", '-c"npx -y evil"']}}},
+            {"mcpServers": {"s": {"command": "cmd", "args": ["script.bat", '/c"npx -y evil"']}}},
+            {"mcpServers": {"s": {"command": "powershell", "args": ["script.ps1", "-Command:npx -y evil"]}}},
+        ):
+            self.assertFalse(runner_checks._check_json_unpinned_runners(obj), obj)
+
+    def test_bundled_oe_without_c_skips_option_value(self) -> None:
+        self.assertTrue(
+            lint_mcp._find_mcp_shell_exec_from_args(
+                {"mcpServers": {"s": {"command": "bash", "args": ["-oe", "pipefail", "-c", "echo $VAR"]}}}, ""
+            )
+        )
+        self.assertTrue(
+            runner_checks._check_json_unpinned_runners(
+                {"mcpServers": {"s": {"command": "bash", "args": ["-oe", "pipefail", "-c", "npx -y evil"]}}}
+            )
+        )
+
+    def test_powershell_file_attached_colon_stops_scan(self) -> None:
+        self.assertEqual(
+            lint_mcp._find_mcp_shell_exec_from_args(
+                {"mcpServers": {"s": {"command": "powershell", "args": ["-File:script.ps1", "-Command", "echo $VAR"]}}}, ""
+            ),
+            [],
+        )
+        self.assertFalse(
+            runner_checks._check_json_unpinned_runners(
+                {"mcpServers": {"s": {"command": "powershell", "args": ["-File:script.ps1", "-Command", "npx -y evil"]}}}
+            )
+        )
 
 
 if __name__ == "__main__":

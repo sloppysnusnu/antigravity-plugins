@@ -24,6 +24,8 @@ from _helpers import (
     scoring,
     yaml_rewrite,
 )
+import typing
+from lib import yaml_frontmatter
 
 
 class TestOptimizerScoring(unittest.TestCase):
@@ -1384,6 +1386,250 @@ class TestOptimizerScoring(unittest.TestCase):
         res = optimizer_tools.desc_hygiene.check_description_drift("It may or may not write files.", "It writes files.")
         self.assertEqual(res["check_warnings"], [])
         self.assertEqual(optimizer_tools.desc_hygiene._opposites_of("Do not may or may not allow X."), {1: {0}})
+
+
+class TestHardenRound1Optimizer(unittest.TestCase):
+    def test_score_batch_unhashable_query_id_raises_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            scoring.score_batch(
+                "single",
+                ["a"],
+                [{"id": "q1", "should_trigger": True}],
+                [{"query_id": ["bad"], "rep": 1, "status": "OK", "routed_to": "a"}],
+            )
+
+    def test_evaluate_holdout_gate_bounds_numerators_against_denominators(self) -> None:
+        base = {
+            "mode": "single",
+            "query_passed": 1,
+            "query_total": 2,
+            "run_correct": 1,
+            "run_total": 2,
+            "fp_count": 0,
+            "run_fp_count": 0,
+            "total_desc_len": 100,
+        }
+        res_qp = scoring.evaluate_holdout_gate(base, dict(base, query_passed=99))
+        self.assertFalse(res_qp["accepted"])
+        res_rc = scoring.evaluate_holdout_gate(base, dict(base, run_correct=99))
+        self.assertFalse(res_rc["accepted"])
+
+    def test_resolve_owned_targets_rejects_empty_skill_spec(self) -> None:
+        cat = [{"slug": "", "name": "", "ownership": "OWNED", "path": "/tmp/SKILL.md"}]
+        with self.assertRaises(ValueError):
+            catalog.resolve_owned_targets("skill:", {"skills": cat}, cat)
+
+    def test_yaml_rewrite_multiline_flow_collection_description(self) -> None:
+        for fm in (
+            '---\nname: foo\ndescription: {\n  a: 1,\n  b: 2\n}\ntags: bar\n---\nbody\n',
+            '---\nname: foo\ndescription: [\n  "a",\n  "b"\n]\ntags: bar\n---\nbody\n',
+            '---\nname: foo\ndescription:\n  [a,\nb]\n---\nbody\n',
+        ):
+            out = yaml_rewrite.replace_frontmatter_description(fm, "Updated desc.")
+            parsed, _, errs = yaml_frontmatter.parse_frontmatter_mapping(out)
+            self.assertEqual(errs, [])
+            self.assertEqual(parsed.get("description"), "Updated desc.")
+
+    def test_yaml_rewrite_yaml_escaped_description_key(self) -> None:
+        for fm in (
+            '---\n{name: foo, "\\x64escription": "old"}\n---\nbody\n',
+            '---\nname: foo\n"\\x64escription": old\n---\nbody\n',
+        ):
+            out = yaml_rewrite.replace_frontmatter_description(fm, "Updated desc.")
+            parsed, _, errs = yaml_frontmatter.parse_frontmatter_mapping(out)
+            self.assertEqual(errs, [])
+            self.assertEqual(parsed.get("description"), "Updated desc.")
+
+    def test_apply_description_and_lint_rolls_back_on_non_dict_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            sdir = home / ".agents" / "skills" / "myskill"
+            sdir.mkdir(parents=True)
+            skill_md = sdir / "SKILL.md"
+            orig = "---\nname: myskill\ndescription: Old description.\n---\n\nBody.\n"
+            skill_md.write_text(orig, encoding="utf-8")
+            out_dir = home / "out"
+            call_count = {"n": 0}
+
+            def fake_run(cmd, **kwargs):
+                call_count["n"] += 1
+                out_idx = cmd.index("--out") + 1
+                out_file = Path(cmd[out_idx])
+                if call_count["n"] == 1:
+                    payload = {"error_count": 0, "warning_count": 0, "findings": []}
+                else:
+                    payload = {"error_count": 0, "warning_count": 0, "findings": ["not-a-dict"]}
+                out_file.write_text(json.dumps(payload), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(yaml_rewrite.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(RuntimeError):
+                    yaml_rewrite.apply_description_and_lint(
+                        skill_path=skill_md,
+                        slug="myskill",
+                        new_desc="New description.",
+                        out_dir=out_dir,
+                        home=home,
+                    )
+            self.assertEqual(skill_md.read_text(encoding="utf-8"), orig)
+
+class TestHardenRound2Optimizer(unittest.TestCase):
+    def test_build_rewriter_brief_negative_routed_to_unrelated_not_miss(self) -> None:
+        bundle = {
+            "mode": "single",
+            "targets": [{"slug": "my-skill", "name": "my-skill", "baseline_description": "Use for foo."}],
+            "queries": [
+                {"id": "q_neg", "split": "train", "prompt": "do unrelated bar", "expected": "NONE", "should_trigger": False}
+            ],
+        }
+        attempts = [
+            {
+                "id": "a1",
+                "results": [{"query_id": "q_neg", "routed_to": "unrelated-skill", "status": "OK"}],
+            }
+        ]
+        brief = optimizer_tools.build_rewriter_brief(bundle, attempts, {"competitors": []})
+        self.assertEqual(brief["attempts"][0]["misses"], [])
+
+    def test_select_train_finalist_bounds_numerators(self) -> None:
+        good = {
+            "id": "good",
+            "query_passed": 10,
+            "query_total": 10,
+            "fp_count": 0,
+            "run_fp_count": 0,
+            "run_total": 10,
+            "total_desc_len": 50,
+        }
+        corrupt = dict(good, id="corrupt", query_passed=999)
+        with self.assertRaises(ValueError):
+            scoring.select_train_finalist([good, corrupt])
+        corrupt_fp = dict(good, id="corrupt_fp", fp_count=11)
+        with self.assertRaises(ValueError):
+            scoring.select_train_finalist([good, corrupt_fp])
+
+    def test_evaluate_holdout_gate_bounds_fp_counts(self) -> None:
+        base = {
+            "mode": "single",
+            "query_passed": 10,
+            "query_total": 10,
+            "run_correct": 10,
+            "run_total": 10,
+            "fp_count": 99,
+            "run_fp_count": 99,
+            "total_desc_len": 100,
+        }
+        fin = dict(base, fp_count=0, run_fp_count=0)
+        res = scoring.evaluate_holdout_gate(base, fin)
+        self.assertFalse(res["accepted"])
+
+    def test_yaml_rewrite_multiline_flow_colon_across_newline(self) -> None:
+        fm1 = '---\nname: foo\ndescription: {"key"\n  :"value } fake close"\n}\ntags: bar\n---\nbody\n'
+        out1 = yaml_rewrite.replace_frontmatter_description(fm1, "Use when updated.")
+        m1, _, errs1 = yaml_frontmatter.parse_frontmatter_mapping(out1)
+        self.assertEqual(errs1, [])
+        self.assertEqual(m1.get("description"), "Use when updated.")
+
+        fm2 = '---\nname: foo\nmeta: {"key"\n  :"value }\ndescription: fake\n"}\ndescription: real\n---\nbody\n'
+        out2 = yaml_rewrite.replace_frontmatter_description(fm2, "Use when updated.")
+        m2, _, errs2 = yaml_frontmatter.parse_frontmatter_mapping(out2)
+        self.assertEqual(errs2, [])
+        self.assertEqual(m2.get("description"), "Use when updated.")
+
+class TestHardenRound3Optimizer(unittest.TestCase):
+    def test_evaluate_holdout_gate_missing_numerator_no_key_error(self) -> None:
+        d = {"error_count": 0, "fp_count": 0, "run_fp_count": 0, "query_total": 10, "run_total": 30, "total_desc_len": 100}
+        res = scoring.evaluate_holdout_gate(d, d)
+        self.assertFalse(res["accepted"])
+
+    def test_mutual_exclusivity_sum_bounds(self) -> None:
+        base = {
+            "mode": "single",
+            "fp_count": 5,
+            "query_passed": 8,
+            "query_total": 10,
+            "run_fp_count": 15,
+            "run_correct": 20,
+            "run_total": 30,
+            "total_desc_len": 100,
+        }
+        res = scoring.evaluate_holdout_gate(base, dict(base, query_passed=9))
+        self.assertFalse(res["accepted"])
+        with self.assertRaises(ValueError):
+            scoring.select_train_finalist([dict(base, id="c1")])
+
+    def test_optimizer_tools_get_type_hints_no_name_error(self) -> None:
+        hints = typing.get_type_hints(optimizer_tools.build_rewriter_brief)
+        self.assertIn("eval_data", hints)
+
+    def test_desc_hygiene_double_neg_contractions_and_prefix_modals(self) -> None:
+        self.assertEqual(desc_hygiene._modals_of("It won't be forbidden to run."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("It mustn't be forbidden to run."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("It cannot be prohibited."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("It can't be prohibited."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("It must not be forbidden to run."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("It should not be forbidden."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("It shouldn't be forbidden."), {"permitted"})
+
+class TestHardenRound4DescHygiene(unittest.TestCase):
+    def test_double_neg_hasnt_havent_hadnt_and_never_not_ever_and_idiom(self) -> None:
+        self.assertEqual(desc_hygiene._modals_of("This tool hasn't been forbidden."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("This tool haven't been forbidden."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("This tool hadn't been forbidden."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("It hasn't ever been forbidden."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("This tool is never not ever allowed."), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("This tool may or may not be forbidden."), set())
+        self.assertEqual(desc_hygiene._modals_of("This tool may or may not be prohibited."), set())
+
+class TestHardenRound5DescHygiene(unittest.TestCase):
+    def test_mustnt_have_to_and_not_been_allowed_and_may_or_may_not_have_to(self) -> None:
+        self.assertEqual(desc_hygiene._modals_of("You mustn't have to restart."), {"discouraged"})
+        self.assertEqual(desc_hygiene._modals_of("You mustn't need to restart."), {"discouraged"})
+        self.assertEqual(desc_hygiene._modals_of("Not been allowed to run."), {"forbidden"})
+        self.assertEqual(desc_hygiene._modals_of("Never been allowed to run."), {"forbidden"})
+        self.assertEqual(desc_hygiene._modals_of("You may or may not have to restart."), set())
+        self.assertEqual(desc_hygiene._modals_of("You may or may not need to restart."), set())
+        self.assertEqual(desc_hygiene._modals_of("Mustn't have been required to run."), {"discouraged"})
+
+    def test_opposites_of_double_negation_parity(self) -> None:
+        drift1 = desc_hygiene.check_description_drift("This is allowed.", "This is never not allowed.")
+        self.assertFalse(any(w["code"] == "OPPOSITE_WORD" for w in drift1["check_warnings"]), drift1)
+        drift2 = desc_hygiene.check_description_drift("This is not allowed.", "This is never not allowed.")
+        self.assertTrue(any(w["code"] == "OPPOSITE_WORD" for w in drift2["check_warnings"]), drift2)
+
+class TestHardenRound6Optimizer(unittest.TestCase):
+    def test_strip_negative_clauses_multiline(self) -> None:
+        out1 = catalog.strip_negative_clauses("Use for foo. Not for bar\nbaz qux.")
+        self.assertIn("Use for foo", out1)
+        self.assertNotIn("bar", out1)
+        self.assertNotIn("baz", out1)
+        out2 = catalog.strip_negative_clauses("Use for foo\nnot for bar\nbaz.")
+        self.assertIn("Use for foo", out2)
+        self.assertNotIn("bar", out2)
+        self.assertNotIn("baz", out2)
+
+    def test_desc_hygiene_have_been_and_ever_have_to(self) -> None:
+        self.assertEqual(desc_hygiene._modals_of("must not have been forbidden to run"), {"permitted"})
+        self.assertEqual(desc_hygiene._modals_of("should not ever have to wait"), {"discouraged"})
+        self.assertEqual(desc_hygiene._modals_of("don't ever have to wait"), {"discouraged"})
+        self.assertEqual(desc_hygiene._modals_of("never ever have to wait"), {"discouraged"})
+        self.assertEqual(desc_hygiene._modals_of("need not ever have to wait"), {"discouraged"})
+        self.assertEqual(desc_hygiene._modals_of("may or may not have been required to run"), set())
+        self.assertEqual(desc_hygiene._modals_of("may or may not have been allowed to run"), set())
+        self.assertEqual(desc_hygiene._modals_of("must not have been allowed to run"), {"forbidden"})
+
+
+class TestRewriterBriefPerQueryRejection(unittest.TestCase):
+    def test_build_rewriter_brief_rejects_raw_score_per_query_without_misses(self) -> None:
+        eval_data = {
+            "mode": "single",
+            "targets": [{"slug": "demo", "name": "demo", "baseline_description": "Use when demo."}],
+            "queries": [{"id": "q1", "split": "train", "expected": "demo", "prompt": "run demo"}],
+        }
+        raw_score_attempt = [{"id": "iter-0", "query_passed": 0, "per_query": [{"query_id": "q1", "passed": False}]}]
+        with self.assertRaises(ValueError) as ctx:
+            optimizer_tools.build_rewriter_brief(eval_data, raw_score_attempt, [])
+        self.assertIn("per_query", str(ctx.exception))
 
 
 if __name__ == "__main__":

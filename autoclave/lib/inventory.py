@@ -18,7 +18,8 @@ sys.dont_write_bytecode = True
 from .constants import (
     SKIP_DIRS,
     SKILL_COMPANION_DIRS,
-    _norm_resolved_path,
+    SUPPORTED_HARNESSES,
+    _strip_ext_path_prefix,
     get_candidate_roots,
     is_link_or_junction,
     parse_harnesses,
@@ -114,10 +115,18 @@ def _scan_skills_root(
         and top_skill_md.is_file()
     )
     if has_top_level:
-        raw = top_skill_md.read_text(encoding="utf-8-sig", errors="replace")
+        try:
+            raw = top_skill_md.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError as exc:
+            print(f"WARN: failed to read {top_skill_md}: {exc}", file=sys.stderr)
+            raw = None
+    else:
+        raw = None
+    if has_top_level and raw is not None:
         fm_name, fm_desc, fm_len = parse_frontmatter(raw)
         body_text = raw[fm_len:]
-        slug = make_slug(fm_name or plugin_name, plugin_name)
+        raw_slug_base = (fm_name or plugin_name).replace("/", "-").replace("\\", "-").strip() or plugin_name
+        slug = make_slug(raw_slug_base, plugin_name)
         skills.append(
             {
                 "slug": slug,
@@ -179,7 +188,11 @@ def _scan_skills_root(
             continue
         seen_skill_dirs.add(dir_key)
         skill_md = item / "SKILL.md"
-        raw = resolved_skill_md.read_text(encoding="utf-8-sig", errors="replace")
+        try:
+            raw = resolved_skill_md.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError as exc:
+            print(f"WARN: failed to read {resolved_skill_md}: {exc}", file=sys.stderr)
+            continue
         fm_name, fm_desc, fm_len = parse_frontmatter(raw)
         body_text = raw[fm_len:]
         slug = make_slug(item.name, plugin_name)
@@ -255,7 +268,7 @@ def _scan_plugins_root(
         if isinstance(p_cfg.get("enabled"), bool):
             enabled = p_cfg["enabled"]
         else:
-            enabled = not bool(pmeta.get("disabled", False))
+            enabled = not (pmeta.get("disabled") is True)
 
         if "installedFrom" in p_cfg:
             ownership = "MARKETPLACE"
@@ -290,7 +303,11 @@ def _scan_plugins_root(
             ):
                 if is_link_or_junction(rf) or not rf.is_file():
                     continue
-                raw = rf.read_text(encoding="utf-8-sig", errors="replace")
+                try:
+                    raw = rf.read_text(encoding="utf-8-sig", errors="replace")
+                except OSError as exc:
+                    print(f"WARN: failed to read {rf}: {exc}", file=sys.stderr)
+                    continue
                 m = text_metrics(raw, token_mode=token_mode)
                 rf_map, _, _ = parse_frontmatter_mapping(raw)
                 is_always_on = (
@@ -343,7 +360,11 @@ def _scan_rules_dir(
     ):
         if is_link_or_junction(rf) or not rf.is_file():
             continue
-        raw = rf.read_text(encoding="utf-8-sig", errors="replace")
+        try:
+            raw = rf.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError as exc:
+            print(f"WARN: failed to read {rf}: {exc}", file=sys.stderr)
+            continue
         m = text_metrics(raw, token_mode=token_mode)
         rf_map, _, _ = parse_frontmatter_mapping(raw)
         is_always_on = (
@@ -374,7 +395,11 @@ def _scan_always_on_files(
 ) -> None:
     for key in keys:
         if key in roots and roots[key].is_file() and not is_link_or_junction(roots[key]):
-            raw = roots[key].read_text(encoding="utf-8-sig", errors="replace")
+            try:
+                raw = roots[key].read_text(encoding="utf-8-sig", errors="replace")
+            except OSError as exc:
+                print(f"WARN: failed to read {roots[key]}: {exc}", file=sys.stderr)
+                continue
             m = text_metrics(raw, token_mode=token_mode)
             budget_entries.append(
                 {
@@ -398,15 +423,19 @@ def _scan_mcp_json_file(
 ) -> None:
     if not mcp_path.is_file() or is_link_or_junction(mcp_path):
         return
-    raw = mcp_path.read_text(encoding="utf-8-sig", errors="replace")
+    try:
+        raw = mcp_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        print(f"WARN: failed to read {mcp_path}: {exc}", file=sys.stderr)
+        return
     metrics = text_metrics(raw, token_mode=token_mode)
-    tool_count = 0
+    server_count = 0
     try:
         parsed_mcp = json.loads(raw)
         if isinstance(parsed_mcp, dict) and isinstance(parsed_mcp.get("mcpServers"), dict):
-            tool_count = len(parsed_mcp["mcpServers"])
-    except Exception:
-        tool_count = 0
+            server_count = len(parsed_mcp["mcpServers"])
+    except json.JSONDecodeError as exc:
+        print(f"WARN: malformed MCP config JSON {mcp_path}: {exc}", file=sys.stderr)
     budget_entries.append(
         {
             "slug": slug,
@@ -414,7 +443,7 @@ def _scan_mcp_json_file(
             "ownership": "OWNED",
             "enabled": True,
             "harness": harness,
-            "tool_count": tool_count,
+            "server_count": server_count,
             "frontmatter": metrics,
             "body": metrics,
         }
@@ -451,11 +480,18 @@ def _scan_agy_mcp_dir(
         for tf in sorted(sdir.glob("*.json"), key=lambda p: p.name.lower()):
             if is_link_or_junction(tf) or not tf.is_file():
                 continue
-            parts.append(tf.read_text(encoding="utf-8-sig", errors="replace"))
+            try:
+                parts.append(tf.read_text(encoding="utf-8-sig", errors="replace"))
+            except OSError as exc:
+                print(f"WARN: failed to read {tf}: {exc}", file=sys.stderr)
+                continue
             tool_count += 1
         inst = sdir / "instructions.md"
         if inst.is_file() and not is_link_or_junction(inst):
-            parts.append(inst.read_text(encoding="utf-8-sig", errors="replace"))
+            try:
+                parts.append(inst.read_text(encoding="utf-8-sig", errors="replace"))
+            except OSError as exc:
+                print(f"WARN: failed to read {inst}: {exc}", file=sys.stderr)
         combined = "\n".join(parts)
         metrics = text_metrics(combined, token_mode=token_mode)
         budget_entries.append(
@@ -550,7 +586,7 @@ def scan_inventory(
         orphaned_keys = []
 
     _scan_always_on_files(roots, ("gemini_md", "agents_md"), "antigravity", budget_entries, token_mode)
-    for key, prefix in (("config_rules", "rule"), ("agents_rules", "rule"), ("ws_agents_rules", "rule--ws")):
+    for key, prefix in (("config_rules", "rule--config"), ("agents_rules", "rule--agents"), ("ws_agents_rules", "rule--ws")):
         if key in roots:
             _scan_rules_dir(roots[key], prefix, "antigravity", budget_entries, token_mode, extensions=(".md",))
     if "agy_mcp_dir" in roots:
@@ -637,19 +673,63 @@ def resolve_target(inv: dict[str, Any], target_spec: str) -> dict[str, Any]:
     if not isinstance(plugins_list, list) or not isinstance(skills_list, list):
         raise ValueError("Malformed inventory.json: missing 'plugins' or 'skills' list")
     if kind == "plugin":
-        matches = [p for p in plugins_list if isinstance(p, dict) and p.get("name") == ident]
+        harness_qual: str | None = None
+        plugin_ident = ident
+        if ":" in ident:
+            h_part, p_part = ident.split(":", 1)
+            h_part = h_part.strip().lower()
+            p_part = p_part.strip()
+            if h_part not in SUPPORTED_HARNESSES or not p_part:
+                raise ValueError(
+                    f"Invalid harness-qualified plugin target {target_spec!r}: expected 'plugin:<harness>:<name>' "
+                    f"with harness in {list(SUPPORTED_HARNESSES)}"
+                )
+            harness_qual = h_part
+            plugin_ident = p_part
+        matches = [
+            p
+            for p in plugins_list
+            if isinstance(p, dict)
+            and p.get("name") == plugin_ident
+            and (harness_qual is None or p.get("harness") == harness_qual)
+        ]
         if not matches:
-            avail = [p["name"] for p in plugins_list if isinstance(p, dict) and "name" in p]
+            avail = [
+                f"{p['harness']}:{p['name']}" if isinstance(p.get("harness"), str) and p.get("harness") else p["name"]
+                for p in plugins_list
+                if isinstance(p, dict) and "name" in p
+            ]
             raise LookupError(f"Plugin {ident!r} not found. Available: {avail}")
         if len(matches) > 1:
-            raise LookupError(f"Ambiguous plugin {ident!r}: duplicate entries in inventory")
+            choices = [
+                f"plugin:{p.get('harness', 'unknown')}:{p['name']}"
+                for p in matches
+            ]
+            if len(set(choices)) < len(choices):
+                paths = [str(p.get("path", "<unknown>")) for p in matches]
+                raise LookupError(
+                    f"Ambiguous plugin {ident!r}: duplicate installations within the same harness at {paths}. "
+                    "Remove or rename one installation, or target an individual skill."
+                )
+            raise LookupError(
+                f"Ambiguous plugin {ident!r}: duplicate entries across harnesses. "
+                f"Disambiguate with one of: {choices}"
+            )
         plugin = matches[0]
         if not isinstance(plugin.get("path"), str) or not plugin["path"].strip():
             raise ValueError(f"Malformed inventory.json: plugin {ident!r} missing 'path'")
-        pskills = [s for s in skills_list if isinstance(s, dict) and s.get("plugin") == plugin["name"]]
+        p_harness = plugin.get("harness")
+        pskills = [
+            s
+            for s in skills_list
+            if isinstance(s, dict)
+            and s.get("plugin") == plugin["name"]
+            and (p_harness is None or s.get("harness") == p_harness)
+        ]
+        spec_str = f"plugin:{harness_qual}:{plugin['name']}" if harness_qual else f"plugin:{plugin['name']}"
         return {
             "kind": "plugin",
-            "spec": f"plugin:{plugin['name']}",
+            "spec": spec_str,
             "root_path": Path(plugin["path"]),
             "plugin": plugin,
             "skills": pskills,
@@ -836,7 +916,7 @@ def _diff_snapshots(pre: dict[str, Any], post: dict[str, Any]) -> dict[str, Any]
     post_skipped_raw = post.get("skipped_dirs", [])
 
     norm = (
-        (lambda s: s.replace("/", "\\").lower())
+        (lambda s: _strip_ext_path_prefix(s).replace("/", "\\").lower())
         if (pre.get("os") == "Windows" or post.get("os") == "Windows")
         else (lambda s: s)
     )

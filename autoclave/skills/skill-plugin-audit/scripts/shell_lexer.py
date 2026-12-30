@@ -35,7 +35,14 @@ _PIPE_WRAPPER_VALUE_FLAGS_BY_CMD: dict[str, set[str]] = {
 }
 
 
-def _is_win_closing_bs_quote(s: str, bs_idx: int, q_start: int) -> bool:
+def _is_win_closing_bs_quote(
+    s: str,
+    bs_idx: int,
+    q_start: int,
+    *,
+    has_drive_bs: bool | None = None,
+    last_q: int | None = None,
+) -> bool:
     """Detect Windows trailing-backslash closing quote (`\"C:\\tmp\\\" ...`) vs POSIX escaped quote."""
     n = len(s)
     if bs_idx + 1 >= n or s[bs_idx + 1] != '"':
@@ -43,9 +50,12 @@ def _is_win_closing_bs_quote(s: str, bs_idx: int, q_start: int) -> bool:
     after = s[bs_idx + 2] if bs_idx + 2 < n else ""
     if after and after not in (" ", "\t", ";", "|", "&", ")", "}"):
         return False
-    if ":\\" in s[q_start : bs_idx + 1]:
+    if has_drive_bs is True:
         return True
-    return '"' not in s[bs_idx + 2 :]
+    if has_drive_bs is None and s.find(":\\", q_start, bs_idx + 1) != -1:
+        return True
+    lq = last_q if last_q is not None else s.rfind('"', bs_idx + 2)
+    return lq <= bs_idx + 1
 
 
 def _split_shell_words_linear(segment: str) -> list[str]:
@@ -56,12 +66,14 @@ def _split_shell_words_linear(segment: str) -> list[str]:
     q_start = 0
     i = 0
     n = len(segment)
+    last_dq = segment.rfind('"')
+    drive_hint = None if ":\\" in segment else False
     while i < n:
         ch = segment[i]
         if in_q == '"':
             buf.append(ch)
             if ch == "\\" and i + 1 < n:
-                if _is_win_closing_bs_quote(segment, i, q_start):
+                if _is_win_closing_bs_quote(segment, i, q_start, has_drive_bs=drive_hint, last_q=last_dq):
                     buf.append('"')
                     in_q = None
                     i += 2
@@ -114,12 +126,14 @@ def _split_top_level_ops(text: str) -> list[str]:
     depth = 0
     i = 0
     n = len(text)
+    last_dq = text.rfind('"')
+    drive_hint = None if ":\\" in text else False
     while i < n:
         ch = text[i]
         if in_q == '"':
             buf.append(ch)
             if ch == "\\" and i + 1 < n:
-                if _is_win_closing_bs_quote(text, i, q_start):
+                if _is_win_closing_bs_quote(text, i, q_start, has_drive_bs=drive_hint, last_q=last_dq):
                     buf.append('"')
                     in_q = None
                     i += 2
@@ -142,7 +156,7 @@ def _split_top_level_ops(text: str) -> list[str]:
             if ch == "'":
                 in_q = None
         else:
-            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'", ";", "|", "&", "\\"):
+            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'", ";", "|", "&", "\\", "(", ")", "{", "}"):
                 buf.append(ch)
                 buf.append(text[i + 1])
                 i += 2
@@ -181,12 +195,14 @@ def _split_top_level_pipes(pipeline: str) -> list[str]:
     depth = 0
     i = 0
     n = len(pipeline)
+    last_dq = pipeline.rfind('"')
+    drive_hint = None if ":\\" in pipeline else False
     while i < n:
         ch = pipeline[i]
         if in_q == '"':
             buf.append(ch)
             if ch == "\\" and i + 1 < n:
-                if _is_win_closing_bs_quote(pipeline, i, q_start):
+                if _is_win_closing_bs_quote(pipeline, i, q_start, has_drive_bs=drive_hint, last_q=last_dq):
                     buf.append('"')
                     in_q = None
                     i += 2
@@ -209,7 +225,7 @@ def _split_top_level_pipes(pipeline: str) -> list[str]:
             if ch == "'":
                 in_q = None
         else:
-            if ch == "\\" and i + 1 < n and pipeline[i + 1] in ('"', "'", "|", ";", "&", "\\"):
+            if ch == "\\" and i + 1 < n and pipeline[i + 1] in ('"', "'", "|", ";", "&", "\\", "(", ")", "{", "}"):
                 buf.append(ch)
                 buf.append(pipeline[i + 1])
                 i += 2
@@ -510,11 +526,13 @@ def _find_matching_group_end(s: str) -> int:
     q_start = 0
     i = 0
     n = len(s)
+    last_dq = s.rfind('"')
+    drive_hint = None if ":\\" in s else False
     while i < n:
         ch = s[i]
         if in_q == '"':
             if ch == "\\" and i + 1 < n:
-                if _is_win_closing_bs_quote(s, i, q_start):
+                if _is_win_closing_bs_quote(s, i, q_start, has_drive_bs=drive_hint, last_q=last_dq):
                     in_q = None
                     i += 2
                     continue
@@ -547,6 +565,154 @@ def _find_matching_group_end(s: str) -> int:
         i += 1
     return -1
 
+
+
+def _case_word_step(blob: str, idx: int, limit: int, case_depth: int) -> tuple[int, int]:
+    """Advance past an identifier word in command position and update `case`/`esac` nesting depth."""
+    j_w = idx
+    while j_w < limit and (blob[j_w].isalnum() or blob[j_w] == "_"):
+        j_w += 1
+    word = blob[idx:j_w]
+    if word == "case":
+        prev_i = idx - 1
+        while prev_i >= 0 and blob[prev_i] in (" ", "\t"):
+            prev_i -= 1
+        in_cmd_pos = prev_i < 0 or blob[prev_i] in (";", "&", "|", "(", "{", "\n", "\r")
+        if not in_cmd_pos:
+            pk = prev_i
+            while pk >= 0 and (blob[pk].isalnum() or blob[pk] == "_"):
+                pk -= 1
+            if blob[pk + 1 : prev_i + 1] in ("then", "do", "else", "elif"):
+                in_cmd_pos = True
+        if in_cmd_pos:
+            case_depth += 1
+    elif word == "esac" and case_depth > 0:
+        case_depth -= 1
+    return j_w, case_depth
+
+
+def _iter_subshell_spans_linear(
+    text_blob: str, start_idx: int, end_idx: int | None = None, *, first_only: bool = False
+) -> list[str]:
+    """Extract `$(...)`, `` `...` ``, and `<(...)` spans linearly while respecting quotes and nested `case ... esac`."""
+    spans: list[str] = []
+    n_t = len(text_blob) if end_idx is None else min(len(text_blob), end_idx)
+    i_t = start_idx
+    while i_t < n_t:
+        ch = text_blob[i_t]
+        if (ch == "$" or ch == "<") and i_t + 1 < n_t and text_blob[i_t + 1] == "(":
+            j_t = i_t + 2
+            depth = 1
+            case_stack: list[int] = [0]
+            in_q: str | None = None
+            while j_t < n_t and depth > 0:
+                cj = text_blob[j_t]
+                if in_q == "'":
+                    if cj == "'":
+                        in_q = None
+                elif in_q == '"':
+                    if cj == "\\" and j_t + 1 < n_t:
+                        j_t += 2
+                        continue
+                    if cj == '"':
+                        in_q = None
+                else:
+                    if cj == "\\" and j_t + 1 < n_t:
+                        j_t += 2
+                        continue
+                    if cj in ("'", '"'):
+                        in_q = cj
+                    elif (cj.isalpha() or cj == "_") and (j_t == 0 or not (text_blob[j_t - 1].isalnum() or text_blob[j_t - 1] == "_")):
+                        j_t, case_stack[-1] = _case_word_step(text_blob, j_t, n_t, case_stack[-1])
+                        continue
+                    elif cj == "(":
+                        case_stack.append(0)
+                        depth += 1
+                    elif cj == ")":
+                        if case_stack[-1] > 0:
+                            j_t += 1
+                            continue
+                        if len(case_stack) > 1:
+                            case_stack.pop()
+                        depth -= 1
+                j_t += 1
+            end_span = j_t - 1 if depth == 0 else j_t
+            spans.append(text_blob[i_t + 2 : end_span])
+            if first_only:
+                return spans
+            i_t = j_t
+            continue
+        if ch == "`":
+            j_t = i_t + 1
+            while j_t < n_t:
+                if text_blob[j_t] == "\\" and j_t + 1 < n_t:
+                    j_t += 2
+                    continue
+                if text_blob[j_t] == "`":
+                    break
+                j_t += 1
+            spans.append(text_blob[i_t + 1 : j_t])
+            if first_only:
+                return spans
+            i_t = j_t + 1 if j_t < n_t else n_t
+            continue
+        i_t += 1
+    return spans
+
+
+def _command_segment_end(line: str, start_idx: int) -> int:
+    """Return index of first top-level `;`, `&&`, `||`, `&`, or `|` outside quotes/subshells/backticks."""
+    n_l = len(line)
+    i_l = start_idx
+    in_q: str | None = None
+    in_bt = False
+    depth = 0
+    case_stack: list[int] = [0]
+    while i_l < n_l:
+        ch = line[i_l]
+        if in_q == "'":
+            if ch == "'":
+                in_q = None
+        elif in_q == '"':
+            if ch == "\\" and i_l + 1 < n_l:
+                i_l += 2
+                continue
+            if ch == '"':
+                in_q = None
+        elif in_bt:
+            if ch == "\\" and i_l + 1 < n_l:
+                i_l += 2
+                continue
+            if ch == "`":
+                in_bt = False
+        else:
+            if ch == "\\" and i_l + 1 < n_l:
+                i_l += 2
+                continue
+            if ch in ("'", '"'):
+                in_q = ch
+            elif ch == "`":
+                in_bt = True
+            elif (ch.isalpha() or ch == "_") and (i_l == 0 or not (line[i_l - 1].isalnum() or line[i_l - 1] == "_")):
+                i_l, case_stack[-1] = _case_word_step(line, i_l, n_l, case_stack[-1])
+                continue
+            elif ch == "(":
+                case_stack.append(0)
+                depth += 1
+            elif ch == ")" and depth > 0:
+                if case_stack[-1] > 0:
+                    i_l += 1
+                    continue
+                if len(case_stack) > 1:
+                    case_stack.pop()
+                depth -= 1
+            elif depth == 0 and ch in (";", "|", "&"):
+                if ch == "|" and i_l > 0 and line[i_l - 1] == ">":
+                    i_l += 1
+                    continue
+                return i_l
+        i_l += 1
+    return n_l
 
 
 def _extract_embedded_subshells(text: str, _depth: int = 0) -> list[str]:
@@ -588,27 +754,7 @@ def _extract_embedded_subshells(text: str, _depth: int = 0) -> list[str]:
             continue
         if not in_single and not in_ansi_single:
             if not in_double and (ch.isalpha() or ch == "_") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-                j_w = i
-                while j_w < n and (text[j_w].isalnum() or text[j_w] == "_"):
-                    j_w += 1
-                word = text[i:j_w]
-                if word == "case":
-                    # Only count `case` when in command position (start of input or after separator/opener/keyword)
-                    prev_i = i - 1
-                    while prev_i >= 0 and text[prev_i] in (" ", "\t"):
-                        prev_i -= 1
-                    in_cmd_pos = prev_i < 0 or text[prev_i] in (";", "&", "|", "(", "{", "\n", "\r")
-                    if not in_cmd_pos:
-                        pk = prev_i
-                        while pk >= 0 and (text[pk].isalnum() or text[pk] == "_"):
-                            pk -= 1
-                        if text[pk + 1 : prev_i + 1] in ("then", "do", "else", "elif"):
-                            in_cmd_pos = True
-                    if in_cmd_pos:
-                        case_stack[-1] += 1
-                elif word == "esac" and case_stack[-1] > 0:
-                    case_stack[-1] -= 1
-                i = j_w
+                i, case_stack[-1] = _case_word_step(text, i, n, case_stack[-1])
                 continue
             if ch in ("$", "<", ">") and i + 1 < n and text[i + 1] == "(":
                 stack.append((True, i + 2, in_single, in_ansi_single, in_double, case_stack[-1] > 0))
@@ -674,11 +820,13 @@ def _strip_inline_shell_comment(line: str) -> str:
     q_start = 0
     i = 0
     n = len(line)
+    last_dq = line.rfind('"')
+    drive_hint = None if ":\\" in line else False
     while i < n:
         ch = line[i]
         if in_q == '"':
             if ch == "\\" and i + 1 < n:
-                if _is_win_closing_bs_quote(line, i, q_start):
+                if _is_win_closing_bs_quote(line, i, q_start, has_drive_bs=drive_hint, last_q=last_dq):
                     in_q = None
                     in_bt = False
                     i += 2
@@ -732,12 +880,14 @@ def _split_top_level_amps(text: str) -> list[str]:
     depth = 0
     i = 0
     n = len(text)
+    last_dq = text.rfind('"')
+    drive_hint = None if ":\\" in text else False
     while i < n:
         ch = text[i]
         if in_q == '"':
             buf.append(ch)
             if ch == "\\" and i + 1 < n:
-                if _is_win_closing_bs_quote(text, i, q_start):
+                if _is_win_closing_bs_quote(text, i, q_start, has_drive_bs=drive_hint, last_q=last_dq):
                     buf.append('"')
                     in_q = None
                     i += 2
@@ -760,7 +910,7 @@ def _split_top_level_amps(text: str) -> list[str]:
             if ch == "'":
                 in_q = None
         else:
-            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'", ";", "|", "&", "\\"):
+            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'", ";", "|", "&", "\\", "(", ")", "{", "}"):
                 buf.append(ch)
                 buf.append(text[i + 1])
                 i += 2

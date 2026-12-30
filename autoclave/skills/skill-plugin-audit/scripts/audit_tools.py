@@ -122,6 +122,8 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--workspace", help="Optional workspace directory for project-local harness roots.")
     pp.add_argument("--allow-errors", action="store_true", help="Allow creating a baseline pins.json even when static lint reports ERROR findings.")
     pp.add_argument("--allow-in-root", action="store_true", help="Allow writing pins.json inside a scanned root directory.")
+    pp.add_argument("--include-disabled", action="store_true", help="Include disabled plugins and their skills in the pre-pin lint gate.")
+    pp.add_argument("--exclude-tests", action="store_true", help="Skip test directories in the pre-pin lint gate.")
     pp.set_defaults(func=cmd_pin)
 
     pi = sub.add_parser("inventory", help="Discover skills, plugins, rules, stray items, and token budget.")
@@ -159,7 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--exclude-tests", action="store_true", help="Skip security, AST, JSON, Unicode, and MCP checks on files under test directories (tests/, __tests__/, test/).")
     pl.add_argument("--pins", help="Optional TOFU pins.json lockfile path to verify for MCP tool rug pulls, config drift, and silent edits.")
     pl.add_argument("--home", help="Override home directory (for testing).")
-    pl.add_argument("--harness", default="antigravity", help="CSV of harnesses (antigravity,claude-code,cursor,codex,gemini-cli) or 'all' (default: antigravity).")
+    pl.add_argument("--harness", default=None, help="CSV of harnesses (antigravity,claude-code,cursor,codex,gemini-cli) or 'all' (default: antigravity; validated against inventory.json when --inventory is passed).")
     pl.add_argument("--workspace", help="Optional workspace directory for project-local harness roots.")
     pl.set_defaults(func=cmd_lint)
 

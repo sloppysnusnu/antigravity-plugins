@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import json
 import math
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -132,6 +130,108 @@ def _strict_nonneg_int(val: Any, field: str) -> int:
     return val
 
 
+def _resolve_query_expected(q: dict[str, Any], mode: str, target_names: list[str], target_set: set[str]) -> tuple[str, str, bool]:
+    qid = q["id"]
+    if "expected" in q and q["expected"] is not None:
+        if not isinstance(q["expected"], str) or not q["expected"].strip():
+            raise ValueError(f"Query {qid!r} has blank or non-string 'expected': {q['expected']!r}.")
+        expected = _norm_route(q["expected"])
+    else:
+        st = q.get("should_trigger")
+        if not isinstance(st, bool):
+            raise ValueError(f"Query {qid!r} must have boolean 'should_trigger' when 'expected' is omitted (got {st!r}).")
+        if mode == "pair" and st:
+            raise ValueError(f"Query {qid!r} in pair mode with should_trigger=True must specify explicit 'expected' target.")
+        expected = target_names[0] if st else "NONE"
+    exp_lower = expected.lower()
+    if exp_lower != "none" and exp_lower not in target_set:
+        raise ValueError(f"Query {qid!r} has invalid expected={expected!r}; must be 'NONE' or one of {target_names}.")
+    return expected, exp_lower, (exp_lower in target_set)
+
+
+def _normalize_rep_key(rep_id: Any) -> tuple[bool, Any]:
+    if (rep_id is not None and not isinstance(rep_id, (int, str))) or isinstance(rep_id, bool):
+        return False, None
+    if rep_id is None:
+        return True, None
+    rep_s = str(rep_id).strip()
+    if not rep_s:
+        return True, None
+    if rep_s.isascii() and rep_s.isdigit():
+        return True, str(int(rep_s))
+    return True, rep_s
+
+
+def _extract_and_validate_run_route(
+    r: dict[str, Any],
+    max_turns: int,
+    q_acc_set: set[str],
+    target_set: set[str],
+    trajectory_enabled: bool | None,
+) -> tuple[str | None, list[str] | None]:
+    """Validate status, trajectory, and routed_to consistency; return `(routed, raw_traj)` or `(None, None)` on error."""
+    raw_status = r.get("status")
+    if not isinstance(raw_status, str) or raw_status.strip().upper() != "OK":
+        return None, None
+    raw_traj: list[str] | None = None
+    if "trajectory" in r and r["trajectory"] is not None:
+        rt = r["trajectory"]
+        if not isinstance(rt, list) or any(not isinstance(x, str) or not x.strip() for x in rt):
+            return None, None
+        raw_traj = [x.strip() for x in rt]
+    raw_route = r.get("routed_to")
+    if raw_route is None and (trajectory_enabled is not False) and raw_traj is not None:
+        filt_tmp = [s for s in raw_traj[:max_turns] if s.lower() not in q_acc_set and s.lower() != "none"]
+        return (filt_tmp[0] if filt_tmp else "NONE"), raw_traj
+    if not isinstance(raw_route, str) or not raw_route.strip():
+        return None, None
+    routed = _norm_route(raw_route)
+    if trajectory_enabled is not False and raw_traj is not None:
+        bounded_chk = raw_traj[:max_turns]
+        filt_chk = [s.lower() for s in bounded_chk if s.lower() not in q_acc_set and s.lower() != "none"]
+        r_chk = routed.lower()
+        traj_hit_target = any(s in target_set for s in filt_chk)
+        if r_chk == "none":
+            if filt_chk:
+                return None, None
+        elif r_chk in target_set:
+            if not filt_chk or filt_chk[0] != r_chk:
+                return None, None
+        else:
+            if r_chk in q_acc_set:
+                bounded_lower = [s.lower() for s in bounded_chk]
+                if not bounded_lower or bounded_lower[0] != r_chk or traj_hit_target:
+                    return None, None
+            elif not filt_chk or filt_chk[0] != r_chk:
+                return None, None
+    return routed, raw_traj
+
+
+def _score_trajectory_run(
+    raw_traj: list[str] | None,
+    routed: str,
+    r_lower: str,
+    exp_lower: str,
+    is_positive: bool,
+    max_turns: int,
+    q_acc_set: set[str],
+    target_set: set[str],
+) -> tuple[float, float, float, float]:
+    """Return `(ep_val, reach_val, mrr_val, red_val)` for one valid run."""
+    seq_src = raw_traj if raw_traj is not None else ([] if r_lower == "none" else [routed])
+    filtered_seq = [s for s in seq_src[:max_turns] if s.lower() not in q_acc_set and s.lower() != "none"]
+    if is_positive:
+        ep_val = 1.0 if (filtered_seq and filtered_seq[0].lower() == exp_lower) else 0.0
+        hit_idx = next((idx for idx, s in enumerate(filtered_seq, start=1) if s.lower() == exp_lower), None)
+        reach_val = 1.0 if hit_idx is not None else 0.0
+        mrr_val = (1.0 / hit_idx) if hit_idx is not None else 0.0
+        red_val = float(max(0, len(filtered_seq) - 1))
+        return ep_val, reach_val, mrr_val, red_val
+    ep_val = 1.0 if (not filtered_seq or filtered_seq[0].lower() not in target_set) else 0.0
+    reach_val = 1.0 if all(s.lower() not in target_set for s in filtered_seq) else 0.0
+    return ep_val, reach_val, 0.0, float(len(filtered_seq))
+
+
 def score_batch(
     mode: str,
     target_names: list[str],
@@ -175,134 +275,35 @@ def score_batch(
             raise ValueError(f"Result references unknown query_id {qid!r} not in active split.")
         by_qid[qid].append(r)
 
-    query_passed = 0
-    fp_count = 0
-    fn_count = 0
-    error_count = 0
-    run_correct = 0
-    run_total = 0
-    run_fp_count = 0
+    query_passed = fp_count = fn_count = error_count = run_correct = run_total = run_fp_count = pos_run_total = 0
+    ep_sum = reach_sum = mrr_sum = redundancy_sum = 0.0
     per_query: list[dict[str, Any]] = []
-
-    ep_sum = 0.0
-    reach_sum = 0.0
-    mrr_sum = 0.0
-    pos_run_total = 0
-    redundancy_sum = 0.0
 
     for q in queries:
         qid = q["id"]
         q_runs = by_qid.get(qid, [])
-        if "expected" in q and q["expected"] is not None:
-            if not isinstance(q["expected"], str) or not q["expected"].strip():
-                raise ValueError(f"Query {qid!r} has blank or non-string 'expected': {q['expected']!r}.")
-            expected = _norm_route(q["expected"])
-        else:
-            st = q.get("should_trigger")
-            if not isinstance(st, bool):
-                raise ValueError(
-                    f"Query {qid!r} must have boolean 'should_trigger' when 'expected' is omitted (got {st!r})."
-                )
-            if mode == "pair" and st:
-                raise ValueError(
-                    f"Query {qid!r} in pair mode with should_trigger=True must specify explicit 'expected' target."
-                )
-            expected = target_names[0] if st else "NONE"
-        exp_lower = expected.lower()
-        if exp_lower != "none" and exp_lower not in target_set:
-            raise ValueError(
-                f"Query {qid!r} has invalid expected={expected!r}; must be 'NONE' or one of {target_names}."
-            )
-        is_positive = exp_lower in target_set
+        expected, exp_lower, is_positive = _resolve_query_expected(q, mode, target_names, target_set)
         q_acc_list = base_acceptable + _validate_skill_str_list(q.get("acceptable_skills"), f"query {qid!r} acceptable_skills")
         q_acc_set = {s.lower() for s in q_acc_list}
         overlap_acc = sorted(q_acc_set & target_set)
         if overlap_acc:
             raise ValueError(f"Query {qid!r} acceptable_skills must not contain target skill(s): {overlap_acc}")
 
-        q_errors = 0
-        q_valid = 0
-        q_correct_runs = 0
-        q_fp_runs = 0
-        q_ep_sum = 0.0
-        q_reach_sum = 0.0
-        q_mrr_sum = 0.0
-        q_red_sum = 0.0
+        q_errors = q_valid = q_correct_runs = q_fp_runs = 0
+        q_ep_sum = q_reach_sum = q_mrr_sum = q_red_sum = 0.0
         seen_reps: set[Any] = set()
         if not q_runs:
             q_errors += 1
             error_count += 1
         for r in q_runs:
-            rep_id = r.get("rep")
-            if (rep_id is not None and not isinstance(rep_id, (int, str))) or isinstance(rep_id, bool):
-                q_errors += 1
-                error_count += 1
-                continue
-            if rep_id is None:
-                rep_key = None
-            else:
-                rep_s = str(rep_id).strip()
-                if not rep_s:
-                    rep_key = None
-                elif rep_s.isascii() and rep_s.isdigit():
-                    rep_key = str(int(rep_s))
-                else:
-                    rep_key = rep_s
-            if rep_key in seen_reps:
+            rep_ok, rep_key = _normalize_rep_key(r.get("rep"))
+            if not rep_ok or rep_key in seen_reps:
                 q_errors += 1
                 error_count += 1
                 continue
             seen_reps.add(rep_key)
-            raw_status = r.get("status")
-            if not isinstance(raw_status, str) or raw_status.strip().upper() != "OK":
-                q_errors += 1
-                error_count += 1
-                continue
-
-            has_traj_field = "trajectory" in r and r["trajectory"] is not None
-            raw_traj: list[str] | None = None
-            if has_traj_field:
-                rt = r["trajectory"]
-                if not isinstance(rt, list) or any(not isinstance(x, str) or not x.strip() for x in rt):
-                    q_errors += 1
-                    error_count += 1
-                    continue
-                raw_traj = [x.strip() for x in rt]
-
-            raw_route = r.get("routed_to")
-            if raw_route is None and (trajectory_enabled is not False) and raw_traj is not None:
-                bounded_tmp = raw_traj[:max_turns]
-                filt_tmp = [s for s in bounded_tmp if s.lower() not in q_acc_set and s.lower() != "none"]
-                routed = filt_tmp[0] if filt_tmp else "NONE"
-            elif isinstance(raw_route, str) and raw_route.strip():
-                routed = _norm_route(raw_route)
-                if trajectory_enabled is not False and raw_traj is not None:
-                    bounded_chk = raw_traj[:max_turns]
-                    filt_chk = [s.lower() for s in bounded_chk if s.lower() not in q_acc_set and s.lower() != "none"]
-                    r_chk = routed.lower()
-                    traj_hit_target = any(s in target_set for s in filt_chk)
-                    if r_chk == "none":
-                        if filt_chk:
-                            q_errors += 1
-                            error_count += 1
-                            continue
-                    elif r_chk in target_set:
-                        if not filt_chk or filt_chk[0] != r_chk:
-                            q_errors += 1
-                            error_count += 1
-                            continue
-                    else:
-                        if r_chk in q_acc_set:
-                            bounded_lower = [s.lower() for s in bounded_chk]
-                            if not bounded_lower or bounded_lower[0] != r_chk or traj_hit_target:
-                                q_errors += 1
-                                error_count += 1
-                                continue
-                        elif not filt_chk or filt_chk[0] != r_chk:
-                            q_errors += 1
-                            error_count += 1
-                            continue
-            else:
+            routed, raw_traj = _extract_and_validate_run_route(r, max_turns, q_acc_set, target_set, trajectory_enabled)
+            if routed is None:
                 q_errors += 1
                 error_count += 1
                 continue
@@ -310,7 +311,6 @@ def score_batch(
             q_valid += 1
             run_total += 1
             r_lower = routed.lower()
-
             if is_positive:
                 if r_lower == exp_lower:
                     q_correct_runs += 1
@@ -327,22 +327,13 @@ def score_batch(
                     run_correct += 1
 
             if use_traj:
-                seq_src = raw_traj if raw_traj is not None else ([] if r_lower == "none" else [routed])
-                bounded = seq_src[:max_turns]
-                filtered_seq = [s for s in bounded if s.lower() not in q_acc_set and s.lower() != "none"]
+                ep_val, reach_val, mrr_val, red_val = _score_trajectory_run(
+                    raw_traj, routed, r_lower, exp_lower, is_positive, max_turns, q_acc_set, target_set
+                )
                 if is_positive:
-                    ep_val = 1.0 if (filtered_seq and filtered_seq[0].lower() == exp_lower) else 0.0
-                    hit_idx = next((idx for idx, s in enumerate(filtered_seq, start=1) if s.lower() == exp_lower), None)
-                    reach_val = 1.0 if hit_idx is not None else 0.0
-                    mrr_val = (1.0 / hit_idx) if hit_idx is not None else 0.0
-                    red_val = float(max(0, len(filtered_seq) - 1))
                     pos_run_total += 1
                     mrr_sum += mrr_val
                     q_mrr_sum += mrr_val
-                else:
-                    ep_val = 1.0 if (not filtered_seq or filtered_seq[0].lower() not in target_set) else 0.0
-                    reach_val = 1.0 if all(s.lower() not in target_set for s in filtered_seq) else 0.0
-                    red_val = float(len(filtered_seq))
                 ep_sum += ep_val
                 reach_sum += reach_val
                 redundancy_sum += red_val
@@ -352,20 +343,22 @@ def score_batch(
 
         if q_valid == 0:
             passed = False
-        else:
-            if is_positive:
-                rate = q_correct_runs / q_valid
-                passed = rate >= 0.5 and q_errors == 0
-                if not passed:
-                    if mode == "pair" and q_fp_runs > 0:
-                        fp_count += 1
-                    elif q_errors == 0:
-                        fn_count += 1
-            else:
-                fp_rate = q_fp_runs / q_valid
-                passed = fp_rate < 0.5 and q_errors == 0
-                if fp_rate >= 0.5:
+        elif is_positive:
+            passed = (
+                (q_correct_runs / q_valid) >= 0.5
+                and q_errors == 0
+                and (mode != "pair" or (q_fp_runs / q_valid) < 0.5)
+            )
+            if not passed:
+                if mode == "pair" and q_fp_runs > 0:
                     fp_count += 1
+                elif q_errors == 0:
+                    fn_count += 1
+        else:
+            fp_rate = q_fp_runs / q_valid
+            passed = fp_rate < 0.5 and q_errors == 0
+            if fp_rate >= 0.5:
+                fp_count += 1
 
         if passed:
             query_passed += 1

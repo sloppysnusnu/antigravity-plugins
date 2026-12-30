@@ -95,7 +95,7 @@ def _validate_flow_sequence(s: str, _depth: int = 0) -> list[str]:
     if seq_q is not None or seq_stack or close_pos == -1:
         return ["Unclosed flow sequence '[' in frontmatter"]
     inner = s_clean[1:close_pos]
-    if not inner.strip():
+    if not _strip_flow_comments(inner, allow_leading_comment=False).strip():
         return []
     entries: list[str] = []
     buf: list[str] = []
@@ -195,15 +195,12 @@ def _validate_flow_sequence(s: str, _depth: int = 0) -> list[str]:
     return errs
 
 
-def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], list[str]]:
-    """Parse a YAML flow mapping `{k: v, ...}` (string-first, nested-collection & comment aware)."""
-    if _depth >= 8:
-        return {}, ["Flow nesting depth exceeds maximum allowed (8)"]
-    # Strip `# comment` outside quotes while preserving quote state across lines
+def _strip_flow_comments(text: str, *, allow_leading_comment: bool = True) -> str:
+    """Strip `# comment` outside quotes while preserving quote/flow state across lines."""
     stripped_chars: list[str] = []
     in_q: str | None = None
-    sc_can_q = True
-    sc_closed_q = False
+    can_q = True
+    closed_q = False
     j = 0
     n_t = len(text)
     while j < n_t:
@@ -216,8 +213,8 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                 continue
             if c == '"':
                 in_q = None
-                sc_can_q = False
-                sc_closed_q = True
+                can_q = False
+                closed_q = True
         elif in_q == "'":
             stripped_chars.append(c)
             if c == "'" and j + 1 < n_t and text[j + 1] == "'":
@@ -226,48 +223,51 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                 continue
             if c == "'":
                 in_q = None
-                sc_can_q = False
-                sc_closed_q = True
+                can_q = False
+                closed_q = True
         else:
             if c in ('"', "'"):
-                if sc_can_q:
+                if can_q:
                     in_q = c
                 else:
-                    sc_can_q = False
-                sc_closed_q = False
+                    can_q = False
+                closed_q = False
                 stripped_chars.append(c)
-            elif c == "#" and (j == 0 or text[j - 1] in (" ", "\t", "\n", "\r")):
+            elif c == "#" and ((j == 0 and allow_leading_comment) or (j > 0 and text[j - 1] in (" ", "\t", "\n", "\r"))):
                 while j < n_t and text[j] not in ("\n", "\r"):
                     j += 1
                 continue
             else:
                 if c in ("{", "[", ","):
-                    sc_can_q = True
-                    sc_closed_q = False
+                    can_q = True
+                    closed_q = False
                 elif c == ":":
-                    sc_can_q = sc_closed_q or j + 1 >= n_t or text[j + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
-                    sc_closed_q = False
+                    can_q = closed_q or j + 1 >= n_t or text[j + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
+                    closed_q = False
                 elif c not in (" ", "\t", "\n", "\r"):
-                    sc_can_q = False
-                    sc_closed_q = False
+                    can_q = False
+                    closed_q = False
                 stripped_chars.append(c)
         j += 1
-    s = "".join(stripped_chars).strip()
-    errors: list[str] = []
-    mapping: dict[str, str] = {}
-    if not s.startswith("{"):
-        return mapping, errors
-    # Verify bracket/brace balance across the flow mapping (reject `{a: 1} junk`, `{a: 1} junk {b: 2}`, `{a: [1, 2}`)
+    return "".join(stripped_chars)
+
+
+def _check_flow_balance(s: str, *, strict_mismatch: bool = True) -> str | None:
+    """Verify bracket/brace balance and no trailing content after the outer closer.
+
+    Returns an error kind string (`'mismatch'`, `'trailing'`, `'unclosed'`) or `None` when balanced.
+    """
     stack: list[str] = []
     outer_q: str | None = None
     outer_can_q = True
     outer_closed_q = False
     k_pos = 0
+    n_s = len(s)
     matching_open = {"}": "{", "]": "["}
-    while k_pos < len(s):
+    while k_pos < n_s:
         ch = s[k_pos]
         if outer_q == '"':
-            if ch == "\\" and k_pos + 1 < len(s):
+            if ch == "\\" and k_pos + 1 < n_s:
                 k_pos += 2
                 continue
             if ch == '"':
@@ -275,7 +275,7 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                 outer_can_q = False
                 outer_closed_q = True
         elif outer_q == "'":
-            if ch == "'" and k_pos + 1 < len(s) and s[k_pos + 1] == "'":
+            if ch == "'" and k_pos + 1 < n_s and s[k_pos + 1] == "'":
                 k_pos += 2
                 continue
             if ch == "'":
@@ -294,31 +294,32 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                 outer_can_q = True
                 outer_closed_q = False
             elif ch in ("}", "]"):
-                if not stack or stack[-1] != matching_open[ch]:
-                    return mapping, ["Unbalanced or mismatched brackets in flow mapping"]
-                stack.pop()
                 outer_can_q = False
                 outer_closed_q = False
-                if not stack and k_pos != len(s) - 1:
-                    return mapping, ["Unexpected trailing content after closing '}' in flow mapping"]
+                if not stack or stack[-1] != matching_open[ch]:
+                    if strict_mismatch:
+                        return "mismatch"
+                else:
+                    stack.pop()
+                    if not stack and k_pos != n_s - 1:
+                        return "trailing"
             elif ch == ",":
                 outer_can_q = True
                 outer_closed_q = False
             elif ch == ":":
-                outer_can_q = outer_closed_q or k_pos + 1 >= len(s) or s[k_pos + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
+                outer_can_q = outer_closed_q or k_pos + 1 >= n_s or s[k_pos + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
                 outer_closed_q = False
             elif ch not in (" ", "\t", "\n", "\r"):
                 outer_can_q = False
                 outer_closed_q = False
         k_pos += 1
-    if stack:
-        return mapping, ["Unclosed flow mapping '{' in frontmatter"]
-    if not s.endswith("}"):
-        return mapping, ["Unclosed flow mapping '{' in frontmatter"]
-    inner = s[1:-1].strip()
-    if not inner:
-        return mapping, errors
+    if strict_mismatch and stack:
+        return "unclosed"
+    return None
 
+
+def _split_flow_mapping_parts(inner: str) -> tuple[list[str], bool]:
+    """Split flow-mapping interior on top-level commas; returns `(parts, unclosed_quote)`."""
     parts: list[str] = []
     buf: list[str] = []
     in_quote: str | None = None
@@ -326,11 +327,12 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
     p_closed_q = False
     depth = 0
     i = 0
-    while i < len(inner):
+    n_in = len(inner)
+    while i < n_in:
         ch = inner[i]
         if in_quote == '"':
             buf.append(ch)
-            if ch == "\\" and i + 1 < len(inner):
+            if ch == "\\" and i + 1 < n_in:
                 buf.append(inner[i + 1])
                 i += 2
                 continue
@@ -340,7 +342,7 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                 p_closed_q = True
         elif in_quote == "'":
             buf.append(ch)
-            if ch == "'" and i + 1 < len(inner) and inner[i + 1] == "'":
+            if ch == "'" and i + 1 < n_in and inner[i + 1] == "'":
                 buf.append("'")
                 i += 2
                 continue
@@ -376,7 +378,7 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                     p_can_q = True
                     p_closed_q = False
                 elif ch == ":":
-                    p_can_q = p_closed_q or i + 1 >= len(inner) or inner[i + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
+                    p_can_q = p_closed_q or i + 1 >= n_in or inner[i + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
                     p_closed_q = False
                 elif ch not in (" ", "\t", "\n", "\r"):
                     p_can_q = False
@@ -384,9 +386,97 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                 buf.append(ch)
         i += 1
     if in_quote:
+        return [], True
+    parts.append("".join(buf).strip())
+    return parts, False
+
+
+def _find_flow_entry_colon(part: str) -> int:
+    """Return index of YAML 1.2 key-value separator `:` at depth 0, or -1."""
+    q_state: str | None = None
+    q_can_q = True
+    just_closed_q = False
+    c_depth = 0
+    k_i = 0
+    n_p = len(part)
+    while k_i < n_p:
+        c = part[k_i]
+        if q_state == '"':
+            if c == "\\" and k_i + 1 < n_p:
+                k_i += 2
+                continue
+            if c == '"':
+                q_state = None
+                just_closed_q = True
+                q_can_q = False
+        elif q_state == "'":
+            if c == "'" and k_i + 1 < n_p and part[k_i + 1] == "'":
+                k_i += 2
+                continue
+            if c == "'":
+                q_state = None
+                just_closed_q = True
+                q_can_q = False
+        else:
+            if c in ('"', "'"):
+                if q_can_q:
+                    q_state = c
+                else:
+                    q_can_q = False
+                just_closed_q = False
+            elif c in ("[", "{"):
+                c_depth += 1
+                just_closed_q = False
+                q_can_q = True
+            elif c in ("]", "}"):
+                c_depth = max(0, c_depth - 1)
+                just_closed_q = False
+                q_can_q = False
+            elif c_depth == 0 and c == ":" and (
+                just_closed_q
+                or k_i + 1 == n_p
+                or part[k_i + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
+            ):
+                return k_i
+            elif c not in (" ", "\t", "\n", "\r"):
+                was_closed_q = just_closed_q
+                just_closed_q = False
+                q_can_q = c == "," or (
+                    c == ":"
+                    and (
+                        was_closed_q
+                        or k_i + 1 >= n_p
+                        or part[k_i + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
+                    )
+                )
+        k_i += 1
+    return -1
+
+
+def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], list[str]]:
+    """Parse a YAML flow mapping `{k: v, ...}` (string-first, nested-collection & comment aware)."""
+    if _depth >= 8:
+        return {}, ["Flow nesting depth exceeds maximum allowed (8)"]
+    s = _strip_flow_comments(text).strip()
+    errors: list[str] = []
+    mapping: dict[str, str] = {}
+    if not s.startswith("{"):
+        return mapping, errors
+    bal_err = _check_flow_balance(s, strict_mismatch=True)
+    if bal_err == "mismatch":
+        return mapping, ["Unbalanced or mismatched brackets in flow mapping"]
+    if bal_err == "trailing":
+        return mapping, ["Unexpected trailing content after closing '}' in flow mapping"]
+    if bal_err == "unclosed" or not s.endswith("}"):
+        return mapping, ["Unclosed flow mapping '{' in frontmatter"]
+    inner = s[1:-1].strip()
+    if not inner:
+        return mapping, errors
+
+    parts, unclosed_q = _split_flow_mapping_parts(inner)
+    if unclosed_q:
         errors.append("Unclosed quote inside flow mapping")
         return mapping, errors
-    parts.append("".join(buf).strip())
 
     for part_idx, part in enumerate(parts):
         if not part:
@@ -394,65 +484,7 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
                 continue
             errors.append("Empty entry (consecutive or lone comma) in flow mapping")
             continue
-        # Quote-aware split on YAML 1.2 key-value separator ':' at depth 0
-        colon_idx = -1
-        q_state: str | None = None
-        q_can_q = True
-        just_closed_q = False
-        c_depth = 0
-        k_i = 0
-        while k_i < len(part):
-            c = part[k_i]
-            if q_state == '"':
-                if c == "\\" and k_i + 1 < len(part):
-                    k_i += 2
-                    continue
-                if c == '"':
-                    q_state = None
-                    just_closed_q = True
-                    q_can_q = False
-            elif q_state == "'":
-                if c == "'" and k_i + 1 < len(part) and part[k_i + 1] == "'":
-                    k_i += 2
-                    continue
-                if c == "'":
-                    q_state = None
-                    just_closed_q = True
-                    q_can_q = False
-            else:
-                if c in ('"', "'"):
-                    if q_can_q:
-                        q_state = c
-                    else:
-                        q_can_q = False
-                    just_closed_q = False
-                elif c in ("[", "{"):
-                    c_depth += 1
-                    just_closed_q = False
-                    q_can_q = True
-                elif c in ("]", "}"):
-                    c_depth = max(0, c_depth - 1)
-                    just_closed_q = False
-                    q_can_q = False
-                elif c_depth == 0 and c == ":" and (
-                    just_closed_q
-                    or k_i + 1 == len(part)
-                    or part[k_i + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
-                ):
-                    colon_idx = k_i
-                    break
-                elif c not in (" ", "\t", "\n", "\r"):
-                    was_closed_q = just_closed_q
-                    just_closed_q = False
-                    q_can_q = c == "," or (
-                        c == ":"
-                        and (
-                            was_closed_q
-                            or k_i + 1 >= len(part)
-                            or part[k_i + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
-                        )
-                    )
-            k_i += 1
+        colon_idx = _find_flow_entry_colon(part)
         if colon_idx == -1:
             errors.append(f"Invalid flow mapping entry (missing ':'): {part!r}")
             continue
@@ -483,61 +515,7 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
             if err:
                 errors.append(f"Key {k!r}: {err}")
         elif v_s.startswith(("{", "[")):
-            # Verify no trailing tokens follow the nested flow collection
-            v_stack: list[str] = []
-            v_q: str | None = None
-            v_can_q = True
-            v_closed_q = False
-            v_i = 0
-            closed_early = False
-            while v_i < len(v_s):
-                vc = v_s[v_i]
-                if v_q == '"':
-                    if vc == "\\" and v_i + 1 < len(v_s):
-                        v_i += 2
-                        continue
-                    if vc == '"':
-                        v_q = None
-                        v_can_q = False
-                        v_closed_q = True
-                elif v_q == "'":
-                    if vc == "'" and v_i + 1 < len(v_s) and v_s[v_i + 1] == "'":
-                        v_i += 2
-                        continue
-                    if vc == "'":
-                        v_q = None
-                        v_can_q = False
-                        v_closed_q = True
-                else:
-                    if vc in ('"', "'"):
-                        if v_can_q:
-                            v_q = vc
-                        else:
-                            v_can_q = False
-                        v_closed_q = False
-                    elif vc in ("{", "["):
-                        v_stack.append(vc)
-                        v_can_q = True
-                        v_closed_q = False
-                    elif vc in ("}", "]"):
-                        v_can_q = False
-                        v_closed_q = False
-                        if v_stack and v_stack[-1] == matching_open[vc]:
-                            v_stack.pop()
-                            if not v_stack and v_i != len(v_s) - 1:
-                                closed_early = True
-                                break
-                    elif vc == ",":
-                        v_can_q = True
-                        v_closed_q = False
-                    elif vc == ":":
-                        v_can_q = v_closed_q or v_i + 1 >= len(v_s) or v_s[v_i + 1] in (" ", "\t", "\n", "\r", ",", "}", "]")
-                        v_closed_q = False
-                    elif vc not in (" ", "\t", "\n", "\r"):
-                        v_can_q = False
-                        v_closed_q = False
-                v_i += 1
-            if closed_early:
+            if _check_flow_balance(v_s, strict_mismatch=False) == "trailing":
                 errors.append(f"Key {k!r}: Unexpected trailing content after nested flow collection")
             elif _depth >= 7:
                 errors.append(f"Key {k!r}: Flow nesting depth exceeds maximum allowed (8)")
@@ -562,5 +540,6 @@ def _parse_flow_mapping(text: str, _depth: int = 0) -> tuple[dict[str, str], lis
 __all__ = [
     "_is_flow_quote_start",
     "_parse_flow_mapping",
+    "_strip_flow_comments",
     "_validate_flow_sequence",
 ]

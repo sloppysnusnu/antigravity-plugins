@@ -21,16 +21,15 @@ for _p in (_PLUGIN_ROOT, _SCRIPT_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from lib.constants import is_int, read_json_object, strip_jsonc  # noqa: E402
+from lib.constants import _strip_ext_path_prefix, is_int, read_json_object, strip_jsonc  # noqa: E402
 from lib.inventory import collect_hashes  # noqa: E402
 from lint_mcp import _iter_mcp_tool_defs  # noqa: E402
 from lint_security import _has_inline_secret, _is_placeholder_value  # noqa: E402
 from mcp_rules import _MCP_URL_KEYS  # noqa: E402
 from security_rules import _AUTH_SCHEME_PREFIX_RE, _SECRET_ENV_KEY_RE  # noqa: E402
-from verify import _strip_ext_path_prefix  # noqa: E402
 
 PIN_SCHEMA_VERSION = 1
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _MCP_SERVER_CONTAINER_KEYS = ("mcpServers", "mcp_servers")
 _MCP_SERVER_SCALAR_KEYS = ("command", "args", "type", "transport")
 _MCP_URL_KEYS_LOWER = frozenset(k.lower() for k in _MCP_URL_KEYS)
@@ -207,16 +206,20 @@ def _is_standalone_tool_obj(obj: Any) -> bool:
 def _strip_mcp_sections(obj: Any, *, _is_root: bool = True) -> Any:
     """Return JSON structure with MCP server/tool containers stripped for non-MCP tamper checks."""
     if isinstance(obj, dict):
+        if not _is_root and _is_standalone_tool_obj(obj):
+            return None
         out: dict[str, Any] = {}
         for k, v in obj.items():
             if _is_root and k in ("mcpServers", "mcp_servers") and _is_mcp_server_map(v):
                 continue
             if k == "tools" and _is_mcp_tool_list(v):
                 continue
+            if _is_standalone_tool_obj(v):
+                continue
             out[k] = _strip_mcp_sections(v, _is_root=False)
         return out
     if isinstance(obj, list):
-        return [_strip_mcp_sections(x, _is_root=False) for x in obj]
+        return [_strip_mcp_sections(x, _is_root=False) for x in obj if not _is_standalone_tool_obj(x)]
     return obj
 
 
@@ -244,10 +247,11 @@ def collect_pin_data(
             raise ValueError(f"Case-colliding pin paths: {seen_file_cmp[ck]!r} vs {norm_path!r}")
         seen_file_cmp[ck] = norm_path
 
+        raw_fp = Path(raw_path)
         fp = Path(_strip_ext_path_prefix(raw_path))
         if fp.suffix.lower() == ".json":
             try:
-                raw_json_text = fp.read_text(encoding="utf-8-sig")
+                raw_json_text = raw_fp.read_text(encoding="utf-8-sig")
                 if fp.name.lower() == "plugin.json":
                     raw_json_text = strip_jsonc(raw_json_text)
                 parsed = json.loads(raw_json_text)
@@ -257,7 +261,7 @@ def collect_pin_data(
                 files_out[norm_path] = sha256_canonical(parsed)
                 _extract_mcp_servers(parsed, norm_path, mcp_servers)
                 _extract_mcp_tools(parsed, fp, norm_path, mcp_tools)
-                if isinstance(parsed, dict) and not _is_standalone_tool_obj(parsed):
+                if (isinstance(parsed, dict) and not _is_standalone_tool_obj(parsed)) or isinstance(parsed, list):
                     non_mcp_files[norm_path] = sha256_canonical(_strip_mcp_sections(parsed))
         else:
             files_out[norm_path] = raw_hash

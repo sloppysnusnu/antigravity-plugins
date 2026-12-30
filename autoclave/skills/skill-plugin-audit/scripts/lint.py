@@ -24,7 +24,6 @@ if _PLUGIN_ROOT not in sys.path:
 
 from lib.constants import (
     FENCED_CODE_RE,
-    HTML_COMMENT_RE,
     INLINE_CODE_RE,
     MAX_LINT_FILE_BYTES,
     MD_LINK_RE,
@@ -53,7 +52,6 @@ from lint_mcp import (
 from lint_python_ast import _find_python_ast_sinks
 from lint_security import (
     _find_inline_secrets,
-    _find_invisible_unicode,
     _find_invisible_unicode_all,
     _find_json_env_secrets,
     _find_json_hooks_rce,
@@ -296,289 +294,150 @@ def _parse_test_ignore_pragmas(text: str) -> dict[int, set[str]]:
     return ignored
 
 
-def _lint_file(
+def _lint_json_decoded_strings(
     fp: Path,
+    parsed: Any,
+    text: str,
+    uni_hits: list[tuple[int, str]],
+    secret_hits: list[tuple[int, str]],
     findings: list[dict[str, Any]],
-    seen_files: set[Path],
-    reported_plugin_jsons: set[Path] | None = None,
-    *,
-    skip_external_syntax: bool = False,
-    skip_security_deep: bool = False,
-    skip_mcp_deep: bool = False,
-    in_test_dir: bool = False,
-    allow_test_pragmas: bool = False,
-    skipped_syntax: list[dict[str, str]] | None = None,
 ) -> None:
-    file_findings_start = len(findings)
-    if is_link_or_junction(fp) or not fp.is_file():
-        return
+    """Scan decoded JSON string values for \\uXXXX-escaped invisible Unicode and inline secrets."""
+    raw_uni_msgs = {msg.split(" detected at line ", 1)[0] for _, msg in uni_hits}
+    seen_dec_uni: set[tuple[str, str]] = set()
+    dec_uni_count = 0
+    for js in _iter_json_strings(parsed):
+        for _, d_msg in _find_invisible_unicode_all(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
+            if d_msg.split(" detected at line ", 1)[0] in raw_uni_msgs:
+                m_cp = re.search(r"U\+([0-9A-F]{4,6})", d_msg)
+                if m_cp and chr(int(m_cp.group(1), 16)) in text:
+                    continue
+                if not m_cp and js in text:
+                    continue
+            sig = (js[:80], d_msg)
+            if sig in seen_dec_uni:
+                continue
+            seen_dec_uni.add(sig)
+            findings.append(_make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), f"JSON-escaped {d_msg}", None))
+            dec_uni_count += 1
+            if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
+                break
+        if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
+            break
+
+    raw_sec_snips = {snip for _, snip in secret_hits}
+    seen_dec_sec: set[tuple[str, str]] = set()
+    dec_sec_count = 0
+    for js in _iter_json_strings(parsed):
+        for d_line, snippet in _find_inline_secrets(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
+            if snippet in raw_sec_snips:
+                raw_js_esc = json.dumps(js, ensure_ascii=False)[1:-1]
+                if raw_js_esc in text:
+                    continue
+                js_lines = js.splitlines()
+                d_txt = js_lines[d_line - 1] if 1 <= d_line <= len(js_lines) else js
+                if d_txt and d_txt in text:
+                    continue
+            sig = (js[:80], snippet)
+            if sig in seen_dec_sec:
+                continue
+            seen_dec_sec.add(sig)
+            findings.append(
+                _make_finding(
+                    "ERROR",
+                    "INLINE_SECRET",
+                    str(fp),
+                    f"Possible hardcoded secret/token in decoded JSON string ({snippet})",
+                    None,
+                )
+            )
+            dec_sec_count += 1
+            if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
+                break
+        if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
+            break
+
+
+def _lint_json_file(
+    fp: Path,
+    resolved: Path,
+    text: str,
+    uni_hits: list[tuple[int, str]],
+    secret_hits: list[tuple[int, str]],
+    findings: list[dict[str, Any]],
+    reported_plugin_jsons: set[Path] | None,
+    *,
+    in_test_dir: bool,
+    eff_skip_security: bool,
+    eff_skip_mcp: bool,
+) -> None:
+    """Run JSON validity, runner, decoded-string, security, and MCP schema checks."""
+    unpinned = False
+    json_ok = False
+    parsed: Any = None
     try:
-        resolved = fp.resolve()
-    except OSError as exc:
-        findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
+        if fp.name.lower() == "plugin.json":
+            parsed = json.loads(strip_jsonc(text))
+            if not isinstance(parsed, dict):
+                raise ValueError(f"JSON root must be an object in {fp}")
+        else:
+            parsed = json.loads(text)
+        json_ok = True
+        if not in_test_dir:
+            unpinned = _check_json_unpinned_runners(parsed)
+    except Exception as exc:
+        if not (reported_plugin_jsons and resolved in reported_plugin_jsons):
+            findings.append({"severity": "ERROR", "code": "MALFORMED_JSON", "path": str(fp), "message": f"Invalid JSON: {exc}"})
+    if not in_test_dir and not json_ok and not unpinned and has_unpinned_runner(text):
+        unpinned = True
+    if unpinned:
+        findings.append({"severity": "WARNING", "code": "UNPINNED_RUNNER", "path": str(fp), "message": "Unpinned npx/pnpx/bunx/uvx/pipx runner detected"})
+    if not json_ok:
         return
-    if resolved in seen_files:
-        return
-    seen_files.add(resolved)
-    ext = fp.suffix.lower()
-    text_exts = {
-        ".md", ".mdc", ".py", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".json", ".html", ".htm",
-        ".sh", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".env", ".xml", ".bat", ".cmd", ".txt",
-    }
-    is_text_file = ext in text_exts or fp.name.lower() in (".env", ".cursorrules")
-    if not is_text_file:
-        return
-    try:
-        fsize = fp.stat().st_size
-    except OSError as exc:
-        findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
-        return
-    if fsize > MAX_LINT_FILE_BYTES:
-        findings.append(
-            {
-                "severity": "WARNING",
-                "code": "FILE_TOO_LARGE_TO_LINT",
-                "path": str(fp),
-                "message": f"File is {fsize} bytes (> {MAX_LINT_FILE_BYTES}); skipped text/AST lint",
-            }
-        )
-        return
-    try:
-        raw_bytes = fp.read_bytes()
-    except OSError as exc:
-        findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
-        return
+    if not in_test_dir:
+        _lint_json_decoded_strings(fp, parsed, text, uni_hits, secret_hits, findings)
+    if not eff_skip_security:
+        for sk, snip in _find_json_env_secrets(parsed)[:5]:
+            findings.append({"severity": "ERROR", "code": "INLINE_SECRET", "path": str(fp), "message": f"Hardcoded secret in JSON container key {sk!r} ({snip})"})
+        rce_hits = _find_json_hooks_rce(parsed, _in_hooks=(fp.name.lower() == "hooks.json"))
+        if rce_hits:
+            findings.append({"severity": "ERROR", "code": "HOOK_OR_SCRIPT_RCE", "path": str(fp), "message": f"Dangerous hook command pattern(s): {', '.join(rce_hits)}"})
+        is_mcp = _is_mcp_json_context(parsed, fp)
+        if is_mcp:
+            for sev, msg in _find_mcp_transport_issues(parsed):
+                findings.append({"severity": sev, "code": "INSECURE_MCP_TRANSPORT", "path": str(fp), "message": msg})
+        if fp.name.lower() == "config.json":
+            posture_flags = _find_permissive_host_posture(parsed)
+            if posture_flags:
+                findings.append({"severity": "WARNING", "code": "PERMISSIVE_HOST_POSTURE", "path": str(fp), "message": f"Permissive userSettings combination: {', '.join(posture_flags)}"})
+        if is_mcp:
+            pi_json_text = strip_jsonc(text) if fp.name.lower() == "plugin.json" else text
+            for sev, msg in _find_prompt_injection_markers(pi_json_text, is_json=True, max_hits=_MAX_MULTI_HITS_PER_FILE):
+                findings.append(_make_finding(sev, "PROMPT_INJECTION_MARKER", str(fp), msg, _extract_line_from_message(msg)))
+    if not eff_skip_mcp:
+        for sev, code, msg, line_no in _find_mcp_tool_schema_issues(parsed, fp, text):
+            findings.append(_make_finding(sev, code, str(fp), msg, line_no))
+        if _is_mcp_json_context(parsed, fp):
+            for sev, msg, line_no in _find_mcp_json_wildcard_bind(parsed, text):
+                findings.append(_make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no))
+            for sev, msg, line_no in _find_mcp_shell_exec_from_args(parsed, text):
+                findings.append(_make_finding(sev, "MCP_SHELL_EXEC_FROM_ARGS", str(fp), msg, line_no))
 
-    if (
-        (ext in (".md", ".mdc") and (fp.name in ("GEMINI.md", "AGENTS.md", "CLAUDE.md") or fp.parent.name == "rules"))
-        or fp.name.lower() == ".cursorrules"
-    ):
-        if len(raw_bytes) > 24000:
-            findings.append(
-                {
-                    "severity": "WARNING",
-                    "code": "RULE_OVER_24KB",
-                    "path": str(fp),
-                    "message": f"Rule file is {len(raw_bytes)} bytes (> 24000); only the first 24000 bytes are loaded",
-                }
-            )
 
-    if ext == ".ps1":
-        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
-        has_non_ascii = any(b >= 0x80 for b in raw_bytes)
-        if has_non_ascii and not has_bom:
-            findings.append(
-                {
-                    "severity": "WARNING",
-                    "code": "PS51_MISSING_BOM",
-                    "path": str(fp),
-                    "message": "Non-ASCII .ps1 file without UTF-8 BOM (PS 5.1 reads as Windows-1252)",
-                }
-            )
-
-    text_bytes = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
-    text = text_bytes.decode("utf-8", errors="replace")
-
-    ignored_by_line = _parse_test_ignore_pragmas(text) if allow_test_pragmas else {}
-
-    eff_skip_security = skip_security_deep or in_test_dir
-    eff_skip_mcp = skip_mcp_deep or in_test_dir
-
-    uni_hits = [] if in_test_dir else _find_invisible_unicode_all(text, max_hits=_MAX_MULTI_HITS_PER_FILE)
-    for uni_line, uni_msg in uni_hits:
-        findings.append(
-            _make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), uni_msg, uni_line)
-        )
-
-    secret_hits = [] if in_test_dir else _find_inline_secrets(text, max_hits=_MAX_MULTI_HITS_PER_FILE)
-    for line_no, snippet in secret_hits:
-        findings.append(
-            _make_finding(
-                "ERROR",
-                "INLINE_SECRET",
-                str(fp),
-                f"Possible hardcoded secret/token at line {line_no} ({snippet})",
-                line_no,
-            )
-        )
-
-    if ext == ".json":
-        unpinned = False
-        json_ok = False
-        parsed: Any = None
-        try:
-            if fp.name.lower() == "plugin.json":
-                parsed = json.loads(strip_jsonc(text))
-                if not isinstance(parsed, dict):
-                    raise ValueError(f"JSON root must be an object in {fp}")
-            else:
-                parsed = json.loads(text)
-            json_ok = True
-            if not in_test_dir:
-                unpinned = _check_json_unpinned_runners(parsed)
-        except Exception as exc:
-            if not (reported_plugin_jsons and resolved in reported_plugin_jsons):
-                findings.append(
-                    {
-                        "severity": "ERROR",
-                        "code": "MALFORMED_JSON",
-                        "path": str(fp),
-                        "message": f"Invalid JSON: {exc}",
-                    }
-                )
-        if not in_test_dir and not json_ok and not unpinned and has_unpinned_runner(text):
-            unpinned = True
-        if unpinned:
-            findings.append(
-                {
-                    "severity": "WARNING",
-                    "code": "UNPINNED_RUNNER",
-                    "path": str(fp),
-                    "message": "Unpinned npx/pnpx/bunx/uvx/pipx runner detected",
-                }
-            )
-        if json_ok and not in_test_dir:
-            raw_uni_msgs = {msg.split(" detected at line ", 1)[0] for _, msg in uni_hits}
-            seen_dec_uni: set[tuple[str, str]] = set()
-            dec_uni_count = 0
-            for js in _iter_json_strings(parsed):
-                for d_line, d_msg in _find_invisible_unicode_all(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
-                    if d_msg.split(" detected at line ", 1)[0] in raw_uni_msgs:
-                        m_cp = re.search(r"U\+([0-9A-F]{4,6})", d_msg)
-                        if m_cp and chr(int(m_cp.group(1), 16)) in text:
-                            continue
-                        if not m_cp and js in text:
-                            continue
-                    sig = (js[:80], d_msg)
-                    if sig in seen_dec_uni:
-                        continue
-                    seen_dec_uni.add(sig)
-                    findings.append(
-                        _make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), f"JSON-escaped {d_msg}", None)
-                    )
-                    dec_uni_count += 1
-                    if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
-                        break
-                if dec_uni_count >= _MAX_MULTI_HITS_PER_FILE:
-                    break
-            raw_sec_snips = {snip for _, snip in secret_hits}
-            seen_dec_sec: set[tuple[str, str]] = set()
-            dec_sec_count = 0
-            for js in _iter_json_strings(parsed):
-                for d_line, snippet in _find_inline_secrets(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
-                    if snippet in raw_sec_snips:
-                        # Only suppress if the decoded string contains no \uXXXX-escaped secret form
-                        raw_js_esc = json.dumps(js, ensure_ascii=False)[1:-1]
-                        if raw_js_esc in text:
-                            continue
-                        # Also check if any raw secret line literally contains the decoded line's non-escaped secret
-                        js_lines = js.splitlines()
-                        d_txt = js_lines[d_line - 1] if 1 <= d_line <= len(js_lines) else js
-                        if d_txt and d_txt in text:
-                            continue
-                    sig = (js[:80], snippet)
-                    if sig in seen_dec_sec:
-                        continue
-                    seen_dec_sec.add(sig)
-                    findings.append(
-                        _make_finding(
-                            "ERROR",
-                            "INLINE_SECRET",
-                            str(fp),
-                            f"Possible hardcoded secret/token in decoded JSON string ({snippet})",
-                            None,
-                        )
-                    )
-                    dec_sec_count += 1
-                    if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
-                        break
-                if dec_sec_count >= _MAX_MULTI_HITS_PER_FILE:
-                    break
-        if json_ok and not eff_skip_security:
-            env_secrets = _find_json_env_secrets(parsed)
-            for sk, snip in env_secrets[:5]:
-                findings.append(
-                    {
-                        "severity": "ERROR",
-                        "code": "INLINE_SECRET",
-                        "path": str(fp),
-                        "message": f"Hardcoded secret in JSON container key {sk!r} ({snip})",
-                    }
-                )
-            rce_hits = _find_json_hooks_rce(parsed, _in_hooks=(fp.name.lower() == "hooks.json"))
-            if rce_hits:
-                findings.append(
-                    {
-                        "severity": "ERROR",
-                        "code": "HOOK_OR_SCRIPT_RCE",
-                        "path": str(fp),
-                        "message": f"Dangerous hook command pattern(s): {', '.join(rce_hits)}",
-                    }
-                )
-            if _is_mcp_json_context(parsed, fp):
-                for sev, msg in _find_mcp_transport_issues(parsed):
-                    findings.append(
-                        {
-                            "severity": sev,
-                            "code": "INSECURE_MCP_TRANSPORT",
-                            "path": str(fp),
-                            "message": msg,
-                        }
-                    )
-            if fp.name.lower() == "config.json":
-                posture_flags = _find_permissive_host_posture(parsed)
-                if posture_flags:
-                    findings.append(
-                        {
-                            "severity": "WARNING",
-                            "code": "PERMISSIVE_HOST_POSTURE",
-                            "path": str(fp),
-                            "message": f"Permissive userSettings combination: {', '.join(posture_flags)}",
-                        }
-                    )
-            if _is_mcp_json_context(parsed, fp):
-                pi_json_text = strip_jsonc(text) if fp.name.lower() == "plugin.json" else text
-                for sev, msg in _find_prompt_injection_markers(pi_json_text, is_json=True, max_hits=_MAX_MULTI_HITS_PER_FILE):
-                    findings.append(
-                        _make_finding(sev, "PROMPT_INJECTION_MARKER", str(fp), msg, _extract_line_from_message(msg))
-                    )
-        if json_ok and not eff_skip_mcp:
-            for sev, code, msg, line_no in _find_mcp_tool_schema_issues(parsed, fp, text):
-                findings.append(_make_finding(sev, code, str(fp), msg, line_no))
-            if _is_mcp_json_context(parsed, fp):
-                for sev, msg, line_no in _find_mcp_json_wildcard_bind(parsed, text):
-                    findings.append(
-                        _make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no)
-                    )
-                for sev, msg, line_no in _find_mcp_shell_exec_from_args(parsed, text):
-                    findings.append(_make_finding(sev, "MCP_SHELL_EXEC_FROM_ARGS", str(fp), msg, line_no))
-    elif ext in {".sh", ".ps1", ".bat", ".cmd"}:
-        if not in_test_dir and _has_unpinned_shell_runner(text):
-            findings.append(
-                {
-                    "severity": "WARNING",
-                    "code": "UNPINNED_RUNNER",
-                    "path": str(fp),
-                    "message": "Unpinned npx/pnpx/bunx/uvx/pipx runner detected",
-                }
-            )
-        if not eff_skip_security:
-            rce_hits = _find_shell_rce_hazards(text, skip_comments=True)
-            if rce_hits:
-                findings.append(
-                    {
-                        "severity": "ERROR",
-                        "code": "HOOK_OR_SCRIPT_RCE",
-                        "path": str(fp),
-                        "message": f"Dangerous shell/script RCE pattern(s): {', '.join(rce_hits)}",
-                    }
-                )
-    elif (ext in (".md", ".mdc", ".txt") or fp.name.lower() == ".cursorrules") and not eff_skip_security:
-        for sev, msg in _find_prompt_injection_markers(text, max_hits=_MAX_MULTI_HITS_PER_FILE):
-            findings.append(
-                _make_finding(sev, "PROMPT_INJECTION_MARKER", str(fp), msg, _extract_line_from_message(msg))
-            )
-
+def _lint_code_syntax_and_mcp(
+    fp: Path,
+    ext: str,
+    raw_bytes: bytes,
+    text: str,
+    findings: list[dict[str, Any]],
+    ignored_by_line: dict[int, set[str]],
+    *,
+    skip_external_syntax: bool,
+    eff_skip_security: bool,
+    eff_skip_mcp: bool,
+    skipped_syntax: list[dict[str, str]] | None,
+) -> None:
+    """Run Python AST / external syntax checks and code-level MCP CVE-class checks."""
     if ext == ".py":
         try:
             tree = ast.parse(raw_bytes, filename=str(fp))
@@ -616,24 +475,132 @@ def _lint_file(
     if not eff_skip_mcp:
         if ext in (".py", ".js", ".mjs", ".cjs", ".ts"):
             for sev, msg, line_no in _find_mcp_code_wildcard_and_origin_issues(text, ext):
-                findings.append(
-                    _make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no)
-                )
+                findings.append(_make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no))
             for sev, msg, line_no in _find_mcp_stdio_no_clean_shutdown(text, ext):
                 findings.append(_make_finding(sev, "MCP_STDIO_NO_CLEAN_SHUTDOWN", str(fp), msg, line_no))
         if ext in (".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".py"):
             for sev, msg, line_no in _find_mcp_app_unsafe_html(text, ext):
                 findings.append(_make_finding(sev, "MCP_APP_UNSAFE_HTML", str(fp), msg, line_no))
 
+
+def _lint_file(
+    fp: Path,
+    findings: list[dict[str, Any]],
+    seen_files: set[Path],
+    reported_plugin_jsons: set[Path] | None = None,
+    *,
+    skip_external_syntax: bool = False,
+    skip_security_deep: bool = False,
+    skip_mcp_deep: bool = False,
+    in_test_dir: bool = False,
+    allow_test_pragmas: bool = False,
+    skipped_syntax: list[dict[str, str]] | None = None,
+) -> None:
+    file_findings_start = len(findings)
+    if is_link_or_junction(fp) or not fp.is_file():
+        return
+    try:
+        resolved = fp.resolve()
+    except OSError as exc:
+        findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
+        return
+    if resolved in seen_files:
+        return
+    seen_files.add(resolved)
+    ext = fp.suffix.lower()
+    text_exts = {
+        ".md", ".mdc", ".py", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".json", ".html", ".htm",
+        ".sh", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".env", ".xml", ".bat", ".cmd", ".txt",
+    }
+    if ext not in text_exts and fp.name.lower() not in (".env", ".cursorrules"):
+        return
+    try:
+        fsize = fp.stat().st_size
+    except OSError as exc:
+        findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
+        return
+    if fsize > MAX_LINT_FILE_BYTES:
+        findings.append(
+            {
+                "severity": "WARNING",
+                "code": "FILE_TOO_LARGE_TO_LINT",
+                "path": str(fp),
+                "message": f"File is {fsize} bytes (> {MAX_LINT_FILE_BYTES}); skipped text/AST lint",
+            }
+        )
+        return
+    try:
+        raw_bytes = fp.read_bytes()
+    except OSError as exc:
+        findings.append({"severity": "ERROR", "code": "READ_ERROR", "path": str(fp), "message": str(exc)})
+        return
+
+    if (
+        (ext in (".md", ".mdc") and (fp.name in ("GEMINI.md", "AGENTS.md", "CLAUDE.md") or fp.parent.name == "rules"))
+        or fp.name.lower() == ".cursorrules"
+    ) and len(raw_bytes) > 24000:
+        findings.append(
+            {
+                "severity": "WARNING",
+                "code": "RULE_OVER_24KB",
+                "path": str(fp),
+                "message": f"Rule file is {len(raw_bytes)} bytes (> 24000); only the first 24000 bytes are loaded",
+            }
+        )
+
+    if ext == ".ps1" and any(b >= 0x80 for b in raw_bytes) and not raw_bytes.startswith(b"\xef\xbb\xbf"):
+        findings.append(
+            {
+                "severity": "WARNING",
+                "code": "PS51_MISSING_BOM",
+                "path": str(fp),
+                "message": "Non-ASCII .ps1 file without UTF-8 BOM (PS 5.1 reads as Windows-1252)",
+            }
+        )
+
+    text_bytes = raw_bytes[3:] if raw_bytes.startswith(b"\xef\xbb\xbf") else raw_bytes
+    text = text_bytes.decode("utf-8", errors="replace")
+    ignored_by_line = _parse_test_ignore_pragmas(text) if allow_test_pragmas else {}
+    eff_skip_security = skip_security_deep or in_test_dir
+    eff_skip_mcp = skip_mcp_deep or in_test_dir
+
+    uni_hits = [] if in_test_dir else _find_invisible_unicode_all(text, max_hits=_MAX_MULTI_HITS_PER_FILE)
+    for uni_line, uni_msg in uni_hits:
+        findings.append(_make_finding("ERROR", "INVISIBLE_UNICODE", str(fp), uni_msg, uni_line))
+
+    secret_hits = [] if in_test_dir else _find_inline_secrets(text, max_hits=_MAX_MULTI_HITS_PER_FILE)
+    for line_no, snippet in secret_hits:
+        findings.append(_make_finding("ERROR", "INLINE_SECRET", str(fp), f"Possible hardcoded secret/token at line {line_no} ({snippet})", line_no))
+
+    if ext == ".json":
+        _lint_json_file(
+            fp, resolved, text, uni_hits, secret_hits, findings, reported_plugin_jsons,
+            in_test_dir=in_test_dir, eff_skip_security=eff_skip_security, eff_skip_mcp=eff_skip_mcp,
+        )
+    elif ext in {".sh", ".ps1", ".bat", ".cmd"}:
+        if not in_test_dir and _has_unpinned_shell_runner(text):
+            findings.append({"severity": "WARNING", "code": "UNPINNED_RUNNER", "path": str(fp), "message": "Unpinned npx/pnpx/bunx/uvx/pipx runner detected"})
+        if not eff_skip_security:
+            rce_hits = _find_shell_rce_hazards(text, skip_comments=True)
+            if rce_hits:
+                findings.append({"severity": "ERROR", "code": "HOOK_OR_SCRIPT_RCE", "path": str(fp), "message": f"Dangerous shell/script RCE pattern(s): {', '.join(rce_hits)}"})
+    elif (ext in (".md", ".mdc", ".txt") or fp.name.lower() == ".cursorrules") and not eff_skip_security:
+        for sev, msg in _find_prompt_injection_markers(text, max_hits=_MAX_MULTI_HITS_PER_FILE):
+            findings.append(_make_finding(sev, "PROMPT_INJECTION_MARKER", str(fp), msg, _extract_line_from_message(msg)))
+
+    _lint_code_syntax_and_mcp(
+        fp, ext, raw_bytes, text, findings, ignored_by_line,
+        skip_external_syntax=skip_external_syntax,
+        eff_skip_security=eff_skip_security,
+        eff_skip_mcp=eff_skip_mcp,
+        skipped_syntax=skipped_syntax,
+    )
+
     if ignored_by_line:
-        kept: list[dict[str, Any]] = []
-        for f in findings[file_findings_start:]:
-            f_line = f.get("line")
-            f_code = f.get("code")
-            if isinstance(f_line, int) and not isinstance(f_line, bool) and f_code in ignored_by_line.get(f_line, ()):
-                continue
-            kept.append(f)
-        findings[file_findings_start:] = kept
+        findings[file_findings_start:] = [
+            f for f in findings[file_findings_start:]
+            if not (isinstance(f.get("line"), int) and not isinstance(f.get("line"), bool) and f.get("code") in ignored_by_line.get(f["line"], ()))
+        ]
 
 
 def _lint_dir_files(
@@ -1069,11 +1036,15 @@ def _check_cross_harness_collisions(
 
 
 def cmd_lint(args: argparse.Namespace) -> int:
-    try:
-        harnesses = parse_harnesses(getattr(args, "harness", "antigravity"))
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+    raw_harness_arg = getattr(args, "harness", None)
+    req_harnesses: tuple[str, ...] | None = None
+    if raw_harness_arg is not None:
+        try:
+            req_harnesses = parse_harnesses(raw_harness_arg)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    harnesses = req_harnesses if req_harnesses is not None else ("antigravity",)
     workspace = Path(args.workspace).expanduser() if getattr(args, "workspace", None) else None
     pins_arg = getattr(args, "pins", None)
     pin_data: dict[str, Any] | None = None
@@ -1097,6 +1068,26 @@ def cmd_lint(args: argparse.Namespace) -> int:
         except Exception as exc:
             print(f"ERROR: failed to parse inventory JSON {inv_path}: {exc}", file=sys.stderr)
             return 2
+        if req_harnesses is not None:
+            raw_inv_harnesses = inv.get("harnesses")
+            if "harnesses" not in inv or not isinstance(raw_inv_harnesses, (list, str)):
+                print(
+                    f"ERROR: malformed or missing inventory.json harnesses: {raw_inv_harnesses!r}",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                inv_harnesses = parse_harnesses(raw_inv_harnesses)
+            except ValueError as exc:
+                print(f"ERROR: malformed inventory.json harnesses: {exc}", file=sys.stderr)
+                return 2
+            if set(req_harnesses) != set(inv_harnesses):
+                print(
+                    f"ERROR: --harness mismatch: requested {list(req_harnesses)} vs inventory.json {list(inv_harnesses)}",
+                    file=sys.stderr,
+                )
+                return 2
+            harnesses = inv_harnesses
     else:
         home = Path(args.home).expanduser() if args.home else Path.home()
         inv, _ = scan_inventory(home, [], harnesses=harnesses, workspace=workspace)
@@ -1189,7 +1180,7 @@ def cmd_lint(args: argparse.Namespace) -> int:
                         raise ValueError(f"target root {resolved_root_path} resolves to non-directory {resolved_target}")
                     follow_root_links = True
                 pin_roots = [resolved_root_path]
-            elif args.inventory and not args.home and not getattr(args, "workspace", None):
+            elif args.inventory and not args.home:
                 if "candidate_roots" in inv:
                     inv_roots = inv["candidate_roots"]
                     if not isinstance(inv_roots, list) or any(not isinstance(r, str) for r in inv_roots):
@@ -1204,6 +1195,23 @@ def cmd_lint(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                 pin_roots = [Path(r) for r in inv_roots]
+                ws_arg = getattr(args, "workspace", None)
+                if ws_arg:
+                    ws_arg_res = Path(ws_arg).expanduser().resolve()
+                    inv_ws_raw = inv.get("workspace")
+                    inv_ws_res = (
+                        Path(inv_ws_raw).expanduser().resolve()
+                        if isinstance(inv_ws_raw, str) and inv_ws_raw.strip()
+                        else None
+                    )
+                    if inv_ws_res is None or ws_arg_res != inv_ws_res:
+                        ws_only = get_candidate_roots(Path.home(), harnesses=pin_harnesses, workspace=ws_arg_res)
+                        seen_pr = {os.path.normcase(os.path.normpath(str(p))) for p in pin_roots}
+                        for rk, rp in ws_only.items():
+                            rp_norm = os.path.normcase(os.path.normpath(str(rp)))
+                            if rk.startswith("ws_") and rp_norm not in seen_pr:
+                                pin_roots.append(rp)
+                                seen_pr.add(rp_norm)
             else:
                 pin_home = home if home is not None else (Path(args.home).expanduser() if args.home else Path.home())
                 inv_ws_raw = inv.get("workspace") if args.inventory else None

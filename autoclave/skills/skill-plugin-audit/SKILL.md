@@ -30,7 +30,7 @@ See [references/rubric-and-tdd.md](references/rubric-and-tdd.md) for the `(scope
 
 1. **Phase 0 — Pre-Flight** (`<SKILL_DIR>` = this folder):
    - Common flags (`snapshot`/`pin`/`inventory`/`lint`/`verify`): `--target <spec>`, `--harness <csv|all>` (default `antigravity`), `--workspace <dir>`.
-   - `inventory`: `--owner <name>`. `pin`: `--out <path>` (TOFU baseline; `--allow-errors`, `--allow-in-root`) or `--pins <path> --update <selector>` (re-approve item or `<server>/` prefix). `lint`: optional `--pins <path>` for drift/rug-pull checks; scans `tests/` by default (`--exclude-tests` skips); AST covers `os.exec*`/`spawn*`, `asyncio.create_subprocess_shell`, insecure `ssl`.
+   - `inventory`: `--owner <name>`. `pin`: `--out <path>` (TOFU baseline; `--allow-errors`, `--allow-in-root`, `--exclude-tests`, `--include-disabled`) or `--pins <path> --update <selector>` (re-approve item or `<server>/` prefix). `lint`: optional `--pins <path>` for drift/rug-pull checks and `--sarif-out <path>` for SARIF 2.1.0 output; scans `tests/` by default (`--exclude-tests` skips).
    ```
    # pass --target <spec> on single-target
    python -B <SKILL_DIR>/scripts/audit_tools.py snapshot --out <AUDIT_DIR>/raw/pre_hashes.json

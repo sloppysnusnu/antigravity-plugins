@@ -202,10 +202,17 @@ def _match_skill_artifact(
         elif norm_rel_low.startswith("references/") or norm_rel_low.startswith("scripts/"):
             rel_from_skill = norm_rel
         else:
+            expected_prefix_tail = (
+                f"/{skill_dir.parent.name.lower()}/skills"
+                if skill_dir.name.lower() == "skills" and skill_dir.parent.name
+                else f"/{skill_dir.name.lower()}"
+            )
             for marker in ("/references/", "/scripts/"):
                 idx = norm_low.find(marker)
                 if idx != -1:
-                    rel_from_skill = urllib.parse.unquote(norm[idx + 1 :])
+                    prefix_before = f"/{norm_low[:idx]}"
+                    if prefix_before.endswith(expected_prefix_tail):
+                        rel_from_skill = urllib.parse.unquote(norm[idx + 1 :])
                     break
 
     if rel_from_skill:
@@ -226,7 +233,12 @@ def _extract_command_skill_scripts(cmd_text: str, skill_dir: Path) -> list[str]:
     if not scripts_dir.is_dir():
         return []
     cmd_norm = cmd_text.replace("\\", "/").lower()
-    cmd_dec = urllib.parse.unquote(cmd_norm)
+    cmd_dec = cmd_norm
+    for _ in range(3):
+        nxt_d = urllib.parse.unquote(cmd_dec).replace("\\", "/")
+        if nxt_d == cmd_dec:
+            break
+        cmd_dec = nxt_d
     hits: list[str] = []
     for sf in sorted(scripts_dir.rglob("*")):
         if not sf.is_file():
@@ -234,7 +246,7 @@ def _extract_command_skill_scripts(cmd_text: str, skill_dir: Path) -> list[str]:
         rel_posix = sf.relative_to(skill_dir).as_posix()
         rel_low = rel_posix.lower()
         abs_low = _norm_slash_path(str(sf.resolve())).lower()
-        abs_pat = rf"(?:(?<=file:///)|(?<![a-z0-9_./:-])){re.escape(abs_low)}(?![a-z0-9_.-])"
+        abs_pat = rf"(?:(?<=file:///)|(?<=file://localhost/)|(?<=//\?/)|(?<![a-z0-9_./:-])){re.escape(abs_low)}(?![a-z0-9_.-])"
         rel_pat = rf"(?:^|(?<=[\s\"'`=;|&(])|(?<=\./)){re.escape(rel_low)}(?![a-z0-9_.-])"
         if re.search(abs_pat, cmd_norm) or re.search(rel_pat, cmd_norm) or (
             cmd_dec != cmd_norm and (re.search(abs_pat, cmd_dec) or re.search(rel_pat, cmd_dec))
@@ -420,7 +432,7 @@ def analyze_transcript_adherence(
     refs_basenames_low = {r.rsplit("/", 1)[-1].lower() for r in refs_sorted}
     for rr in req_refs:
         required_checks += 1
-        rr_norm = _norm_slash_path(rr).lower()
+        rr_norm = posixpath.normpath(_norm_slash_path(rr)).lower()
         if rr_norm in refs_low or rr_norm in refs_basenames_low or f"references/{rr_norm}" in refs_low:
             passed_checks += 1
         else:

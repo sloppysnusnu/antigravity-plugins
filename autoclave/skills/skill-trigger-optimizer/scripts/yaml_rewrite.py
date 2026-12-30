@@ -158,12 +158,7 @@ def _unquote_yaml_key(raw_key: str) -> str:
         val, err = _lib_yaml_frontmatter._parse_yaml_double_quoted(k)
         if err is None and val is not None:
             return val
-        try:
-            jval = json.loads(k)
-            if isinstance(jval, str):
-                return jval
-        except Exception:
-            return k[1:-1]
+        raise ValueError(f"Malformed double-quoted YAML key {k!r}: {err}")
     if len(k) >= 2 and k[0] == "'" and k[-1] == "'":
         return k[1:-1].replace("''", "'")
     return k
@@ -295,7 +290,8 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
             j += 1
         if colon_rel == -1:
             continue
-        key_name = _unquote_yaml_key(seg[k_start:colon_rel])
+        raw_k_slice = _lib_yaml_frontmatter.flow._strip_flow_comments(seg[k_start:colon_rel]).strip()
+        key_name = _unquote_yaml_key(raw_k_slice)
         if key_name == "description":
             if desc_val_span is not None:
                 raise ValueError("Duplicate top-level 'description:' key in YAML frontmatter.")
@@ -349,6 +345,98 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
     return fm_content[:vs] + scalar + fm_content[ve:]
 
 
+def _skip_description_value_lines(
+    fm_lines: list[str],
+    start_idx: int,
+    val_rest: str,
+    audit_mod: ModuleType,
+    adv_flow: Any,
+) -> int:
+    """Advance past all continuation lines belonging to a top-level `description:` value."""
+    i = start_idx
+    if val_rest.startswith(('"', "'")) and hasattr(audit_mod, "advance_yaml_quote_state"):
+        q_open = audit_mod.advance_yaml_quote_state(val_rest, val_rest[0], 1)
+        while q_open is not None and i < len(fm_lines):
+            q_open = audit_mod.advance_yaml_quote_state(fm_lines[i].rstrip("\r\n"), q_open, 0)
+            i += 1
+        return i
+    if val_rest.startswith(("{", "[")) and hasattr(audit_mod, "advance_yaml_flow_and_quote_state"):
+        fq_open, fd, f_can_q, f_prev_cq = adv_flow(val_rest, None, 0, 0, True, False)
+        while (fq_open is not None or fd > 0) and i < len(fm_lines):
+            fq_open, fd, f_can_q, f_prev_cq = adv_flow(
+                fm_lines[i].rstrip("\r\n"), fq_open, fd, 0, f_can_q, f_prev_cq
+            )
+            i += 1
+        return i
+    if (val_rest == "" or val_rest.startswith("#")) and hasattr(audit_mod, "advance_yaml_quote_state"):
+        peek = i
+        while peek < len(fm_lines):
+            p_line = fm_lines[peek]
+            p_strip = p_line.lstrip(" \t")
+            if p_strip.strip() == "" or p_strip.startswith("#"):
+                peek += 1
+                continue
+            if (len(p_line) - len(p_strip)) > 0 and p_strip.startswith(('"', "'")):
+                p_val = p_strip.rstrip("\r\n")
+                q_open = audit_mod.advance_yaml_quote_state(p_val, p_val[0], 1)
+                i = peek + 1
+                while q_open is not None and i < len(fm_lines):
+                    q_open = audit_mod.advance_yaml_quote_state(fm_lines[i].rstrip("\r\n"), q_open, 0)
+                    i += 1
+                return i
+            if (
+                (len(p_line) - len(p_strip)) > 0
+                and p_strip.startswith(("{", "["))
+                and hasattr(audit_mod, "advance_yaml_flow_and_quote_state")
+            ):
+                p_val = p_strip.rstrip("\r\n")
+                fq_open, fd, f_can_q, f_prev_cq = adv_flow(p_val, None, 0, 0, True, False)
+                i = peek + 1
+                while (fq_open is not None or fd > 0) and i < len(fm_lines):
+                    fq_open, fd, f_can_q, f_prev_cq = adv_flow(
+                        fm_lines[i].rstrip("\r\n"), fq_open, fd, 0, f_can_q, f_prev_cq
+                    )
+                    i += 1
+                return i
+            break
+        else:
+            return peek
+    while i < len(fm_lines):
+        nxt = fm_lines[i]
+        if nxt.strip() == "":
+            j = i + 1
+            while j < len(fm_lines) and fm_lines[j].strip() == "":
+                j += 1
+            if j < len(fm_lines) and (fm_lines[j].startswith(" ") or fm_lines[j].startswith("\t")):
+                i += 1
+                continue
+            break
+        if nxt.startswith(" ") or nxt.startswith("\t"):
+            i += 1
+            continue
+        break
+    return i
+
+
+def _extract_top_level_desc(line_noeol: str, audit_mod: ModuleType) -> tuple[bool, str]:
+    """Return `(is_desc_line, val_rest)` for a column-0 frontmatter line."""
+    km_top = audit_mod.YAML_KEY_LINE_RE.match(line_noeol) if hasattr(audit_mod, "YAML_KEY_LINE_RE") else None
+    if km_top:
+        if km_top.group(1) is not None:
+            top_key = _unquote_yaml_key(f'"{km_top.group(1)}"')
+        elif km_top.group(2) is not None:
+            top_key = _unquote_yaml_key(f"'{km_top.group(2)}'")
+        else:
+            top_key = (km_top.group(3) or "").strip()
+        if top_key == "description":
+            return True, (km_top.group(4) or "").strip()
+        return False, ""
+    m_desc = re.match(r"""^(?:description|"description"|'description')[ \t]*:[ \t]*(.*)$""", line_noeol)
+    if m_desc:
+        return True, m_desc.group(1).strip()
+    return False, ""
+
+
 def replace_frontmatter_description(
     raw_text: str,
     new_desc: str,
@@ -368,7 +456,6 @@ def replace_frontmatter_description(
 
     bom = "\ufeff" if raw_text.startswith("\ufeff") else ""
     body_text = raw_text[1:] if bom else raw_text
-    eol = "\r\n" if "\r\n" in body_text else "\n"
     if hasattr(audit_mod, "split_frontmatter_block"):
         fm_body, fm_len, unclosed = audit_mod.split_frontmatter_block(body_text)
         if fm_body is None:
@@ -530,94 +617,13 @@ def replace_frontmatter_description(
             new_fm.append(line)
             i += 1
             continue
-        is_desc_line = False
-        val_rest = ""
-        if indent == 0:
-            km_top = audit_mod.YAML_KEY_LINE_RE.match(line_noeol) if hasattr(audit_mod, "YAML_KEY_LINE_RE") else None
-            if km_top:
-                if km_top.group(1) is not None:
-                    top_key = _unquote_yaml_key(f'"{km_top.group(1)}"')
-                elif km_top.group(2) is not None:
-                    top_key = _unquote_yaml_key(f"'{km_top.group(2)}'")
-                else:
-                    top_key = (km_top.group(3) or "").strip()
-                if top_key == "description":
-                    is_desc_line = True
-                    val_rest = (km_top.group(4) or "").strip()
-            else:
-                m_desc = re.match(r"""^(?:description|"description"|'description')[ \t]*:[ \t]*(.*)$""", line_noeol)
-                if m_desc:
-                    is_desc_line = True
-                    val_rest = m_desc.group(1).strip()
+        is_desc_line, val_rest = _extract_top_level_desc(line_noeol, audit_mod) if indent == 0 else (False, "")
         if is_desc_line:
             if replaced:
                 raise ValueError("Duplicate top-level 'description:' key in YAML frontmatter.")
             replaced = True
             new_fm.extend(_format_yaml_description_lines(new_desc, eol))
-            i += 1
-            if val_rest.startswith(('"', "'")) and hasattr(audit_mod, "advance_yaml_quote_state"):
-                q_open = audit_mod.advance_yaml_quote_state(val_rest, val_rest[0], 1)
-                while q_open is not None and i < len(fm_lines):
-                    q_open = audit_mod.advance_yaml_quote_state(fm_lines[i].rstrip("\r\n"), q_open, 0)
-                    i += 1
-            elif val_rest.startswith(("{", "[")) and hasattr(audit_mod, "advance_yaml_flow_and_quote_state"):
-                fq_open, fd, f_can_q, f_prev_cq = _adv_flow(val_rest, None, 0, 0, True, False)
-                while (fq_open is not None or fd > 0) and i < len(fm_lines):
-                    fq_open, fd, f_can_q, f_prev_cq = _adv_flow(
-                        fm_lines[i].rstrip("\r\n"), fq_open, fd, 0, f_can_q, f_prev_cq
-                    )
-                    i += 1
-            else:
-                if (val_rest == "" or val_rest.startswith("#")) and hasattr(audit_mod, "advance_yaml_quote_state"):
-                    peek = i
-                    while peek < len(fm_lines):
-                        p_line = fm_lines[peek]
-                        p_strip = p_line.lstrip(" \t")
-                        if p_strip.strip() == "" or p_strip.startswith("#"):
-                            peek += 1
-                            continue
-                        if (len(p_line) - len(p_strip)) > 0 and p_strip.startswith(('"', "'")):
-                            p_val = p_strip.rstrip("\r\n")
-                            q_open = audit_mod.advance_yaml_quote_state(p_val, p_val[0], 1)
-                            i = peek + 1
-                            while q_open is not None and i < len(fm_lines):
-                                q_open = audit_mod.advance_yaml_quote_state(fm_lines[i].rstrip("\r\n"), q_open, 0)
-                                i += 1
-                            break
-                        if (
-                            (len(p_line) - len(p_strip)) > 0
-                            and p_strip.startswith(("{", "["))
-                            and hasattr(audit_mod, "advance_yaml_flow_and_quote_state")
-                        ):
-                            p_val = p_strip.rstrip("\r\n")
-                            fq_open, fd, f_can_q, f_prev_cq = _adv_flow(p_val, None, 0, 0, True, False)
-                            i = peek + 1
-                            while (fq_open is not None or fd > 0) and i < len(fm_lines):
-                                fq_open, fd, f_can_q, f_prev_cq = _adv_flow(
-                                    fm_lines[i].rstrip("\r\n"), fq_open, fd, 0, f_can_q, f_prev_cq
-                                )
-                                i += 1
-                            break
-                        break
-                    else:
-                        i = peek
-                        continue
-                    if i > peek:
-                        continue
-                while i < len(fm_lines):
-                    nxt = fm_lines[i]
-                    if nxt.strip() == "":
-                        j = i + 1
-                        while j < len(fm_lines) and fm_lines[j].strip() == "":
-                            j += 1
-                        if j < len(fm_lines) and (fm_lines[j].startswith(" ") or fm_lines[j].startswith("\t")):
-                            i += 1
-                            continue
-                        break
-                    if nxt.startswith(" ") or nxt.startswith("\t"):
-                        i += 1
-                        continue
-                    break
+            i = _skip_description_value_lines(fm_lines, i + 1, val_rest, audit_mod, _adv_flow)
             continue
         if indent == 0 and hasattr(audit_mod, "YAML_KEY_LINE_RE") and hasattr(audit_mod, "advance_yaml_flow_and_quote_state"):
             km_other = audit_mod.YAML_KEY_LINE_RE.match(line_noeol)

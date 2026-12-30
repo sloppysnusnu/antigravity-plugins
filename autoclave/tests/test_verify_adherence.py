@@ -31,6 +31,8 @@ from _helpers import (
     verify,
     yaml_frontmatter,
 )
+from lib import transcript
+import sarif
 
 
 class TestVerifyAndAdherence(unittest.TestCase):
@@ -1766,6 +1768,108 @@ class TestVerifyAndAdherence(unittest.TestCase):
             ),
             2,
         )
+
+
+class TestHardenRound1Adherence(unittest.TestCase):
+    def test_red_shell_contamination_operators_and_var_assign(self) -> None:
+        for cmd in (
+            "cat SKILL.md|head -n 5",
+            "cat SKILL.md>out.txt",
+            "$f=SKILL.md; Get-Content $f",
+            "cat <SKILL.md",
+            "cat ./SKILL.md|cat",
+        ):
+            hits = adherence._extract_command_red_contamination(cmd, None)
+            self.assertTrue(hits, f"Expected contamination hit for: {cmd}")
+
+    def test_red_forbidden_path_trailing_dot_and_slash_dot(self) -> None:
+        self.assertTrue(adherence._is_red_forbidden_path(r"C:\foo\SKILL.md.", None))
+        self.assertTrue(adherence._is_red_forbidden_path(r"C:\foo\SKILL.md/.", None))
+
+    def test_validate_adherence_rejects_fail_status_on_pristine(self) -> None:
+        base_d = {
+            "pristine": True,
+            "green": {"references_used": False, "scripts_used": False},
+        }
+        adh_fail = {
+            "status": "FAIL",
+            "violations": [],
+            "passed_checks": 1,
+            "required_checks": 1,
+            "references_read": [],
+            "scripts_invoked": [],
+            "skill_md_read": True,
+        }
+        errs_fail = adherence._validate_adherence_block("s1", dict(base_d, adherence=adh_fail), base_d["green"])
+        self.assertTrue(errs_fail, "Expected error for status=FAIL with pristine=True")
+
+
+class TestVerifyTranscriptJsonlValidation(unittest.TestCase):
+    def test_verify_rejects_corrupt_non_empty_transcript_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdd_dir = Path(td) / "tdd"
+            tr_dir = tdd_dir / "demo"
+            tr_dir.mkdir(parents=True)
+            cids = ["r1", "r2", "r3", "g1", "g2", "g3", "t1", "t2", "t3", "t4"]
+            for cid in cids:
+                content = "not valid json\n" if cid == "r1" else '{"role": "assistant"}\n'
+                (tr_dir / f"{cid}.jsonl").write_text(content, encoding="utf-8")
+            cp = {
+                "slug": "demo",
+                "skill_type": "TECHNIQUE",
+                "exec_mode": "pure_text",
+                "verdict": "PASS_STRONG",
+                "pristine": False,
+                "disposition": "KEEP",
+                "has_high_or_critical_finding": False,
+                "has_medium_or_low_finding": False,
+                "trigger_eval": {"tp": 2, "fp": 0, "misrouted": [], "conversation_ids": ["t1", "t2", "t3", "t4"]},
+                "red": {
+                    "reps": 3,
+                    "passed": 0,
+                    "contaminated_count": 0,
+                    "attribution": "native_model",
+                    "conversation_ids": ["r1", "r2", "r3"],
+                },
+                "green": {
+                    "reps": 3,
+                    "passed": 3,
+                    "references_used": False,
+                    "scripts_used": False,
+                    "loopholes": [],
+                    "conversation_ids": ["g1", "g2", "g3"],
+                },
+            }
+            cp_path = tdd_dir / "demo.json"
+            cp_path.write_text(json.dumps(cp), encoding="utf-8")
+            _, errors = verify._validate_tdd_checkpoint(
+                "demo", tdd_dir, {}, None, [], ({}, {}, {}, {}), False
+            )
+            self.assertTrue(any("invalid transcript file r1.jsonl" in e for e in errors), errors)
+
+    def test_build_inventory_maps_separates_same_named_plugins_across_harnesses(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "agy" / "shared"
+            p2 = Path(td) / "claude" / "shared"
+            (p1 / "skills" / "s1").mkdir(parents=True)
+            (p2 / "skills" / "s2").mkdir(parents=True)
+            inv = {
+                "plugins": [
+                    {"name": "shared", "harness": "antigravity", "path": str(p1)},
+                    {"name": "shared", "harness": "claude-code", "path": str(p2)},
+                ],
+                "skills": [
+                    {"slug": "shared--s1", "name": "s1", "plugin": "shared", "harness": "antigravity", "path": str(p1 / "skills" / "s1" / "SKILL.md")},
+                    {"slug": "shared--s2", "name": "s2", "plugin": "shared", "harness": "claude-code", "path": str(p2 / "skills" / "s2" / "SKILL.md")},
+                ],
+            }
+            sdir_m, s_plug_m, pdir_m, psib_m = verify._build_inventory_maps(inv)
+            self.assertTrue(
+                verify._skill_has_lint_findings("shared--s1", [(p1 / "plugin.json").resolve()], sdir_m, s_plug_m, pdir_m, psib_m)
+            )
+            self.assertFalse(
+                verify._skill_has_lint_findings("shared--s1", [(p2 / "plugin.json").resolve()], sdir_m, s_plug_m, pdir_m, psib_m)
+            )
 
 
 if __name__ == "__main__":

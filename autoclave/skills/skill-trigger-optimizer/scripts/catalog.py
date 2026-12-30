@@ -30,7 +30,7 @@ _NEG_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _NEG_TAIL_RE = re.compile(
-    r"(?:^|,|;|—|--|(?<=\()|\.(?=\s|$)|\s+)\s*(?:not\s+for|do\s+not\s+use|don['\u2019]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b.*?(?=;|—|--|\.\s|\.$|$)",
+    r"(?:^|,|;|—|--|(?<=\()|\.(?=\s|$)|\s+)\s*(?:not\s+for|do\s+not\s+use|don['\u2019]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b.*?(?=;|—|--|(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\betc)\.\s|\.$|$)",
     re.IGNORECASE | re.DOTALL,
 )
 _INSTEAD_TAIL_RE = re.compile(
@@ -209,6 +209,14 @@ def resolve_owned_targets(
         raise ValueError(
             f"Invalid pair target '{target_spec}': both entries resolve to the same skill '{resolved[0]['slug']}'."
         )
+    if mode == "pair":
+        n0 = (resolved[0].get("name") or resolved[0]["slug"]).strip().lower()
+        n1 = (resolved[1].get("name") or resolved[1]["slug"]).strip().lower()
+        if n0 == n1:
+            raise ValueError(
+                f"Invalid pair target '{target_spec}': both skills share identical name {resolved[0].get('name')!r}; "
+                "pair disambiguation requires distinct frontmatter names."
+            )
     return mode, resolved
 
 
@@ -276,12 +284,17 @@ def rank_competitors_bm25(
     if top_k == 0:
         return []
     docs: list[tuple[dict[str, Any], list[str]]] = []
+    seen_comp_keys: set[tuple[str, str]] = set()
     query_tokens: list[str] = []
     for item in catalog:
         toks = _tokenize(f"{item.get('name', '')} {item.get('description', '')}")
         if item["slug"] in target_slugs:
             query_tokens.extend(toks)
         else:
+            comp_key = (str(item.get("slug", "")).strip().lower(), str(item.get("name", "")).strip().lower())
+            if comp_key in seen_comp_keys:
+                continue
+            seen_comp_keys.add(comp_key)
             docs.append((item, toks))
 
     if not docs or not query_tokens:
