@@ -1561,7 +1561,7 @@ class TestLintSecurity(unittest.TestCase):
             any(sev == "ERROR" for sev, _, _ in lint_mcp._find_mcp_code_wildcard_and_origin_issues("sock.bind(('0.0." + "0.0', 8080))", ".py"))
         )
         self.assertTrue(
-            any(sev == "WARNING" for sev, _, _ in lint_mcp._find_mcp_code_wildcard_and_origin_issues("app = FastAPI()\napp.add_middleware(TrustedHostMiddleware, allowed_hosts=['" + "*'])", ".py"))
+            any(sev == "WARNING" for sev, _, _ in lint_mcp._find_mcp_code_wildcard_and_origin_issues("app = FastAPI()\napp.add_middleware(TrustedHostMiddleware, allowed_hosts=['" + "*'])", ".py"))  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
         )
         for cfg in (
             {"mcpServers": {"s": {"command": "powershell", "args": ['-c"echo $env:PATH"']}}},

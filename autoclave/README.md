@@ -1,6 +1,6 @@
 # Autoclave
 
-Skills-only Antigravity plugin for auditing installed customizations and optimizing owned skill trigger descriptions.
+Autoclave is a zero-dependency, stdlib-only Python plugin that audits installed AI agent skills, plugins, rules, hooks, and MCP configs and tunes owned skill trigger descriptions across Antigravity, Claude Code, Cursor, Codex, and Gemini CLI. Its `skill-plugin-audit` skill runs read-only inventory, token-budget, SHA-256 integrity snapshot, static lint, security/AST/MCP CVE-class, SARIF 2.1.0, and opt-in TOFU hash-pinning checks, alongside a verification gate for controlled `RED`/`GREEN` TDD evals and transcript adherence. Its `skill-trigger-optimizer` companion tunes `OWNED` skill YAML descriptions (single or pairwise) against the full host catalog using BM25 competitor ranking, blinded train-only rewriting, paired order shuffling, slop/drift hygiene checks, a 1-shot held-out gate, and atomic apply-with-rollback. Everything runs offline with no third-party packages, proxies, or API keys required.
 
 ## Bundled Skills
 

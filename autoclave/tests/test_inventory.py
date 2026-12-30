@@ -318,6 +318,65 @@ class TestInventoryAndSnapshots(unittest.TestCase):
             self.assertEqual(by_slug["mcp--ws-claude"]["kind"], "mcp_schema")
             self.assertEqual(by_slug["mcp--ws-claude"]["tool_count"], 1)
 
+    def test_expanded_non_antigravity_harness_roots(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            ws = Path(td) / "ws"
+            home.mkdir()
+            ws.mkdir()
+
+            # gemini-cli standalone roots
+            _make_skill(home / ".gemini" / "skills", "g-home-skill", desc="Use when g home.")
+            (home / ".gemini" / "GEMINI.md").write_text("Gemini home instructions.\n", encoding="utf-8")
+            _make_skill(ws / ".gemini" / "skills", "g-ws-skill", desc="Use when g ws.")
+            (ws / "GEMINI.md").write_text("Gemini ws instructions.\n", encoding="utf-8")
+            (ws / ".gemini" / "settings.json").write_text("{}", encoding="utf-8")
+
+            g_roots = audit_tools.get_candidate_roots(home, harnesses="gemini-cli", workspace=ws)
+            self.assertIn("gemini_skills", g_roots)
+            self.assertIn("gemini_cli_md", g_roots)
+            self.assertIn("ws_gemini_skills", g_roots)
+            self.assertIn("ws_gemini_md", g_roots)
+            self.assertIn("ws_gemini_settings_json", g_roots)
+
+            g_inv, g_budget = audit_tools.scan_inventory(home, [], harnesses="gemini-cli", workspace=ws)
+            g_skills = {s["name"]: s["harness"] for s in g_inv["skills"]}
+            self.assertEqual(g_skills["g-home-skill"], "gemini-cli")
+            self.assertEqual(g_skills["g-ws-skill"], "gemini-cli")
+            g_budget_slugs = {e["slug"] for e in g_budget}
+            self.assertIn("gemini_cli_md", g_budget_slugs)
+            self.assertIn("ws_gemini_md", g_budget_slugs)
+
+            # cursor standalone roots
+            (home / ".cursor").mkdir(parents=True)
+            (home / ".cursor" / "hooks.json").write_text("{}", encoding="utf-8")
+            (ws / ".cursor").mkdir(parents=True)
+            (ws / ".cursor" / "hooks.json").write_text("{}", encoding="utf-8")
+            (ws / "AGENTS.md").write_text("Workspace agents.\n", encoding="utf-8")
+
+            cur_roots = audit_tools.get_candidate_roots(home, harnesses="cursor", workspace=ws)
+            self.assertIn("cursor_hooks_json", cur_roots)
+            self.assertIn("ws_cursor_hooks_json", cur_roots)
+            self.assertIn("ws_cursor_agents_md", cur_roots)
+            _, cur_budget = audit_tools.scan_inventory(home, [], harnesses="cursor", workspace=ws)
+            self.assertIn("ws_cursor_agents_md", {e["slug"] for e in cur_budget})
+
+            # codex standalone roots (.agents/skills home + ws)
+            _make_skill(home / ".agents" / "skills", "cx-shared-home", desc="Use when shared home.")
+            _make_skill(ws / ".agents" / "skills", "cx-shared-ws", desc="Use when shared ws.")
+            cx_roots = audit_tools.get_candidate_roots(home, harnesses="codex", workspace=ws)
+            self.assertIn("codex_agents_skills", cx_roots)
+            self.assertIn("ws_codex_agents_skills", cx_roots)
+            cx_inv, _ = audit_tools.scan_inventory(home, [], harnesses="codex", workspace=ws)
+            cx_skills = {s["name"]: s["harness"] for s in cx_inv["skills"]}
+            self.assertEqual(cx_skills["cx-shared-home"], "codex")
+            self.assertEqual(cx_skills["cx-shared-ws"], "codex")
+
+            # --harness all still deduplicates shared resolved paths
+            all_roots = audit_tools.get_candidate_roots(home, harnesses="all", workspace=ws)
+            resolved_paths = [str(p.resolve(strict=False)).lower() for p in all_roots.values()]
+            self.assertEqual(len(resolved_paths), len(set(resolved_paths)))
+
     def test_cross_harness_name_collision_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

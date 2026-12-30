@@ -4,8 +4,8 @@ description: >-
   Use when performing a read-only audit across installed skills, plugins, rules,
   hooks, and MCP configs on a machine, or a single installed plugin or skill
   (full or quick static check); use mcp-agent-security to vet external/untrusted
-  MCP configs or plugins before install, writing-skills to author skills, plugin
-  to build one, or security-audit for standalone code scans instead.
+  MCP configs or plugins before install, plugin to build one, or security-audit
+  for standalone code scans instead.
 ---
 
 # Skills, Plugins, Rules & MCP Audit

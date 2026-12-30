@@ -563,13 +563,13 @@ def scan_inventory(
     for key, prefix in (("cursor_rules", "rule--cursor"), ("ws_cursor_rules", "rule--ws-cursor")):
         if key in roots:
             _scan_rules_dir(roots[key], prefix, "cursor", budget_entries, token_mode, extensions=(".md", ".mdc"))
-    _scan_always_on_files(roots, ("ws_cursorrules",), "cursor", budget_entries, token_mode)
+    _scan_always_on_files(roots, ("ws_cursorrules", "ws_cursor_agents_md"), "cursor", budget_entries, token_mode)
     for key, slug in (("cursor_mcp_json", "mcp--cursor"), ("ws_cursor_mcp_json", "mcp--ws-cursor")):
         if key in roots:
             _scan_mcp_json_file(roots[key], slug, "cursor", budget_entries, token_mode)
 
     # Codex roots
-    for key in ("codex_skills", "ws_codex_skills"):
+    for key in ("codex_skills", "codex_agents_skills", "ws_codex_skills", "ws_codex_agents_skills"):
         if key in roots:
             _scan_skills_root(
                 roots[key], "OWNED", True, None, skills, budget_entries,
@@ -583,6 +583,13 @@ def scan_inventory(
             roots["gemini_extensions"], "gemini-cli", cfg_plugins, owners, skills, plugins,
             plugin_errors, stray_items, budget_entries, seen_slugs, seen_skill_dirs, token_mode,
         )
+    for key in ("gemini_skills", "ws_gemini_skills"):
+        if key in roots:
+            _scan_skills_root(
+                roots[key], "OWNED", True, None, skills, budget_entries,
+                stray_items, seen_slugs, seen_skill_dirs, token_mode, harness="gemini-cli",
+            )
+    _scan_always_on_files(roots, ("gemini_cli_md", "ws_gemini_md"), "gemini-cli", budget_entries, token_mode)
 
     inv = {
         "os": platform.system(),

@@ -302,7 +302,7 @@ class TestLintMcp(unittest.TestCase):
             )
             # 2. Python wildcard bind :: + missing Origin
             (dscripts / "bad_py_server.py").write_text(
-                "from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler\n"
+                "from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler\n"  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
                 f"srv = ThreadingHTTPServer(('{wc_v6}', 8080), BaseHTTPRequestHandler)\n",
                 encoding="utf-8",
             )
@@ -965,6 +965,8 @@ class TestLintMcp(unittest.TestCase):
         self.assertFalse(runner_checks._check_runner_invocation("bash", ['-C"npx -y evil"'], require_npx_yes=False))
 
     def test_harden_r6_mcp_tool_name_rejects_trailing_newline(self):
+        import contextlib
+        import io
         import json as _json
         import tempfile
         from pathlib import Path
@@ -978,8 +980,11 @@ class TestLintMcp(unittest.TestCase):
                 _json.dumps({"name": "valid_name\n", "description": "Trailing newline.", "inputSchema": {"type": "object"}}),
                 encoding="utf-8",
             )
-            rc = audit_tools.main(["lint", "--home", str(home), "--skip-external-syntax"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = audit_tools.main(["lint", "--home", str(home), "--skip-external-syntax"])
             self.assertEqual(rc, 1)
+            self.assertEqual(_json.loads(buf.getvalue())["findings"][0]["code"], "MCP_TOOL_NAME_OVER_64")
 
     def test_harden_r7_multiline_attached_shell_flags_and_json_decoded_lines(self):
         from pathlib import Path

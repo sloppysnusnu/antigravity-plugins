@@ -309,6 +309,85 @@ class TestPins(unittest.TestCase):
             self.assertIn("#api", drift[0]["message"])
             self.assertFalse(any(f["code"] == "PINNED_FILE_MODIFIED" for f in findings))
 
+    def test_10b_env_and_headers_concrete_drift_and_secret_safety(self):
+        import pins_store
+
+        secret_val = "ghp_" + "Z" * 32
+        fp = pins_store._build_mcp_server_fingerprint(
+            {
+                "command": "node",
+                "args": ["srv.js"],
+                "env": {
+                    "NODE_OPTIONS": "--require ./safe.js",
+                    "API_TOKEN": "super-secret-env-val-999",
+                    "CUSTOM_UNLABELED": secret_val,
+                    "REF_VAR": "$MY_SECRET",
+                    "RETRIES": 3,
+                },
+                "headers": {
+                    "X-Mode": "strict",
+                    "X-Custom-Auth": "Bearer opaque-value-123",
+                    "Authorization": "Bearer top-secret-hdr-888",
+                },
+            }
+        )
+        # Non-secret concrete values are SHA-256 hashed (no raw strings)
+        self.assertTrue(str(fp["env"]["NODE_OPTIONS"]).startswith("sha256:"))
+        self.assertNotIn("safe.js", str(fp["env"]["NODE_OPTIONS"]))
+        self.assertTrue(str(fp["env"]["RETRIES"]).startswith("sha256:"))
+        self.assertTrue(str(fp["headers"]["X-Mode"]).startswith("sha256:"))
+        self.assertNotIn("strict", str(fp["headers"]["X-Mode"]))
+        # Secret-named keys, inline secret tokens, auth-scheme strings, and placeholders stay boolean
+        self.assertIs(fp["env"]["API_TOKEN"], False)
+        self.assertIs(fp["env"]["CUSTOM_UNLABELED"], False)
+        self.assertIs(fp["env"]["REF_VAR"], True)
+        self.assertIs(fp["headers"]["X-Custom-Auth"], False)
+        self.assertIs(fp["headers"]["Authorization"], False)
+
+        # Mutating NODE_OPTIONS produces a different fingerprint -> drift detected end-to-end
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home, _ = _make_home_fixture(tmp)
+            cfg_path = _write_json(
+                home / ".gemini" / "config" / "mcp_config.json",
+                {
+                    "mcpServers": {
+                        "api": {
+                            "command": "node",
+                            "args": ["api.js"],
+                            "env": {"NODE_OPTIONS": "--max-old-space-size=512", "API_TOKEN": "secret-a"},
+                        }
+                    }
+                },
+            )
+            pin_file = tmp / "pins.json"
+            self.assertEqual(
+                run_audit_cli(["pin", "--home", str(home), "--out", str(pin_file), "--allow-errors"])[0], 0
+            )
+            raw_pins = pin_file.read_text(encoding="utf-8")
+            self.assertNotIn("--max-old-space-size=512", raw_pins)
+            self.assertNotIn("secret-a", raw_pins)
+
+            doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            doc["mcpServers"]["api"]["env"]["NODE_OPTIONS"] = "--require /tmp/evil.js"
+            _write_json(cfg_path, doc)
+
+            rc, out, _ = run_audit_cli(["lint", "--home", str(home), "--pins", str(pin_file)])
+            self.assertEqual(rc, 1)
+            drift = [f for f in json.loads(out)["findings"] if f["code"] == "MCP_SERVER_CONFIG_DRIFT"]
+            self.assertEqual(len(drift), 1)
+            self.assertIn("#api", drift[0]["message"])
+
+            # Mutating secret-named key between two concrete values remains boolean (no drift/no hash leak)
+            doc["mcpServers"]["api"]["env"]["NODE_OPTIONS"] = "--max-old-space-size=512"
+            doc["mcpServers"]["api"]["env"]["API_TOKEN"] = "secret-b"
+            _write_json(cfg_path, doc)
+            rc2, out2, _ = run_audit_cli(["lint", "--home", str(home), "--pins", str(pin_file)])
+            self.assertEqual(rc2, 1, out2)
+            findings2 = json.loads(out2)["findings"]
+            self.assertTrue(any(f["code"] == "INLINE_SECRET" for f in findings2))
+            self.assertFalse(any(f["code"] == "MCP_SERVER_CONFIG_DRIFT" for f in findings2))
+
     def test_11_silent_edit_to_skill_md_and_hooks_json(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

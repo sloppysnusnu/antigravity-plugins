@@ -89,14 +89,18 @@ HARNESS_HOME_ROOTS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
         ("cursor_skills", (".cursor", "skills")),
         ("cursor_rules", (".cursor", "rules")),
         ("cursor_mcp_json", (".cursor", "mcp.json")),
+        ("cursor_hooks_json", (".cursor", "hooks.json")),
     ),
     "codex": (
         ("codex_skills", (".codex", "skills")),
+        ("codex_agents_skills", (".agents", "skills")),
         ("codex_config_toml", (".codex", "config.toml")),
         ("codex_agents_md", (".codex", "AGENTS.md")),
     ),
     "gemini-cli": (
         ("gemini_extensions", (".gemini", "extensions")),
+        ("gemini_skills", (".gemini", "skills")),
+        ("gemini_cli_md", (".gemini", "GEMINI.md")),
         ("gemini_settings_json", (".gemini", "settings.json")),
     ),
 }
@@ -120,13 +124,20 @@ HARNESS_WORKSPACE_ROOTS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
         ("ws_cursor_skills", (".cursor", "skills")),
         ("ws_cursor_rules", (".cursor", "rules")),
         ("ws_cursor_mcp_json", (".cursor", "mcp.json")),
+        ("ws_cursor_hooks_json", (".cursor", "hooks.json")),
         ("ws_cursorrules", (".cursorrules",)),
+        ("ws_cursor_agents_md", ("AGENTS.md",)),
     ),
     "codex": (
         ("ws_codex_skills", (".codex", "skills")),
+        ("ws_codex_agents_skills", (".agents", "skills")),
         ("ws_codex_agents_md", ("AGENTS.md",)),
     ),
-    "gemini-cli": (),
+    "gemini-cli": (
+        ("ws_gemini_skills", (".gemini", "skills")),
+        ("ws_gemini_md", ("GEMINI.md",)),
+        ("ws_gemini_settings_json", (".gemini", "settings.json")),
+    ),
 }
 
 

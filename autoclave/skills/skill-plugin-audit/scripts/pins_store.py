@@ -24,8 +24,9 @@ for _p in (_PLUGIN_ROOT, _SCRIPT_DIR):
 from lib.constants import is_int, read_json_object, strip_jsonc  # noqa: E402
 from lib.inventory import collect_hashes  # noqa: E402
 from lint_mcp import _iter_mcp_tool_defs  # noqa: E402
-from lint_security import _is_placeholder_value  # noqa: E402
+from lint_security import _has_inline_secret, _is_placeholder_value  # noqa: E402
 from mcp_rules import _MCP_URL_KEYS  # noqa: E402
+from security_rules import _AUTH_SCHEME_PREFIX_RE, _SECRET_ENV_KEY_RE  # noqa: E402
 from verify import _strip_ext_path_prefix  # noqa: E402
 
 PIN_SCHEMA_VERSION = 1
@@ -73,6 +74,23 @@ def _is_secret_placeholder_or_ref(val: Any) -> bool:
     return _is_placeholder_value(val, min_len=0)
 
 
+def _fingerprint_env_value(key: str, val: Any) -> bool | str:
+    """Build secret-safe fingerprint for one env/headers entry.
+
+    Secret-named keys, placeholder/env-ref values, and values matching inline
+    secret or auth-scheme patterns stay boolean (placeholder vs concrete).
+    Non-secret concrete values are SHA-256 hashed so drift (e.g. NODE_OPTIONS,
+    LD_PRELOAD, PATH) is detected without storing raw values in pins.json.
+    """
+    if _is_secret_placeholder_or_ref(val):
+        return True
+    if _SECRET_ENV_KEY_RE.search(key):
+        return False
+    if isinstance(val, str) and (_has_inline_secret(val) or _AUTH_SCHEME_PREFIX_RE.match(val.strip())):
+        return False
+    return f"sha256:{sha256_canonical(val)}"
+
+
 def _build_mcp_server_fingerprint(entry: dict[str, Any]) -> dict[str, Any]:
     """Build secret-safe canonical payload for one MCP server entry."""
     payload: dict[str, Any] = {}
@@ -88,13 +106,13 @@ def _build_mcp_server_fingerprint(entry: dict[str, Any]) -> dict[str, Any]:
     env = entry.get("env")
     if isinstance(env, dict):
         payload["env"] = {
-            str(k): _is_secret_placeholder_or_ref(v)
+            str(k): _fingerprint_env_value(str(k), v)
             for k, v in sorted(env.items(), key=lambda kv: str(kv[0]))
         }
     headers = entry.get("headers")
     if isinstance(headers, dict):
         payload["headers"] = {
-            str(k): _is_secret_placeholder_or_ref(v)
+            str(k): _fingerprint_env_value(str(k), v)
             for k, v in sorted(headers.items(), key=lambda kv: str(kv[0]))
         }
     return payload
