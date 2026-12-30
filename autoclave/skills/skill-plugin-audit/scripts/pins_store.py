@@ -100,10 +100,12 @@ def _build_mcp_server_fingerprint(entry: dict[str, Any]) -> dict[str, Any]:
             payload[key] = entry[key]
             handled_keys.add(key)
     urls: dict[str, Any] = {}
-    for k, v in entry.items():
+    for k, v in sorted(entry.items(), key=lambda kv: (str(kv[0]).lower(), str(kv[0]))):
         if isinstance(k, str) and k.lower() in _MCP_URL_KEYS_LOWER:
-            urls[k.lower()] = v
-            handled_keys.add(k)
+            kl = k.lower()
+            if kl not in urls:
+                urls[kl] = v
+                handled_keys.add(k)
     if urls:
         payload["urls"] = urls
     env = entry.get("env")

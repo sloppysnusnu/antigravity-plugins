@@ -589,7 +589,10 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
                     has_ps = has_ps or ps
                     has_b64 = has_b64 or b64
         else:
-            m_att_split = re.match(r"""^([^"'({]+|"(?:[^"\\]|\\.)*"|'(?:[^'])*')(?=\$?["']|[({])(.+)$""", w)
+            m_att_split = re.match(
+                r"""^((?:[-+/](?:[A-Za-z\\^]|"(?:[A-Za-z\\^]+)"|'(?:[A-Za-z\\^]+)')+)|"(?:[^"\\]|\\.)*"|'(?:[^'])*'|[A-Za-z0-9_/\\+-]+)(?=\$?["']|[({])(.+)$""",
+                w,
+            )
             w_att_norm = (
                 m_att_split.group(1).replace('"', "").replace("'", "").replace("\\", "").replace("^", "")
                 + m_att_split.group(2)
@@ -902,14 +905,16 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
                 m = _EVAL_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
         return False
 
-    deobf_scan = re.sub(r"""(?<=[A-Za-z0-9_])(?:""|''|\\?["']|\\|`|\^)+(?=[A-Za-z0-9_])""", "", scan_text)
-    deobf_scan = re.sub(
-        r"""(?<=[\s;|&(])([-+])(?:""|''|\\)+([A-Za-z]+)\b|(?<=[\s;|&(])([-+])(["'])([A-Za-z]+)\4(?=\s|$|[;|&)])""",
-        lambda m: f"{m.group(1)}{m.group(2)}" if m.group(1) else f"{m.group(3)}{m.group(5)}",
-        deobf_scan,
+    flag_deobf = re.sub(
+        r"""(?<=[\s;|&(])([-+])((?:""|''|\\|"[A-Za-z]+"|'[A-Za-z]+'|[A-Za-z])+)(?=\$?["']|\$\(|`|\s|$|[;|&)])""",
+        lambda m: m.group(1) + m.group(2).replace('"', "").replace("'", "").replace("\\", ""),
+        scan_text,
     )
+    deobf_scan = re.sub(r"""(?<=[A-Za-z0-9_])(?:""|''|\\?["']|\\|`|\^)+(?=[A-Za-z0-9_])""", "", flag_deobf)
     candidates = [scan_text]
-    if deobf_scan != scan_text:
+    if flag_deobf != scan_text:
+        candidates.append(flag_deobf)
+    if deobf_scan != scan_text and deobf_scan not in candidates:
         candidates.append(deobf_scan)
     for base_cand in list(candidates):
         if "\\ " in base_cand or "\\\t" in base_cand:

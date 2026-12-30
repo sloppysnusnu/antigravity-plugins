@@ -735,7 +735,10 @@ def collect_hashes(
                             dp == resolved_start
                             or (
                                 dp.parent == resolved_start
-                                and os.path.normcase(resolved_start.name) != "skills"
+                                and (
+                                    target_label.startswith("plugin:")
+                                    or os.path.normcase(resolved_start.name) != "skills"
+                                )
                             )
                             or (
                                 dp.parent.parent == resolved_start

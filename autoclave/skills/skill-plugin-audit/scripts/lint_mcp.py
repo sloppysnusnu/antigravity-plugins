@@ -559,10 +559,12 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                         "noclobber", "noexec", "noglob", "nolog", "notify", "nounset", "onecmd", "physical",
                         "pipefail", "posix", "privileged", "verbose", "vi", "xtrace",
                     }
-                    if after_o.lower() not in _set_o_names and "c" in after_o and re.fullmatch(r"[-+][a-zA-Z]+", tu) and i + 1 < len(rest):
-                        is_shell_exec = True
-                        payload = " ".join(rest[i + 2 :])
-                        break
+                    if after_o.lower() not in _set_o_names and re.fullmatch(r"[-+][a-zA-Z]+", tu):
+                        if "c" in after_o and i + 1 < len(rest):
+                            is_shell_exec = True
+                            payload = " ".join(rest[i + 2 :])
+                            break
+                        skip_opt_val = True
                     continue
                 if re.fullmatch(r"[-+][a-zA-Z]*c[a-zA-Z]*", tu):
                     if re.fullmatch(r"[-+][a-zA-Z]*c[a-zA-Z]*[oO]", tu) and i + 1 < len(rest):
@@ -582,11 +584,29 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                     break
         elif base in ("powershell", "pwsh"):
             ps_flags = ("-c", "/c", "-co", "/co", "-com", "/com", "-comm", "/comm", "-comma", "/comma", "-comman", "/comman", "-command", "/command")
+            ps_val_flags = {
+                "-executionpolicy", "/executionpolicy", "-ep", "/ep",
+                "-windowstyle", "/windowstyle", "-w", "/w",
+                "-inputformat", "/inputformat", "-if", "/if",
+                "-outputformat", "/outputformat", "-of", "/of",
+                "-workingdirectory", "/workingdirectory", "-wd", "/wd",
+                "-configurationname", "/configurationname",
+                "-settingsfile", "/settingsfile",
+                "-version", "/version",
+                "-custompipename", "/custompipename",
+            }
+            skip_ps_val = False
             for i, t in enumerate(rest):
+                if skip_ps_val:
+                    skip_ps_val = False
+                    continue
                 tu = _unquote_shell_token(t)
                 tl = tu.lower()
-                if tl in ("-f", "/f", "-fi", "/fi", "-fil", "/fil", "-file", "/file"):
+                if re.match(r"^[-/]f(?:i(?:l(?:e)?)?)?(?:$|:|=)", tl):
                     break
+                if tl in ps_val_flags:
+                    skip_ps_val = True
+                    continue
                 if tl in ps_flags:
                     is_shell_exec = True
                     payload = " ".join(rest[i + 1 :])

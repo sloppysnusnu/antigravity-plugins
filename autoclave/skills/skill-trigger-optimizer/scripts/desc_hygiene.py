@@ -115,15 +115,15 @@ _ACRONYM_RE = re.compile(
     r"(?<![A-Za-z0-9_])[A-Z]{2,}[A-Z0-9]*(?:[-.]\d+(?:\.\d+)*)*(?![A-Za-z0-9_])"
 )
 
-_PERM_OPT_TAIL = r"(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+|been\s+)?be\s+|been\s+)?(?:allowed|permitted)(?:\s+to)?)?"
-_REQ_REQ_TAIL = r"\s+(?:ever\s+)?(?:(?:going\s+to\s+|been\s+)?be\s+|been\s+)?required(?:\s+to)?"
+_PERM_OPT_TAIL = r"(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+|have\s+|been\s+)?be\s+|(?:have\s+)?been\s+)?(?:allowed|permitted)(?:\s+to)?)?"
+_REQ_REQ_TAIL = r"\s+(?:ever\s+)?(?:(?:going\s+to\s+|been\s+)?be\s+|(?:have\s+)?been\s+)?required(?:\s+to)?"
 _NON_MODAL_IDIOM_RE = re.compile(
-    r"\bcannot\s+help\s+but\b|\bmay\s+or\s+may\s+not(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+)?be\s+)?(?:(?:allowed|permitted|required)(?:\s+to)?|(?:forbidden|prohibited)(?:\s+(?:to|from))?|(?:have|need)\s+to))?\b|\bnot\s+only\s+required\b",
+    r"\bcannot\s+help\s+but\b|\bmay\s+or\s+may\s+not(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+)?be\s+|have\s+been\s+)?(?:(?:allowed|permitted|required)(?:\s+to)?|(?:forbidden|prohibited)(?:\s+(?:to|from))?|(?:have|need)\s+to))?\b|\bnot\s+only\s+required\b",
     re.IGNORECASE,
 )
 _DOUBLE_NEG_PERM_RE = re.compile(
-    r"\bnever\s+not(?:\s+ever)?\s+(?:(?:going\s+to\s+)?be\s+|been\s+)?(?:allowed|permitted)(?:\s+to)?\b"
-    r"|\b(?:(?:is|are|was|were)\s+(?:not|never|no\s+longer)|(?:isn|aren|wasn|weren)['’]t|(?:has|have|had)\s+(?:not|never)(?:\s+ever)?\s+been|(?:hasn|haven|hadn)['’]t(?:\s+ever)?\s+been|(?:must|shall|should|will|may|might)\s+(?:not|never)|(?:won|mustn|shouldn|can)['’]t|cannot|can\s+not|never|not|no\s+longer)(?:\s+ever)?\s+(?:(?:going\s+to\s+)?be\s+|been\s+)?(?:forbidden|prohibited)(?:\s+(?:to|from))?\b",
+    r"\bnever\s+not(?:\s+ever)?\s+(?:(?:going\s+to\s+)?be\s+|(?:have\s+)?been\s+)?(?:allowed|permitted)(?:\s+to)?\b"
+    r"|\b(?:(?:is|are|was|were)\s+(?:not|never|no\s+longer)|(?:isn|aren|wasn|weren)['’]t|(?:has|have|had)\s+(?:not|never)(?:\s+ever)?\s+been|(?:hasn|haven|hadn)['’]t(?:\s+ever)?\s+been|(?:must|shall|should|will|may|might)\s+(?:not|never)|(?:won|mustn|shouldn|can)['’]t|cannot|can\s+not|never|not|no\s+longer)(?:\s+ever)?\s+(?:(?:going\s+to\s+)?be\s+|(?:have\s+)?been\s+)?(?:forbidden|prohibited)(?:\s+(?:to|from))?\b",
     re.IGNORECASE,
 )
 _NEG_REQ_RE = re.compile(
@@ -153,12 +153,12 @@ _MODAL_CLASSES: list[tuple[str, re.Pattern[str]]] = [
             r"\b(?:must|shall|should|may|might|will)\s+never(?:\s+ever)?(?:\s+(?:have|need)\s+to\b)?" + _PERM_OPT_TAIL
             + r"|\b(?:must|shall|may|might|will)\s+not(?:\s+ever)?\s+(?:have|need)\s+to\b"
             + r"|\b(?:mustn['’]t|will\s+not|won['’]t)(?:\s+ever)?\s+(?:have|need)\s+to\b"
-            + r"|\bshould\s+not(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
-            + r"|\bshouldn['’]t(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
-            + r"|\b(?:do|does)\s+not(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
-            + r"|\b(?:don|doesn)['’]t(?:\s+(?:have|need)\s+to\b|\s+ever)?" + _PERM_OPT_TAIL
-            + r"|\b(?:need\s+not|needn['’]t)" + _PERM_OPT_TAIL
-            + r"|\bnever(?:\s+(?:have|has|need|needs)\s+to)?" + _PERM_OPT_TAIL,
+            + r"|\bshould\s+not(?:\s+ever)?(?:\s+(?:have|need)\s+to\b)?" + _PERM_OPT_TAIL
+            + r"|\bshouldn['’]t(?:\s+ever)?(?:\s+(?:have|need)\s+to\b)?" + _PERM_OPT_TAIL
+            + r"|\b(?:do|does)\s+not(?:\s+ever)?(?:\s+(?:have|need)\s+to\b)?" + _PERM_OPT_TAIL
+            + r"|\b(?:don|doesn)['’]t(?:\s+ever)?(?:\s+(?:have|need)\s+to\b)?" + _PERM_OPT_TAIL
+            + r"|\b(?:need\s+not|needn['’]t)(?:\s+ever)?(?:\s+(?:have|need)\s+to\b)?" + _PERM_OPT_TAIL
+            + r"|\bnever(?:\s+ever)?(?:\s+(?:have|has|need|needs)\s+to)?" + _PERM_OPT_TAIL,
             re.IGNORECASE,
         ),
     ),

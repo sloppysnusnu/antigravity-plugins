@@ -597,6 +597,19 @@ _BASH_SET_O_NAMES = frozenset({
 })
 
 
+_PS_VAL_FLAGS = frozenset({
+    "-executionpolicy", "/executionpolicy", "-ep", "/ep",
+    "-windowstyle", "/windowstyle", "-w", "/w",
+    "-inputformat", "/inputformat", "-if", "/if",
+    "-outputformat", "/outputformat", "-of", "/of",
+    "-workingdirectory", "/workingdirectory", "-wd", "/wd",
+    "-configurationname", "/configurationname",
+    "-settingsfile", "/settingsfile",
+    "-version", "/version",
+    "-custompipename", "/custompipename",
+})
+
+
 def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | None:
     if shell_name in ("cmd", "cmd.exe"):
         for i, a in enumerate(str_args):
@@ -606,10 +619,18 @@ def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | No
             if not au.startswith("/"):
                 break
     elif shell_name in ("powershell", "powershell.exe", "pwsh", "pwsh.exe"):
+        skip_ps = False
         for i, a in enumerate(str_args):
+            if skip_ps:
+                skip_ps = False
+                continue
             au = _unquote_shell_token(a)
-            if re.fullmatch(r"[-/]f(?:i(?:l(?:e)?)?)?", au, flags=re.I):
+            al = au.lower()
+            if re.match(r"^[-/]f(?:i(?:l(?:e)?)?)?(?:$|:|=)", al):
                 break
+            if al in _PS_VAL_FLAGS:
+                skip_ps = True
+                continue
             if re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?", au, flags=re.I):
                 return i
             if not au.startswith(("-", "/")):
@@ -632,8 +653,10 @@ def _find_shell_cmd_flag_index(shell_name: str, str_args: list[str]) -> int | No
                 after_o = au.split("o", 1)[1]
                 if after_o.lower() in _BASH_SET_O_NAMES:
                     continue
-                if "c" in after_o and re.fullmatch(r"[-+][a-zA-Z]+", au):
-                    return i
+                if re.fullmatch(r"[-+][a-zA-Z]+", au):
+                    if "c" in after_o:
+                        return i
+                    skip_next = True
                 continue
             if re.fullmatch(r"[-+][a-zA-Z]*c[a-zA-Z]*", au):
                 return i
@@ -717,13 +740,24 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
                     else r"""^[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?:\s+|[:=]|(?=\$?["']))(.+)$"""
                 )
             )
+            skip_comb = False
             for idx_a, a in enumerate(str_args):
+                if skip_comb:
+                    skip_comb = False
+                    continue
                 a_raw = a.strip()
                 a_clean = _unquote_shell_token(a_raw) if a_raw.startswith(('"', "'")) else a_raw
                 if is_posix_sh and a_clean == "--":
                     break
-                if not is_posix_sh and not is_cmd_sh and re.fullmatch(r"[-/]f(?:i(?:l(?:e)?)?)?", a_clean, flags=re.I):
-                    break
+                if not is_posix_sh and not is_cmd_sh:
+                    if re.match(r"^[-/]f(?:i(?:l(?:e)?)?)?(?:$|:|=)", a_clean, flags=re.I):
+                        break
+                    if a_clean.lower() in _PS_VAL_FLAGS:
+                        skip_comb = True
+                        continue
+                if is_posix_sh and (re.fullmatch(r"[-+][a-bd-zA-Z]*[oO]", a_clean) or a_clean in ("--rcfile", "--init-file")):
+                    skip_comb = True
+                    continue
                 m_comb = re.match(comb_pat, a_clean, flags=0 if is_posix_sh else re.I)
                 if m_comb:
                     raw_part = m_comb.group(1).strip()
@@ -740,6 +774,12 @@ def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, requ
                         full_payload = " ".join([payload] + extra_tail) if extra_tail else payload
                     if _has_unpinned_shell_runner(full_payload, _depth + 1, require_npx_yes=require_npx_yes):
                         return True
+                elif (
+                    (is_cmd_sh and not a_clean.startswith("/"))
+                    or (is_posix_sh and not a_clean.startswith(("-", "+")))
+                    or (not is_cmd_sh and not is_posix_sh and not a_clean.startswith(("-", "/")))
+                ):
+                    break
             return False
         tail = str_args[flag_idx + 1 :]
         if c in ("cmd", "cmd.exe") and tail:

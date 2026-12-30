@@ -195,7 +195,7 @@ def _match_skill_artifact(
             if skill_dir.name.lower() == "skills" and skill_dir.parent.name
             else f"/{skill_dir.name.lower()}/skill.md"
         )
-        if norm_low == skill_file_norm or norm_rel_low == "skill.md" or norm_rel_low.endswith(rel_skill_suffix):
+        if norm_low == skill_file_norm or norm_rel_low == "skill.md" or f"/{norm_rel_low}".endswith(rel_skill_suffix):
             is_skill_md = True
         elif norm_low.startswith(skill_dir_norm + "/"):
             rel_from_skill = norm[len(skill_dir_norm) + 1 :]

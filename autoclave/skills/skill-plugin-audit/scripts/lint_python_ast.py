@@ -570,7 +570,9 @@ def _resolve_dict_mod_name(state: _ScopeState, dict_node: ast.AST, key: str) -> 
         while isinstance(val, ast.NamedExpr):
             val = val.value
         cand = ""
-        if isinstance(val, ast.Name):
+        if isinstance(val, _BoundSym) and val.sym[0] == "__mod__":
+            cand = val.sym[1]
+        elif isinstance(val, ast.Name):
             if val.id in state.mods:
                 cand = state.mods[val.id]
             elif val.id == "__builtins__":
@@ -578,17 +580,37 @@ def _resolve_dict_mod_name(state: _ScopeState, dict_node: ast.AST, key: str) -> 
             elif val.id in ("builtins", "importlib", "os", "subprocess", "asyncio", "sys") and val.id not in state.shadowed:
                 cand = val.id
         elif isinstance(val, ast.Call):
-            cand = _resolve_dyn_import_mod(state, val)
-        elif isinstance(val, ast.Subscript) and _is_sys_modules_attr(state, val.value):
-            sm_keys = _eval_str_exprs(state, val.slice)
-            for sk in sm_keys:
-                if sk in state.mods:
-                    cand = state.mods[sk]
-                    break
-            if not cand:
-                cand = _pick_danger_mod_root(sm_keys)
+            if (
+                isinstance(val.func, ast.Attribute)
+                and val.func.attr in ("get", "setdefault", "pop")
+                and (_is_globals_call(val.func.value, state) or _resolve_dict_container_mod(state, val.func.value) == "__globals__")
+                and val.args
+            ):
+                gk = _pick_attr_name(state, val.args[0])
+                if gk:
+                    cand = state.mods.get(gk, gk if gk not in state.shadowed else "")
+                    if cand == "__builtins__":
+                        cand = "builtins"
+            else:
+                cand = _resolve_dyn_import_mod(state, val)
+        elif isinstance(val, ast.Subscript):
+            if _is_sys_modules_attr(state, val.value):
+                sm_keys = _eval_str_exprs(state, val.slice)
+                for sk in sm_keys:
+                    if sk in state.mods:
+                        cand = state.mods[sk]
+                        break
+                if not cand:
+                    cand = _pick_danger_mod_root(sm_keys)
+            elif _resolve_dict_container_mod(state, val.value) == "__globals__":
+                gk = _pick_attr_name(state, val.slice)
+                if gk:
+                    cand = state.mods.get(gk, gk if gk not in state.shadowed else "")
+                    if cand == "__builtins__":
+                        cand = "builtins"
         elif isinstance(val, ast.Attribute) and val.attr == "subprocess" and isinstance(val.value, ast.Name):
-            if state.mods.get(val.value.id, val.value.id) == "asyncio":
+            root_m = state.mods.get(val.value.id, val.value.id if val.value.id not in state.shadowed else "")
+            if root_m == "asyncio":
                 cand = "asyncio"
         if cand:
             if cand.lower() in _DANGER_MODS or cand in ("builtins", "importlib"):
@@ -823,10 +845,11 @@ def _resolve_dict_container_mod(state: _ScopeState, target_d: ast.AST, _depth: i
         while isinstance(dv, ast.NamedExpr):
             dv = dv.value
         if isinstance(dv, ast.Name):
-            m_sub = state.mods.get(dv.id, dv.id)
+            m_sub = state.mods.get(dv.id, dv.id if dv.id not in state.shadowed else "")
             return "builtins" if m_sub == "__builtins__" else m_sub
         if isinstance(dv, ast.Attribute) and dv.attr == "subprocess" and isinstance(dv.value, ast.Name):
-            if state.mods.get(dv.value.id, dv.value.id) == "asyncio":
+            root_m = state.mods.get(dv.value.id, dv.value.id if dv.value.id not in state.shadowed else "")
+            if root_m == "asyncio":
                 return "asyncio"
         if isinstance(dv, ast.Call):
             if (
@@ -840,12 +863,23 @@ def _resolve_dict_container_mod(state: _ScopeState, target_d: ast.AST, _depth: i
                     m_sub = state.mods.get(gk, gk)
                     return "builtins" if m_sub == "__builtins__" else m_sub
             return _resolve_dyn_import_mod(state, dv)
-        if isinstance(dv, ast.Subscript) and _is_sys_modules_attr(state, dv.value):
-            sm_k = _eval_str_exprs(state, dv.slice)
-            for sk in sm_k:
-                if sk in state.mods:
-                    return state.mods[sk]
-            return _pick_danger_mod_root(sm_k)
+        if isinstance(dv, ast.Subscript):
+            if _is_sys_modules_attr(state, dv.value):
+                sm_k = _eval_str_exprs(state, dv.slice)
+                for sk in sm_k:
+                    if sk in state.mods:
+                        return state.mods[sk]
+                return _pick_danger_mod_root(sm_k)
+            if _resolve_dict_container_mod(state, dv.value, _depth + 1) == "__globals__":
+                gk = _pick_attr_name(state, dv.slice)
+                if gk:
+                    m_sub = state.mods.get(gk, gk)
+                    return "builtins" if m_sub == "__builtins__" else m_sub
+            dk = _pick_attr_name(state, dv.slice)
+            if dk:
+                dm = _resolve_dict_mod_name(state, dv.value, dk)
+                if dm:
+                    return dm
     elif _is_vars_call(target_d, state) and len(target_d.args) in (0, 1):
         if len(target_d.args) == 0:
             return "__globals__"
@@ -945,9 +979,11 @@ def _snapshot_dict_value_node(state: _ScopeState, val_node: ast.AST) -> ast.AST:
     while isinstance(v, ast.NamedExpr):
         v = v.value
     if isinstance(v, (ast.Name, ast.Attribute)):
-        _, _, rhs_sym, _ = _compute_name_binding(state, "", v)
+        _, _, rhs_sym, rhs_mod = _compute_name_binding(state, "", v)
         if rhs_sym is not None:
             return _BoundSym(rhs_sym)
+        if rhs_mod:
+            return _BoundSym(("__mod__", rhs_mod))
     elif isinstance(v, ast.Call):
         rm, ra, bare = _resolve_call_target(state, v)
         if bare:
@@ -1192,6 +1228,26 @@ def _resolve_call_target(state: _ScopeState, fn: ast.AST, _depth: int = 0) -> tu
                     or _resolve_dict_get_target(state, fn_val) == ("asyncio", "subprocess")
                 ):
                     resolved_mod = "asyncio"
+                if (
+                    not resolved_mod
+                    and isinstance(fn_val.func, ast.Attribute)
+                    and fn_val.func.attr in ("get", "setdefault", "pop")
+                    and fn_val.args
+                ):
+                    dk_c = _pick_attr_name(state, fn_val.args[0])
+                    if dk_c:
+                        resolved_mod = _resolve_dict_mod_name(state, fn_val.func.value, dk_c)
+                    if not resolved_mod and len(fn_val.args) >= 2:
+                        def_m = fn_val.args[1]
+                        while isinstance(def_m, ast.NamedExpr):
+                            def_m = def_m.value
+                        if isinstance(def_m, ast.Name):
+                            resolved_mod = state.mods.get(
+                                def_m.id,
+                                def_m.id if def_m.id not in state.shadowed else "",
+                            )
+                            if resolved_mod == "__builtins__":
+                                resolved_mod = "builtins"
         return resolved_mod, resolved_attr, None
     return "", "", None
 
@@ -1255,21 +1311,58 @@ def _compute_name_binding(state: _ScopeState, tgt_id: str, val_node: ast.AST) ->
             if ga_res is not None:
                 if ga_res[0] == "__globals__":
                     unwrapped_g = _unwrap_globals_sym(state, ga_res[1])
-                    new_sym = (unwrapped_g[0], unwrapped_g[1]) if unwrapped_g is not None else ga_res
-                    g_key = ga_res[1]
-                    if g_key == "__builtins__":
-                        new_mod = "builtins"
-                    elif g_key in state.mods:
-                        new_mod = state.mods[g_key]
-                    elif g_key in _KNOWN_MOD_NAMES and g_key not in state.shadowed:
-                        new_mod = g_key
+                    if unwrapped_g is not None:
+                        new_sym = (unwrapped_g[0], unwrapped_g[1])
+                    else:
+                        g_key = ga_res[1]
+                        if g_key == "__builtins__":
+                            new_mod = "builtins"
+                        elif g_key in state.mods:
+                            new_mod = state.mods[g_key]
+                        elif g_key in _KNOWN_MOD_NAMES and g_key not in state.shadowed:
+                            new_mod = g_key
+                        elif (
+                            isinstance(val_node.func, ast.Attribute)
+                            and val_node.func.attr in ("get", "setdefault", "pop")
+                            and len(val_node.args) >= 2
+                        ):
+                            def_a = val_node.args[1]
+                            while isinstance(def_a, ast.NamedExpr):
+                                def_a = def_a.value
+                            if isinstance(def_a, ast.Name):
+                                if def_a.id in _BUILTIN_SINK_NAMES and def_a.id not in state.shadowed:
+                                    new_sym = ("builtins", def_a.id)
+                                elif def_a.id in state.syms:
+                                    new_sym = state.syms[def_a.id]
+                                elif def_a.id in state.mods:
+                                    new_mod = state.mods[def_a.id]
+                            elif isinstance(def_a, ast.Attribute) and isinstance(def_a.value, ast.Name):
+                                m_da = state.mods.get(def_a.value.id, def_a.value.id)
+                                new_sym = ("builtins" if m_da == "__builtins__" else m_da, def_a.attr)
+                        if new_sym is None and new_mod is None:
+                            new_sym = ga_res
                 else:
                     new_sym = ga_res
             else:
                 dyn_mod = _resolve_dyn_import_mod(state, val_node)
                 if dyn_mod:
                     new_mod = dyn_mod
-                else:
+                elif (
+                    isinstance(val_node.func, ast.Attribute)
+                    and val_node.func.attr in ("get", "setdefault", "pop")
+                    and val_node.args
+                ):
+                    dk_b = _pick_attr_name(state, val_node.args[0])
+                    dm_b = _resolve_dict_mod_name(state, val_node.func.value, dk_b) if dk_b else ""
+                    if dm_b:
+                        new_mod = dm_b
+                    elif len(val_node.args) >= 2:
+                        def_b = val_node.args[1]
+                        while isinstance(def_b, ast.NamedExpr):
+                            def_b = def_b.value
+                        if isinstance(def_b, ast.Name) and def_b.id in state.mods:
+                            new_mod = state.mods[def_b.id]
+                if new_mod is None:
                     refs_self = prev_dicts and any(
                         isinstance(n, ast.Name) and n.id == tgt_id for n in ast.walk(val_node)
                     )

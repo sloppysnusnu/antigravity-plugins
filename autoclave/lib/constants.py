@@ -250,9 +250,11 @@ def strip_jsonc(text: str) -> str:
                 end = text.find("*/", i + 2)
                 if end == -1:
                     raise ValueError("Unterminated block comment in JSONC")
-                for c in text[i : end + 2]:
-                    if c in ("\n", "\r"):
-                        no_comments.append(c)
+                nl_chars = [c for c in text[i : end + 2] if c in ("\n", "\r")]
+                if nl_chars:
+                    no_comments.extend(nl_chars)
+                else:
+                    no_comments.append(" ")
                 i = end + 2
                 continue
         no_comments.append(ch)

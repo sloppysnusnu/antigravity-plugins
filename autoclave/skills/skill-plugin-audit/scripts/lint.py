@@ -1120,8 +1120,14 @@ def cmd_lint(args: argparse.Namespace) -> int:
             skipped_syntax=skipped_syntax,
         )
         for p in target_plugins:
+            p_root = Path(p["path"])
+            if is_link_or_junction(p_root):
+                try:
+                    p_root = p_root.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
             _lint_dir_files(
-                Path(p["path"]),
+                p_root,
                 findings,
                 seen_files,
                 reported_plugin_jsons,

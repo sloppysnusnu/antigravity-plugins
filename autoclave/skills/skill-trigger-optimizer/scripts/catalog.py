@@ -31,7 +31,7 @@ _NEG_PHRASE_RE = re.compile(
 )
 _NEG_TAIL_RE = re.compile(
     r"(?:^|,|;|—|--|(?<=\()|\.(?=\s|$)|\s+)\s*(?:not\s+for|do\s+not\s+use|don['\u2019]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b.*?(?=;|—|--|\.\s|\.$|$)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.DOTALL,
 )
 _INSTEAD_TAIL_RE = re.compile(
     r"(?:^|,|;|—|--|\.(?=\s|$))\s*use\s+(?:[^\s,;—.)-]|-(?!-)|\.(?!\s|$))+(?:\s+(?:[^\s,;—.)-]|-(?!-)|\.(?!\s|$))+){0,4}\s+instead\b(?:[^;—.()-]|-(?!-)|\.(?!\s|$))*(?=;|—|--|\.\s|\.$|\(|\)|$)",
