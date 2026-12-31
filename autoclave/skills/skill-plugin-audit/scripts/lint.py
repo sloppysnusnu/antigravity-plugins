@@ -23,17 +23,21 @@ if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
 from lib.constants import (
-    FENCED_CODE_RE,
     INLINE_CODE_RE,
+    INVISIBLE_CHARS_RE,
     MAX_LINT_FILE_BYTES,
     MD_LINK_RE,
     SKIP_DIRS,
+    _FENCE_LINE_RE,
     _path_within,
     get_candidate_roots,
     is_link_or_junction,
+    iter_fenced_code_spans,
+    iter_inline_code_spans,
     parse_harnesses,
     read_json_object,
     strip_jsonc,
+    sub_html_comments,
 )
 from lib.inventory import (
     resolve_target,
@@ -72,52 +76,131 @@ from sarif import build_sarif_report
 from lib.yaml_frontmatter import parse_frontmatter_mapping
 
 
-def _find_next_html_comment(text: str, pos: int) -> tuple[int, int] | None:
-    s = text.find("<!--", pos)
-    if s == -1:
-        return None
-    e = text.find("-->", s + 4)
-    if e == -1:
-        return None
-    return (s, e + 3)
-
-
 def _strip_code_spans(md_text: str) -> str:
+    """Single-pass linear stripper for fenced code blocks, HTML comments, and inline code spans.
+
+    Scans fences and HTML comments in one pass so `<!--` inside a fenced block
+    cannot open a comment and fence markers inside a comment cannot open/close a fence.
+    """
     out: list[str] = []
-    pos = 0
     n = len(md_text)
-    m_fence = FENCED_CODE_RE.search(md_text, 0)
-    c_span = _find_next_html_comment(md_text, 0)
-    m_inline = INLINE_CODE_RE.search(md_text, 0)
+    pos = 0
+    in_fence = False
+    fence_ch = ""
+    fence_len = 0
+    fence_start = 0
+    in_comment = False
+    comment_start = 0
+
     while pos < n:
-        if m_fence is not None and m_fence.start() < pos:
-            m_fence = FENCED_CODE_RE.search(md_text, pos)
-        if c_span is not None and c_span[0] < pos:
-            c_span = _find_next_html_comment(md_text, pos)
-        if m_inline is not None and m_inline.start() < pos:
-            m_inline = INLINE_CODE_RE.search(md_text, pos)
-        cands: list[tuple[int, str, int]] = []
-        if m_fence is not None:
-            cands.append((m_fence.start(), "fence", m_fence.end()))
-        if c_span is not None:
-            cands.append((c_span[0], "comment", c_span[1]))
-        if m_inline is not None:
-            cands.append((m_inline.start(), "inline", m_inline.end()))
-        if not cands:
-            out.append(md_text[pos:])
-            break
-        start, kind, end = min(cands, key=lambda t: t[0])
-        if start > pos:
-            out.append(md_text[pos:start])
-        if kind == "inline":
-            out.append("_")
-        else:
-            nl = md_text.count("\n", start, end)
-            if kind == "comment" and nl == 0:
-                out.append(" ")
+        if in_comment:
+            e = md_text.find("-->", pos)
+            if e == -1:
+                break
+            end = e + 3
+            nl = md_text.count("\n", comment_start, end)
+            out.append(" " if nl == 0 else ("\n" * nl))
+            in_comment = False
+            pos = end
+            continue
+
+        nl_idx = md_text.find("\n", pos)
+        line_end = n if nl_idx == -1 else nl_idx + 1
+        line_raw = md_text[pos:line_end]
+        line = line_raw.rstrip("\r\n")
+        m_fence = _FENCE_LINE_RE.match(line) if (pos == 0 or md_text[pos - 1] == "\n") else None
+
+        if in_fence:
+            if m_fence:
+                marker = m_fence.group(1)
+                rest = m_fence.group(2)
+                if marker[0] == fence_ch and len(marker) >= fence_len and rest.strip(" \t") == "":
+                    nl = md_text.count("\n", fence_start, line_end)
+                    out.append("\n" * nl)
+                    in_fence = False
+                    fence_ch = ""
+                    fence_len = 0
+            pos = line_end
+            continue
+
+        if m_fence:
+            marker = m_fence.group(1)
+            info = m_fence.group(2)
+            if marker[0] == "~" or "`" not in info:
+                in_fence = True
+                fence_ch = marker[0]
+                fence_len = len(marker)
+                fence_start = pos
+                pos = line_end
+                continue
+
+        # Normal prose line: strip inline HTML comments and inline code spans in order
+        # Pre-index backtick runs once in O(n) so comments containing backticks never shift pairings.
+        lp = 0
+        ln = len(line_raw)
+        c_idx = line_raw.find("<!--", 0)
+        bt_runs: list[tuple[int, int, int]] = []
+        bt_by_len: dict[int, list[int]] = {}
+        if "`" in line_raw:
+            bi = 0
+            while bi < ln:
+                bi = line_raw.find("`", bi)
+                if bi == -1:
+                    break
+                bj = bi + 1
+                while bj < ln and line_raw[bj] == "`":
+                    bj += 1
+                k = bj - bi
+                bt_runs.append((bi, bj, k))
+                bt_by_len.setdefault(k, []).append(bi)
+                bi = bj
+        bt_pos = 0
+        bt_len_pos: dict[int, int] = {k: 0 for k in bt_by_len}
+        while lp < ln:
+            if c_idx != -1 and c_idx < lp:
+                c_idx = line_raw.find("<!--", lp)
+            while bt_pos < len(bt_runs) and bt_runs[bt_pos][0] < lp:
+                bt_pos += 1
+            bt_idx = bt_runs[bt_pos][0] if bt_pos < len(bt_runs) else -1
+            if c_idx == -1 and bt_idx == -1:
+                out.append(line_raw[lp:])
+                break
+            if c_idx != -1 and (bt_idx == -1 or c_idx < bt_idx):
+                if c_idx > lp:
+                    out.append(line_raw[lp:c_idx])
+                c_end = line_raw.find("-->", c_idx + 4)
+                if c_end != -1:
+                    out.append(" ")
+                    lp = c_end + 3
+                else:
+                    in_comment = True
+                    comment_start = pos + c_idx
+                    lp = ln
+                    break
             else:
-                out.append("\n" * nl)
-        pos = end
+                bt_start, bt_end, k = bt_runs[bt_pos]
+                bt_pos += 1
+                starts = bt_by_len[k]
+                kp = bt_len_pos[k]
+                while kp < len(starts) and starts[kp] < bt_end:
+                    kp += 1
+                bt_len_pos[k] = kp
+                if kp < len(starts):
+                    close_start = starts[kp]
+                    bt_len_pos[k] = kp + 1
+                    if bt_start > lp:
+                        out.append(line_raw[lp:bt_start])
+                    out.append("_")
+                    lp = close_start + k
+                else:
+                    out.append(line_raw[lp:bt_end])
+                    lp = bt_end
+        pos = line_end
+
+    if in_comment:
+        out.append(md_text[comment_start:])
+    if in_fence:
+        out.append("\n" * md_text.count("\n", fence_start, n))
     return "".join(out)
 
 
@@ -294,6 +377,31 @@ def _parse_test_ignore_pragmas(text: str) -> dict[int, set[str]]:
     return ignored
 
 
+def _extract_raw_json_string_literals_linear(text: str) -> set[str]:
+    """Single-pass O(n) extractor for double-quoted JSON string interiors (no regex backtracking)."""
+    out: set[str] = set()
+    i = 0
+    n = len(text)
+    while i < n:
+        q = text.find('"', i)
+        if q == -1:
+            break
+        j = q + 1
+        while j < n:
+            ch = text[j]
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == '"':
+                out.add(text[q + 1 : j])
+                i = j + 1
+                break
+            j += 1
+        else:
+            break
+    return out
+
+
 def _lint_json_decoded_strings(
     fp: Path,
     parsed: Any,
@@ -304,15 +412,22 @@ def _lint_json_decoded_strings(
 ) -> None:
     """Scan decoded JSON string values for \\uXXXX-escaped invisible Unicode and inline secrets."""
     raw_uni_msgs = {msg.split(" detected at line ", 1)[0] for _, msg in uni_hits}
+    # Precompute raw invisible chars and raw JSON string tokens once in O(N) so
+    # per-decoded-string dedup never performs O(|text|) substring scans in a loop.
+    raw_invis_chars: set[str] | None = None
     seen_dec_uni: set[tuple[str, str]] = set()
     dec_uni_count = 0
     for js in _iter_json_strings(parsed):
         for _, d_msg in _find_invisible_unicode_all(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
             if d_msg.split(" detected at line ", 1)[0] in raw_uni_msgs:
+                if raw_invis_chars is None:
+                    raw_invis_chars = set(INVISIBLE_CHARS_RE.findall(text))
+                    if "\u200d" in text:
+                        raw_invis_chars.add("\u200d")
                 m_cp = re.search(r"U\+([0-9A-F]{4,6})", d_msg)
-                if m_cp and chr(int(m_cp.group(1), 16)) in text:
+                if m_cp and chr(int(m_cp.group(1), 16)) in raw_invis_chars:
                     continue
-                if not m_cp and js in text:
+                if not m_cp and raw_invis_chars:
                     continue
             sig = (js[:80], d_msg)
             if sig in seen_dec_uni:
@@ -326,17 +441,21 @@ def _lint_json_decoded_strings(
             break
 
     raw_sec_snips = {snip for _, snip in secret_hits}
+    raw_str_lits: set[str] | None = None
+    has_unicode_escape: bool | None = None
     seen_dec_sec: set[tuple[str, str]] = set()
     dec_sec_count = 0
     for js in _iter_json_strings(parsed):
         for d_line, snippet in _find_inline_secrets(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
             if snippet in raw_sec_snips:
+                if raw_str_lits is None:
+                    raw_str_lits = _extract_raw_json_string_literals_linear(text)
                 raw_js_esc = json.dumps(js, ensure_ascii=False)[1:-1]
-                if raw_js_esc in text:
+                if raw_js_esc in raw_str_lits:
                     continue
-                js_lines = js.splitlines()
-                d_txt = js_lines[d_line - 1] if 1 <= d_line <= len(js_lines) else js
-                if d_txt and d_txt in text:
+                if has_unicode_escape is None:
+                    has_unicode_escape = "\\u" in text or "\\U" in text
+                if not has_unicode_escape:
                     continue
             sig = (js[:80], snippet)
             if sig in seen_dec_sec:
@@ -375,13 +494,14 @@ def _lint_json_file(
     unpinned = False
     json_ok = False
     parsed: Any = None
+    json_text = strip_jsonc(text) if fp.name.lower() == "plugin.json" else text
     try:
         if fp.name.lower() == "plugin.json":
-            parsed = json.loads(strip_jsonc(text))
+            parsed = json.loads(json_text)
             if not isinstance(parsed, dict):
                 raise ValueError(f"JSON root must be an object in {fp}")
         else:
-            parsed = json.loads(text)
+            parsed = json.loads(json_text)
         json_ok = True
         if not in_test_dir:
             unpinned = _check_json_unpinned_runners(parsed)
@@ -395,7 +515,7 @@ def _lint_json_file(
     if not json_ok:
         return
     if not in_test_dir:
-        _lint_json_decoded_strings(fp, parsed, text, uni_hits, secret_hits, findings)
+        _lint_json_decoded_strings(fp, parsed, json_text, uni_hits, secret_hits, findings)
     if not eff_skip_security:
         for sk, snip in _find_json_env_secrets(parsed)[:5]:
             findings.append({"severity": "ERROR", "code": "INLINE_SECRET", "path": str(fp), "message": f"Hardcoded secret in JSON container key {sk!r} ({snip})"})
@@ -744,40 +864,101 @@ def _check_md_links(
     line_offset: int = 0,
 ) -> None:
     cleaned = _strip_code_spans(md_body)
-    for m in MD_LINK_RE.finditer(cleaned):
-        raw_href = m.group(1).strip()
-        if raw_href.startswith("<"):
-            end_ang = raw_href.find(">")
-            href = raw_href[1:end_ang].strip() if end_ang != -1 else ""
-        else:
-            href = raw_href.split()[0] if raw_href else ""
-        if (
-            not href
-            or href.startswith("#")
-            or (re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", href) and not re.match(r"^[A-Za-z]:[/\\]", href))
-            or "<" in href
-            or ">" in href
-        ):
+    # Strictly O(n) inline link scanner: avoids MD_LINK_RE quadratic backtracking on
+    # lines containing a ')' before trailing unclosed `[a](x ` floods.
+    for line_idx, line in enumerate(cleaned.splitlines(keepends=False)):
+        if "](" not in line or ")" not in line:
             continue
-        rel = urllib.parse.unquote(href.split("#", 1)[0].split("?", 1)[0])
-        if not rel:
-            continue
-        try:
-            target_file = (md_path.parent / rel).resolve()
-            exists = target_file.exists()
-        except OSError:
-            exists = False
-        if not exists:
-            link_line = line_offset + cleaned.count("\n", 0, m.start()) + 1
-            findings.append(
-                _make_finding(
-                    "ERROR",
-                    "BROKEN_REL_LINK",
-                    str(md_path),
-                    f"Broken relative link: {href}",
-                    link_line,
+        scan_pos = 0
+        ln_len = len(line)
+        last_gt = line.rfind(">")
+        # Single-pass bracket stack so unmatched `](` floods never scan backward quadratically.
+        open_stack: list[int] = []
+        match_open: dict[int, int] = {}
+        for bi, bch in enumerate(line):
+            if bch == "[":
+                open_stack.append(bi)
+            elif bch == "]" and open_stack:
+                match_open[bi] = open_stack.pop()
+        while scan_pos < ln_len:
+            sep = line.find("](", scan_pos)
+            if sep == -1:
+                break
+            open_br = match_open.get(sep)
+            if open_br is None or (open_br > 0 and line[open_br - 1] == "!"):
+                scan_pos = sep + 2
+                continue
+            dst_start = sep + 2
+            if dst_start >= ln_len:
+                break
+            href = ""
+            if line[dst_start] == "<":
+                if dst_start + 1 > last_gt:
+                    scan_pos = dst_start + 1
+                    continue
+                end_ang = line.find(">", dst_start + 1)
+                if end_ang == -1:
+                    scan_pos = dst_start + 1
+                    continue
+                close_p = line.find(")", end_ang + 1)
+                if close_p == -1:
+                    break
+                href = line[dst_start + 1 : end_ang].strip()
+                scan_pos = close_p + 1
+            else:
+                # Parse destination with balanced parens until whitespace or unmatched ')'
+                p = dst_start
+                pdepth = 0
+                close_p = -1
+                dst_end = -1
+                while p < ln_len:
+                    ch = line[p]
+                    if ch == "(":
+                        pdepth += 1
+                    elif ch == ")":
+                        if pdepth == 0:
+                            close_p = p
+                            if dst_end == -1:
+                                dst_end = p
+                            break
+                        pdepth -= 1
+                    elif ch in (" ", "\t") and dst_end == -1:
+                        dst_end = p
+                    p += 1
+                if close_p == -1:
+                    break
+                href = line[dst_start:dst_end].strip() if dst_end > dst_start else ""
+                scan_pos = close_p + 1
+            if (
+                not href
+                or href.startswith("#")
+                or (re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", href) and not re.match(r"^[A-Za-z]:[/\\]", href))
+                or "<" in href
+                or ">" in href
+            ):
+                continue
+            rel = urllib.parse.unquote(href.split("#", 1)[0].split("?", 1)[0])
+            if not rel:
+                continue
+            try:
+                if "\x00" in rel:
+                    exists = False
+                else:
+                    target_file = (md_path.parent / rel).resolve()
+                    exists = target_file.exists()
+            except (OSError, ValueError):
+                exists = False
+            if not exists:
+                link_line = line_offset + line_idx + 1
+                findings.append(
+                    _make_finding(
+                        "ERROR",
+                        "BROKEN_REL_LINK",
+                        str(md_path),
+                        f"Broken relative link: {href}",
+                        link_line,
+                    )
                 )
-            )
 
 
 def _lint_skill_entries(
@@ -803,83 +984,16 @@ def _lint_skill_entries(
             findings.append({"severity": "ERROR", "code": "MISSING_SKILL_MD", "path": str(skill_md), "message": "SKILL.md missing"})
             continue
 
+        skill_md_oversized = False
         try:
-            raw = skill_md.read_text(encoding="utf-8-sig", errors="replace")
+            if skill_md.stat().st_size > MAX_LINT_FILE_BYTES:
+                skill_md_oversized = True
+                raw = None
+            else:
+                raw = skill_md.read_text(encoding="utf-8-sig", errors="replace")
         except OSError as exc:
             findings.append(_make_finding("ERROR", "READ_ERROR", str(skill_md), f"Failed to read file: {exc}"))
-            continue
-        fm_map, fm_len, fm_errors = parse_frontmatter_mapping(raw)
-        fm_name = fm_map.get("name", "")
-        fm_desc = fm_map.get("description", "")
-        body = raw[fm_len:]
-        folder = skill_dir.name
-        is_top_level = bool(s.get("top_level")) or (bool(s.get("plugin")) and folder == "skills")
-
-        for fm_err in fm_errors:
-            findings.append(
-                {
-                    "severity": "ERROR",
-                    "code": "FM_YAML_ERROR",
-                    "path": str(skill_md),
-                    "message": fm_err,
-                }
-            )
-
-        if not fm_name:
-            findings.append({"severity": "ERROR", "code": "MISSING_FM_NAME", "path": str(skill_md), "message": "Missing frontmatter name"})
-        elif not is_top_level and fm_name != folder:
-            findings.append(
-                {
-                    "severity": "ERROR",
-                    "code": "FM_NAME_MISMATCH",
-                    "path": str(skill_md),
-                    "message": f"Frontmatter name {fm_name!r} != folder {folder!r}",
-                }
-            )
-
-        if not fm_desc:
-            findings.append({"severity": "ERROR", "code": "MISSING_FM_DESC", "path": str(skill_md), "message": "Missing frontmatter description"})
-        else:
-            if len(fm_desc) > 500:
-                findings.append(
-                    {
-                        "severity": "WARNING",
-                        "code": "FM_DESC_TOO_LONG",
-                        "path": str(skill_md),
-                        "message": f"description is {len(fm_desc)} chars (> 500)",
-                    }
-                )
-            if len(fm_name) + 2 + len(fm_desc) > 1024:
-                findings.append(
-                    {
-                        "severity": "ERROR",
-                        "code": "FM_COMBINED_TOO_LONG",
-                        "path": str(skill_md),
-                        "message": f"name + description is {len(fm_name) + 2 + len(fm_desc)} chars (> 1024)",
-                    }
-                )
-
-        body_words = len(body.split())
-        if body_words > 500:
-            findings.append(
-                {
-                    "severity": "WARNING",
-                    "code": "SKILL_BODY_OVER_500_WORDS",
-                    "path": str(skill_md),
-                    "message": f"SKILL.md body is {body_words} words (> 500)",
-                }
-            )
-
-        body_bytes = len(body.encode("utf-8"))
-        if body_bytes > 24000:
-            findings.append(
-                {
-                    "severity": "WARNING",
-                    "code": "SKILL_BODY_OVER_24KB",
-                    "path": str(skill_md),
-                    "message": f"SKILL.md body is {body_bytes} bytes (> 24000); only the first 24000 bytes are loaded",
-                }
-            )
+            raw = None
 
         lint_skill_dir = skill_dir
         if is_link_or_junction(skill_dir):
@@ -888,7 +1002,85 @@ def _lint_skill_entries(
             except (OSError, RuntimeError):
                 lint_skill_dir = skill_dir
 
-        _check_md_links(skill_md, body, findings, line_offset=raw[:fm_len].count("\n"))
+        if raw is not None:
+            fm_map, fm_len, fm_errors = parse_frontmatter_mapping(raw)
+            fm_name = fm_map.get("name", "")
+            fm_desc = fm_map.get("description", "")
+            body = raw[fm_len:]
+            folder = skill_dir.name
+            is_top_level = bool(s.get("top_level")) or (bool(s.get("plugin")) and folder == "skills")
+
+            for fm_err in fm_errors:
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "code": "FM_YAML_ERROR",
+                        "path": str(skill_md),
+                        "message": fm_err,
+                    }
+                )
+
+            if not fm_name:
+                findings.append({"severity": "ERROR", "code": "MISSING_FM_NAME", "path": str(skill_md), "message": "Missing frontmatter name"})
+            elif not is_top_level and fm_name != folder:
+                findings.append(
+                    {
+                        "severity": "ERROR",
+                        "code": "FM_NAME_MISMATCH",
+                        "path": str(skill_md),
+                        "message": f"Frontmatter name {fm_name!r} != folder {folder!r}",
+                    }
+                )
+
+            if not fm_desc:
+                findings.append({"severity": "ERROR", "code": "MISSING_FM_DESC", "path": str(skill_md), "message": "Missing frontmatter description"})
+            else:
+                if len(fm_desc) > 500:
+                    findings.append(
+                        {
+                            "severity": "WARNING",
+                            "code": "FM_DESC_TOO_LONG",
+                            "path": str(skill_md),
+                            "message": f"description is {len(fm_desc)} chars (> 500)",
+                        }
+                    )
+                if len(fm_name) + 2 + len(fm_desc) > 1024:
+                    findings.append(
+                        {
+                            "severity": "ERROR",
+                            "code": "FM_COMBINED_TOO_LONG",
+                            "path": str(skill_md),
+                            "message": f"name + description is {len(fm_name) + 2 + len(fm_desc)} chars (> 1024)",
+                        }
+                    )
+
+            body_words = len(body.split())
+            if body_words > 500:
+                findings.append(
+                    {
+                        "severity": "WARNING",
+                        "code": "SKILL_BODY_OVER_500_WORDS",
+                        "path": str(skill_md),
+                        "message": f"SKILL.md body is {body_words} words (> 500)",
+                    }
+                )
+
+            body_bytes = len(body.encode("utf-8"))
+            if body_bytes > 24000:
+                findings.append(
+                    {
+                        "severity": "WARNING",
+                        "code": "SKILL_BODY_OVER_24KB",
+                        "path": str(skill_md),
+                        "message": f"SKILL.md body is {body_bytes} bytes (> 24000); only the first 24000 bytes are loaded",
+                    }
+                )
+
+            _check_md_links(skill_md, body, findings, line_offset=raw[:fm_len].count("\n"))
+        elif skill_md_oversized:
+            # Let _lint_dir_files(lint_skill_dir, ...) emit canonical FILE_TOO_LARGE_TO_LINT
+            # and still lint all sibling files (scripts/, references/, hooks/) in the skill dir.
+            pass
         refs_dir = lint_skill_dir / "references"
         if refs_dir.is_dir() and not is_link_or_junction(refs_dir):
             for dirpath, dirnames, filenames in os.walk(refs_dir, followlinks=False):
@@ -898,6 +1090,8 @@ def _lint_skill_entries(
                     rf = dp / fn
                     if rf.suffix.lower() == ".md" and rf.is_file() and not is_link_or_junction(rf):
                         try:
+                            if rf.stat().st_size > MAX_LINT_FILE_BYTES:
+                                continue
                             rf_text = rf.read_text(encoding="utf-8-sig", errors="replace")
                         except OSError as exc:
                             findings.append(_make_finding("ERROR", "READ_ERROR", str(rf), f"Failed to read file: {exc}"))

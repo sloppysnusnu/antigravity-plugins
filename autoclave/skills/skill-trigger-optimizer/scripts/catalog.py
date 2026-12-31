@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import random
@@ -30,11 +31,11 @@ _NEG_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _NEG_TAIL_RE = re.compile(
-    r"(?:^|,|;|—|--|(?<=\()|\.(?=\s|$)|\s+)\s*(?:not\s+for|do\s+not\s+use|don['\u2019]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b.*?(?=;|—|--|(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\betc)\.\s|\.$|$)",
+    r"(?:(?:^|,|;|—|--|(?<=\()|\.(?=\s|$))\s*|(?<=\s))(?:not\s+for|do\s+not\s+use|don['\u2019]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b.*?(?=;|—|--|(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\betc)\.\s|\.$|$)",
     re.IGNORECASE | re.DOTALL,
 )
 _INSTEAD_TAIL_RE = re.compile(
-    r"(?:^|,|;|—|--|\.(?=\s|$))\s*use\s+(?:[^\s,;—.)-]|-(?!-)|\.(?!\s|$))+(?:\s+(?:[^\s,;—.)-]|-(?!-)|\.(?!\s|$))+){0,4}\s+instead\b(?:[^;—.()-]|-(?!-)|\.(?!\s|$))*(?=;|—|--|\.\s|\.$|\(|\)|$)",
+    r"(?:^|,|;|—|--|(?<=\()|\.(?=\s|$))\s*use\s+(?:[^\s,;—.()-]|-(?!-)|\.(?!\s|$))+(?:\s+(?:[^\s,;—.()-]|-(?!-)|\.(?!\s|$))+){0,4}\s+instead\b(?!\s+of\b)(?:[^;—.()-]|-(?!-)|\.(?!\s|$))*(?=;|—|--|\.\s|\.$|\(|\)|$)",
     re.IGNORECASE,
 )
 _LINE_BREAK_CHARS = ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
@@ -93,15 +94,14 @@ def load_catalog(
         inv = json.loads(Path(inventory_path).read_text(encoding="utf-8-sig"))
     else:
         parsed_harnesses = inv_mod.parse_harnesses(harnesses) if hasattr(inv_mod, "parse_harnesses") else ("antigravity",)
-        try:
-            inv, _ = inv_mod.scan_inventory(
-                home,
-                owners,
-                harnesses=parsed_harnesses,
-                workspace=workspace,
-            )
-        except TypeError:
-            inv, _ = inv_mod.scan_inventory(home, owners)
+        sig_params = inspect.signature(inv_mod.scan_inventory).parameters
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        scan_kwargs: dict[str, Any] = {}
+        if accepts_varkw or "harnesses" in sig_params:
+            scan_kwargs["harnesses"] = parsed_harnesses
+        if accepts_varkw or "workspace" in sig_params:
+            scan_kwargs["workspace"] = workspace
+        inv, _ = inv_mod.scan_inventory(home, owners, **scan_kwargs)
 
     catalog: list[dict[str, Any]] = []
     for sk in inv.get("skills", []):
@@ -226,39 +226,34 @@ def strip_negative_clauses(text: str, _depth: int = 0) -> str:
         return re.sub(r"\s+", " ", text).strip()
     if _depth > 8:
         return re.sub(r"\s+", " ", _INSTEAD_TAIL_RE.sub(" ", _NEG_TAIL_RE.sub(" ", text))).strip()
+    # Single-pass O(n) paren matching so unmatched '(' never triggers O(n^2) rescans
+    # or truncates valid inner ')' groups.
+    match_close: dict[int, int] = {}
+    p_stack: list[int] = []
+    for idx_p, ch_p in enumerate(text):
+        if ch_p == "(":
+            p_stack.append(idx_p)
+        elif ch_p == ")" and p_stack:
+            match_close[p_stack.pop()] = idx_p
+
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
-        if text[i] == "(":
-            depth = 1
-            j = i + 1
-            while j < n and depth > 0:
-                if text[j] == "(":
-                    depth += 1
-                elif text[j] == ")":
-                    depth -= 1
-                j += 1
-            if depth == 0:
-                if _NEG_PHRASE_RE.search(text[i:j]) or _INSTEAD_TAIL_RE.search(text[i + 1 : j - 1]):
-                    inner = text[i + 1 : j - 1]
-                    # Recursively strip nested paren groups before outer tail regexes so inner `)` doesn't eat siblings
-                    if "(" in inner:
-                        inner = strip_negative_clauses(inner, _depth + 1)
-                    kept = _NEG_TAIL_RE.sub(" ", inner)
-                    kept = _INSTEAD_TAIL_RE.sub(" ", kept).strip(" ;,.-—")
-                    out.append(f" ({kept}) " if kept else " ")
-                else:
-                    out.append(text[i:j])
-                i = j
-                continue
-            if _NEG_PHRASE_RE.search(text[i:j]) or _INSTEAD_TAIL_RE.search(text[i + 1 : j]):
-                inner = text[i + 1 : j]
-                kept = re.sub(r"(?i)(?:^|\s+)(?:not\s+for|do\s+not\s+use|don['’]t\s+use|never\s+use|avoid\s+using|skip\s+for)\b(?:[^;.\-—]|\.(?!\s|$)|-(?!-))*", " ", inner)
+        if text[i] == "(" and i in match_close:
+            j = match_close[i] + 1
+            if _NEG_PHRASE_RE.search(text[i:j]) or _INSTEAD_TAIL_RE.search(text[i + 1 : j - 1]):
+                inner = text[i + 1 : j - 1]
+                # Recursively strip nested paren groups before outer tail regexes so inner `)` doesn't eat siblings
+                if "(" in inner:
+                    inner = strip_negative_clauses(inner, _depth + 1)
+                kept = _NEG_TAIL_RE.sub(" ", inner)
                 kept = _INSTEAD_TAIL_RE.sub(" ", kept).strip(" ;,.-—")
-                out.append(f" ({kept}" if kept else " ")
-                i = j
-                continue
+                out.append(f" ({kept}) " if kept else " ")
+            else:
+                out.append(text[i:j])
+            i = j
+            continue
         out.append(text[i])
         i += 1
     cleaned = "".join(out)

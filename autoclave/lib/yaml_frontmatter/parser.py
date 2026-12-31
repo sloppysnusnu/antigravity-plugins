@@ -21,6 +21,7 @@ from .scalars import (
     _next_yaml_eol,
     _parse_yaml_double_quoted,
     _parse_yaml_single_quoted,
+    _strip_inline_yaml_comment,
 )
 
 def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
@@ -95,9 +96,15 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
             if ls.startswith(("- ", "-\t")) or ls == "-":
                 seq_cur = ls
                 last_dash_pos = len(line) - len(ls)
-                while seq_cur.startswith(("- ", "-\t")):
-                    last_dash_pos = len(line) - len(seq_cur)
-                    seq_cur = seq_cur[1:].lstrip(" \t")
+                seq_pos = len(line) - len(ls)
+                n_line = len(line)
+                last_dash_pos = seq_pos
+                while seq_pos + 1 < n_line and line[seq_pos] == "-" and line[seq_pos + 1] in (" ", "\t"):
+                    last_dash_pos = seq_pos
+                    seq_pos += 1
+                    while seq_pos < n_line and line[seq_pos] in (" ", "\t"):
+                        seq_pos += 1
+                seq_cur = line[seq_pos:]
                 if seq_cur == "" or seq_cur == "-" or seq_cur.startswith("#"):
                     next_pending = True
                     pending_key_indent = (len(line) - len(seq_cur)) if seq_cur == "-" else last_dash_pos
@@ -142,11 +149,15 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
 
         pending_empty_val = False
         if line == "-" or line.startswith(("- ", "-\t")):
-            seq_cur0 = line
+            seq_pos0 = 0
+            n_line0 = len(line)
             last_dash0 = 0
-            while seq_cur0.startswith(("- ", "-\t")):
-                last_dash0 = len(line) - len(seq_cur0)
-                seq_cur0 = seq_cur0[1:].lstrip(" \t")
+            while seq_pos0 + 1 < n_line0 and line[seq_pos0] == "-" and line[seq_pos0 + 1] in (" ", "\t"):
+                last_dash0 = seq_pos0
+                seq_pos0 += 1
+                while seq_pos0 < n_line0 and line[seq_pos0] in (" ", "\t"):
+                    seq_pos0 += 1
+            seq_cur0 = line[seq_pos0:]
             if seq_cur0 == "" or seq_cur0 == "-" or seq_cur0.startswith("#"):
                 pending_empty_val = True
                 pending_key_indent = (len(line) - len(seq_cur0)) if seq_cur0 == "-" else last_dash0
@@ -198,8 +209,10 @@ def _is_nested_flow_key_line(first_ls: str) -> bool:
     """Return True if a leading flow collection is followed by `:` outside quotes (nested mapping key)."""
     fq_k: str | None = None
     fd_k = 0
+    fk_last_ns = ""
     fk_prev_cq = False
     fk_colon_after_cq = False
+    fk_saw_sep = False
     fk_i = 0
     n_ls = len(first_ls)
     while fk_i < n_ls:
@@ -210,45 +223,64 @@ def _is_nested_flow_key_line(first_ls: str) -> bool:
                 continue
             if fc == '"':
                 fq_k = None
+                fk_last_ns = '"'
                 fk_prev_cq = True
                 fk_colon_after_cq = False
+                fk_saw_sep = False
         elif fq_k == "'":
             if fc == "'" and fk_i + 1 < n_ls and first_ls[fk_i + 1] == "'":
                 fk_i += 2
                 continue
             if fc == "'":
                 fq_k = None
+                fk_last_ns = "'"
                 fk_prev_cq = True
                 fk_colon_after_cq = False
+                fk_saw_sep = False
         else:
             if fc == "#" and (fk_i == 0 or first_ls[fk_i - 1] in (" ", "\t")):
                 break
-            if fc in ('"', "'"):
-                if (
-                    (_is_flow_quote_start(first_ls, fk_i) or (fk_i > 0 and first_ls[fk_i - 1] == ":" and fk_colon_after_cq))
-                    and not (fk_i > 0 and first_ls[fk_i - 1] == ":" and not fk_colon_after_cq)
-                ):
+            if fc in (" ", "\t", "\r"):
+                fk_saw_sep = True
+            elif fc in ('"', "'"):
+                can_open = fk_last_ns in ("", "{", "[", ",") or (
+                    fk_last_ns == ":" and (fk_saw_sep or fk_colon_after_cq)
+                )
+                if can_open and not (fk_i > 0 and first_ls[fk_i - 1] == ":" and not fk_colon_after_cq):
                     fq_k = fc
+                    fk_prev_cq = False
+                    fk_colon_after_cq = False
+                    fk_saw_sep = False
                     fk_i += 1
                     continue
+                fk_last_ns = fc
                 fk_prev_cq = False
                 fk_colon_after_cq = False
+                fk_saw_sep = False
             elif fc in ("{", "["):
                 fd_k += 1
+                fk_last_ns = fc
                 fk_prev_cq = False
                 fk_colon_after_cq = False
+                fk_saw_sep = False
             elif fc in ("}", "]") and fd_k > 0:
                 fd_k -= 1
+                fk_last_ns = fc
                 fk_prev_cq = False
                 fk_colon_after_cq = False
+                fk_saw_sep = False
                 if fd_k == 0:
                     return bool(re.match(r"^[ \t]*:(?:[ \t]|$)", first_ls[fk_i + 1 :]))
             elif fc == ":":
+                fk_last_ns = ":"
                 fk_colon_after_cq = fk_prev_cq
                 fk_prev_cq = False
-            elif fc not in (" ", "\t", "\r"):
+                fk_saw_sep = False
+            else:
+                fk_last_ns = fc
                 fk_prev_cq = False
                 fk_colon_after_cq = False
+                fk_saw_sep = False
         fk_i += 1
     return False
 
@@ -350,11 +382,15 @@ def _consume_empty_scalar_block(lines: list[str], start_idx: int, errors: list[s
             next_sub_pending = False
             sub_blk_ind_n = sub_pending_indent
             if ls_n.startswith(("- ", "-\t")) or ls_n == "-":
-                seq_cur_n = ls_n
-                last_dash_n = len(nxt) - len(ls_n)
-                while seq_cur_n.startswith(("- ", "-\t")):
-                    last_dash_n = len(nxt) - len(seq_cur_n)
-                    seq_cur_n = seq_cur_n[1:].lstrip(" \t")
+                seq_pos_n = len(nxt) - len(ls_n)
+                n_nxt = len(nxt)
+                last_dash_n = seq_pos_n
+                while seq_pos_n + 1 < n_nxt and nxt[seq_pos_n] == "-" and nxt[seq_pos_n + 1] in (" ", "\t"):
+                    last_dash_n = seq_pos_n
+                    seq_pos_n += 1
+                    while seq_pos_n < n_nxt and nxt[seq_pos_n] in (" ", "\t"):
+                        seq_pos_n += 1
+                seq_cur_n = nxt[seq_pos_n:]
                 if seq_cur_n == "" or seq_cur_n == "-" or seq_cur_n.startswith("#"):
                     next_sub_pending = True
                     sub_pending_indent = (len(nxt) - len(seq_cur_n)) if seq_cur_n == "-" else last_dash_n
@@ -403,7 +439,7 @@ def _consume_plain_scalar(lines: list[str], start_idx: int, val_raw: str, errors
     """Consume plain scalar plus indented continuation lines; return `(value, next_idx)`."""
     n = len(lines)
     i = start_idx
-    plain_out: list[str] = [re.sub(r"[ \t]+#.*$", "", val_raw).strip()]
+    plain_out: list[str] = [_strip_inline_yaml_comment(val_raw).strip()]
     while i < n:
         nxt = lines[i]
         if not nxt.strip():
@@ -424,7 +460,7 @@ def _consume_plain_scalar(lines: list[str], start_idx: int, val_raw: str, errors
             continue
         if nxt.startswith("\t"):
             errors.append(f"Tab indentation is forbidden in YAML frontmatter (line {i + 2})")
-            seg_txt = re.sub(r"[ \t]+#.*$", "", nxt.strip()).strip()
+            seg_txt = _strip_inline_yaml_comment(nxt.strip()).strip()
             if seg_txt:
                 if plain_out and not plain_out[-1].endswith("\n"):
                     plain_out.append(" ")
@@ -432,7 +468,7 @@ def _consume_plain_scalar(lines: list[str], start_idx: int, val_raw: str, errors
             i += 1
             continue
         if nxt.startswith(" "):
-            seg_txt = re.sub(r"[ \t]+#.*$", "", nxt.strip()).strip()
+            seg_txt = _strip_inline_yaml_comment(nxt.strip()).strip()
             if seg_txt:
                 if plain_out and not plain_out[-1].endswith("\n"):
                     plain_out.append(" ")

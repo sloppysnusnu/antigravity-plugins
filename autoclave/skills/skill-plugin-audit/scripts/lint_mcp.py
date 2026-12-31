@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import ipaddress
 import json
 import re
@@ -36,6 +37,8 @@ from mcp_rules import (
     _MCP_DYNAMIC_INTERP_RE,
     _MCP_JS_HTTP_LISTEN_RE,
     _MCP_JS_HTTP_SERVER_RE,
+    _MCP_JS_SDK_RE,
+    _MCP_JS_STDIN_RE,
     _MCP_JS_STDIO_RE,
     _MCP_JS_STDIN_TEARDOWN_RE,
     _MCP_MARKER_KEYS,
@@ -43,9 +46,11 @@ from mcp_rules import (
     _MCP_ORIGIN_DISABLED_RE,
     _MCP_ORIGIN_HOST_GUARD_RE,
     _MCP_PY_EMPTY_BIND_RE,
+    _MCP_PY_FASTMCP_RE,
     _MCP_PY_HTTP_LISTEN_RE,
     _MCP_PY_HTTP_SERVER_RE,
     _MCP_PY_SHUTDOWN_GUARD_RE,
+    _MCP_PY_STDIN_RE,
     _MCP_PY_STDIO_RE,
     _MCP_SCRIPT_ESCAPE_RE,
     _MCP_SCRIPT_OPEN_RE,
@@ -110,6 +115,12 @@ def _check_mcp_url_string(key_label: str, raw_url: str) -> tuple[str, str] | Non
     return None
 
 
+_MCP_ARG_SCHEME_RE = re.compile(r"""(?i)(?:https?://|wss?://|ftp://|javascript:|vbscript:|file:|data:)""")
+_MCP_ARG_URL_TOK_RE = re.compile(
+    r"""(?i)(?:https?://|wss?://|ftp://|javascript:|vbscript:|file:|data:)(?:\[[0-9A-Fa-f:.]+\]|[^\s,"'}\[\]])+"""
+)
+
+
 def _check_mcp_arg_token(arg: str) -> list[tuple[str, str]]:
     s = _unquote_shell_token(arg.strip())
     hits: list[tuple[str, str]] = []
@@ -120,8 +131,12 @@ def _check_mcp_arg_token(arg: str) -> list[tuple[str, str]]:
             if h and h not in seen_msgs:
                 seen_msgs.add(h)
                 hits.append(h)
-    for m_scheme in re.finditer(r"""(?i)(?:https?://|wss?://|ftp://|javascript:|vbscript:|file:|data:)""", s):
-        m_url = re.match(r"""(?i)(?:https?://|wss?://|ftp://|javascript:|vbscript:|file:|data:)(?:\[[0-9A-Fa-f:.]+\]|[^\s,"'}\[\]])+""", s[m_scheme.start() :])
+    # Slice between consecutive scheme starts so embedded URLs (e.g. `?b=http://evil.com`)
+    # are each checked once with total work strictly O(len(s)) (immune to `'http://' * 2000`).
+    scheme_starts = [m.start() for m in _MCP_ARG_SCHEME_RE.finditer(s)]
+    for idx_s, st in enumerate(scheme_starts):
+        end_lim = scheme_starts[idx_s + 1] if idx_s + 1 < len(scheme_starts) else len(s)
+        m_url = _MCP_ARG_URL_TOK_RE.match(s, st, end_lim)
         if m_url:
             h = _check_mcp_url_string("args", m_url.group(0))
             if h and h not in seen_msgs:
@@ -133,27 +148,34 @@ def _check_mcp_arg_token(arg: str) -> list[tuple[str, str]]:
 def _find_mcp_transport_issues(obj: Any) -> list[tuple[str, str]]:
     """Returns list of (severity, message) for unsafe schemes or non-loopback http:// or ws:// URLs."""
     issues: list[tuple[str, str]] = []
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            kl = str(k).lower()
-            if kl in _MCP_URL_KEYS and isinstance(v, str):
-                hit = _check_mcp_url_string(str(k), v)
-                if hit:
-                    issues.append(hit)
-            elif kl in ("args", "command") and isinstance(v, list):
-                for arg in v:
-                    if isinstance(arg, str):
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            children: list[Any] = []
+            for k, v in cur.items():
+                kl = str(k).lower()
+                if kl in _MCP_URL_KEYS and isinstance(v, str):
+                    hit = _check_mcp_url_string(str(k), v)
+                    if hit:
+                        issues.append(hit)
+                elif kl in ("args", "command") and isinstance(v, list):
+                    for arg in v:
+                        if isinstance(arg, str):
+                            issues.extend(_check_mcp_arg_token(arg))
+                        elif isinstance(arg, (dict, list)):
+                            children.append(arg)
+                elif kl in ("args", "command") and isinstance(v, str):
+                    for arg in _split_shell_words_linear(v):
                         issues.extend(_check_mcp_arg_token(arg))
-                    else:
-                        issues.extend(_find_mcp_transport_issues(arg))
-            elif kl in ("args", "command") and isinstance(v, str):
-                for arg in _split_shell_words_linear(v):
-                    issues.extend(_check_mcp_arg_token(arg))
-            else:
-                issues.extend(_find_mcp_transport_issues(v))
-    elif isinstance(obj, list):
-        for item in obj:
-            issues.extend(_find_mcp_transport_issues(item))
+                elif isinstance(v, (dict, list)):
+                    children.append(v)
+            if children:
+                stack.extend(reversed(children))
+        elif isinstance(cur, list):
+            for item in reversed(cur):
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
     return issues
 
 
@@ -203,35 +225,41 @@ def _iter_mcp_tool_defs(obj: Any, fp: Path) -> list[dict[str, Any]]:
         and fp.name.lower() not in ("mcp_config.json", ".mcp.json", "config.json", "hooks.json")
     )
     tools: list[dict[str, Any]] = []
-
-    def _walk(node: Any, *, is_root: bool = False) -> None:
+    stack: list[tuple[Any, bool]] = [(obj, True)]
+    while stack:
+        node, is_root = stack.pop()
         if isinstance(node, dict):
             if "tools" in node and isinstance(node["tools"], list):
                 for item in node["tools"]:
                     if isinstance(item, dict):
                         tools.append(item)
-                for k, v in node.items():
-                    if k != "tools" and isinstance(v, (dict, list)):
-                        _walk(v)
+                children: list[tuple[Any, bool]] = [
+                    (v, False) for k, v in node.items() if k != "tools" and isinstance(v, (dict, list))
+                ]
+                if children:
+                    stack.extend(reversed(children))
             elif "inputSchema" in node or "input_schema" in node:
                 tools.append(node)
             elif is_root and in_mcp_dir and ("name" in node or "parameters" in node):
                 tools.append(node)
             else:
-                for v in node.values():
-                    if isinstance(v, (dict, list)):
-                        _walk(v)
+                children = [(v, False) for v in node.values() if isinstance(v, (dict, list))]
+                if children:
+                    stack.extend(reversed(children))
         elif isinstance(node, list):
+            children = []
             for item in node:
                 if isinstance(item, dict):
-                    if "inputSchema" in item or "input_schema" in item or (is_root and in_mcp_dir and "name" in item):
+                    if "inputSchema" in item or "input_schema" in item or (
+                        is_root and in_mcp_dir and ("name" in item or "parameters" in item)
+                    ):
                         tools.append(item)
                     else:
-                        _walk(item)
+                        children.append((item, False))
                 elif isinstance(item, list):
-                    _walk(item)
-
-    _walk(obj, is_root=True)
+                    children.append((item, False))
+            if children:
+                stack.extend(reversed(children))
     return tools
 
 
@@ -360,7 +388,7 @@ def _is_wildcard_bind_addr(raw: str) -> bool:
         except ValueError:
             return False
     else:
-        host = s
+        host = re.split(r"[/?#]", s, maxsplit=1)[0]
         if "@" in host:
             host = host.rsplit("@", 1)[1]
         if host.startswith("["):
@@ -414,7 +442,9 @@ def _find_mcp_json_wildcard_bind(obj: Any, raw_text: str) -> list[tuple[str, str
                     line = _find_json_needle_line(raw_text, nxt)
                     hits.append(("ERROR", f"MCP server {source} bind wildcard address ({tok} {nxt})", line))
 
-    def _walk(node: Any) -> None:
+    stack: list[Any] = [obj]
+    while stack:
+        node = stack.pop()
         if isinstance(node, dict):
             cmd = node.get("command")
             if isinstance(cmd, list):
@@ -434,15 +464,13 @@ def _find_mcp_json_wildcard_bind(obj: Any, raw_text: str) -> list[tuple[str, str
                         if _is_wildcard_bind_addr(ev_u):
                             line = _find_json_needle_line(raw_text, f'"{ek}"')
                             hits.append(("ERROR", f"MCP server env {ek!r} binds wildcard address ({ev.strip()})", line))
-            for v in node.values():
-                if isinstance(v, (dict, list)):
-                    _walk(v)
+            children = [v for v in node.values() if isinstance(v, (dict, list))]
+            if children:
+                stack.extend(reversed(children))
         elif isinstance(node, list):
-            for item in node:
+            for item in reversed(node):
                 if isinstance(item, (dict, list)):
-                    _walk(item)
-
-    _walk(obj)
+                    stack.append(item)
     return hits
 
 
@@ -547,19 +575,19 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
                 )
             )
 
-    def _walk(node: Any) -> None:
+    stack: list[Any] = [obj]
+    while stack:
+        node = stack.pop()
         if isinstance(node, dict):
             if "command" in node:
                 _check_entry(node.get("command"), node.get("args"))
-            for v in node.values():
-                if isinstance(v, (dict, list)):
-                    _walk(v)
+            children = [v for v in node.values() if isinstance(v, (dict, list))]
+            if children:
+                stack.extend(reversed(children))
         elif isinstance(node, list):
-            for item in node:
+            for item in reversed(node):
                 if isinstance(item, (dict, list)):
-                    _walk(item)
-
-    _walk(obj)
+                    stack.append(item)
     return hits
 
 
@@ -579,6 +607,7 @@ def _strip_single_line_comments(text: str, ext: str) -> str:
         buf: list[str] = []
         i = 0
         n = len(ln)
+        unclosed_regex_failed = False
         while i < n:
             ch = ln[i]
             if in_block_comment:
@@ -638,7 +667,17 @@ def _strip_single_line_comments(text: str, ext: str) -> str:
             if ln[i : i + plen] == prefix:
                 break
             if not is_py and ch == "/":
-                prev_txt = "".join(buf).rstrip()
+                # O(1) bounded window backward scan (avoids O(n^2) "".join(buf) per '/')
+                tail_chars: list[str] = []
+                for bk in range(len(buf) - 1, -1, -1):
+                    bc = buf[bk]
+                    if not tail_chars and bc in (" ", "\t", "\r", "\n"):
+                        continue
+                    tail_chars.append(bc)
+                    if len(tail_chars) >= 16:
+                        break
+                tail_chars.reverse()
+                prev_txt = "".join(tail_chars)
                 prev_ch = prev_txt[-1] if prev_txt else ""
                 is_postfix_inc_dec = prev_txt.endswith(("++", "--"))
                 is_regex_ctx = (
@@ -649,7 +688,7 @@ def _strip_single_line_comments(text: str, ext: str) -> str:
                         or bool(re.search(r"\b(?:return|typeof|void|delete|in|of|case|throw|new|yield|await)\Z", prev_txt))
                     )
                 )
-                if is_regex_ctx:
+                if is_regex_ctx and not unclosed_regex_failed:
                     # Scan JS/TS regex literal `/.../` so `//` inside regex does not truncate the line
                     j = i + 1
                     in_cc = False
@@ -674,6 +713,7 @@ def _strip_single_line_comments(text: str, ext: str) -> str:
                         buf.append(ln[i:j])
                         i = j
                         continue
+                    unclosed_regex_failed = True
             buf.append(ch)
             i += 1
         out_lines.append("".join(buf))
@@ -732,13 +772,21 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
     hits: list[tuple[str, str, int]] = []
     cleaned = _strip_single_line_comments(text, ext) if ext in (".py", ".js", ".mjs", ".cjs", ".ts") else text
 
-    # 1. Permissive CSP: unsafe-inline + wildcard connect-src *
+    # 1. Permissive CSP: unsafe-inline + wildcard connect-src * (O(log n) nearest-neighbor via bisect)
     ui_positions = [m.start() for m in _MCP_UNSAFE_INLINE_RE.finditer(cleaned)]
     if ui_positions:
+        n_ui = len(ui_positions)
         for m_csp in _MCP_CSP_CONNECT_WILDCARD_RE.finditer(cleaned):
-            near_ui = min((abs(m_csp.start() - pos), pos) for pos in ui_positions)
+            csp_pos = m_csp.start()
+            bi = bisect_left(ui_positions, csp_pos)
+            cands: list[tuple[int, int]] = []
+            if bi < n_ui:
+                cands.append((abs(csp_pos - ui_positions[bi]), ui_positions[bi]))
+            if bi > 0:
+                cands.append((abs(csp_pos - ui_positions[bi - 1]), ui_positions[bi - 1]))
+            near_ui = min(cands)
             if near_ui[0] <= 500:
-                line_no = cleaned.count("\n", 0, min(m_csp.start(), near_ui[1])) + 1
+                line_no = cleaned.count("\n", 0, min(csp_pos, near_ui[1])) + 1
                 hits.append(
                     (
                         "ERROR",
@@ -748,17 +796,21 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
                 )
                 break
 
-    # 2. Unescaped closing script tag inside quoted string or dynamic <script> template (linear O(n) scan across all <script> blocks)
+    # 2. Unescaped closing script tag inside quoted string or dynamic <script> template (non-overlapping O(n) scan)
     found_dyn = False
     if ext not in (".html", ".htm"):
-        for m_open in _MCP_SCRIPT_OPEN_RE.finditer(cleaned):
+        scan_pos = 0
+        while True:
+            m_open = _MCP_SCRIPT_OPEN_RE.search(cleaned, scan_pos)
+            if m_open is None:
+                break
             m_close = _MCP_CLOSING_SCRIPT_RE.search(cleaned, m_open.end())
             if m_close is None:
                 break
             block = cleaned[m_open.start() : m_close.end()]
-            block_no_comments = _strip_single_line_comments(block, ".js")
+            scan_pos = m_close.end()
             unescaped_dyn = False
-            for stmt in re.split(r";+", block_no_comments):
+            for stmt in re.split(r";+", block):
                 if _MCP_DYNAMIC_INTERP_RE.search(stmt) and not _MCP_SCRIPT_ESCAPE_RE.search(stmt):
                     unescaped_dyn = True
                     break
@@ -850,7 +902,13 @@ def _find_mcp_stdio_no_clean_shutdown(text: str, ext: str) -> list[tuple[str, st
     """Detect stdio MCP server spawning an HTTP listener without stdin end/close teardown handler."""
     cleaned = _strip_single_line_comments(text, ext)
     if ext in (".js", ".mjs", ".cjs", ".ts"):
-        if not _MCP_JS_STDIO_RE.search(cleaned):
+        if not (
+            _MCP_JS_STDIO_RE.search(cleaned)
+            or (
+                _MCP_JS_STDIN_RE.search(cleaned)
+                and _MCP_JS_SDK_RE.search(cleaned)
+            )
+        ):
             return []
         m_listen = _MCP_JS_HTTP_LISTEN_RE.search(cleaned)
         if not m_listen:
@@ -866,7 +924,13 @@ def _find_mcp_stdio_no_clean_shutdown(text: str, ext: str) -> list[tuple[str, st
             )
         ]
     if ext == ".py":
-        if not _MCP_PY_STDIO_RE.search(cleaned):
+        if not (
+            _MCP_PY_STDIO_RE.search(cleaned)
+            or (
+                _MCP_PY_FASTMCP_RE.search(cleaned)
+                and _MCP_PY_STDIN_RE.search(cleaned)
+            )
+        ):
             return []
         m_listen = _MCP_PY_HTTP_LISTEN_RE.search(cleaned)
         if not m_listen:

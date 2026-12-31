@@ -414,6 +414,7 @@ class TestVerifyAndAdherence(unittest.TestCase):
                 "passed_checks": 2,
                 "violations": [],
                 "turn_to_skill_read": 1,
+                "skill_md_read": True,
                 "references_read": ["references/schemas.md"],
                 "scripts_invoked": [],
             })
@@ -1179,7 +1180,23 @@ class TestVerifyAndAdherence(unittest.TestCase):
                 },
                 {"references_used": False, "scripts_used": False},
             )
-            self.assertTrue(any("0 checks requires adherence.skill_md_read=true" in e for e in errs_no2), errs_no2)
+            self.assertTrue(any("pristine=true requires adherence.skill_md_read=true" in e for e in errs_no2), errs_no2)
+
+            errs_no3 = adherence._validate_adherence_block(
+                "s",
+                {
+                    "pristine": True,
+                    "adherence": {
+                        "required_checks": 1,
+                        "passed_checks": 1,
+                        "violations": [],
+                        "references_read": [],
+                        "scripts_invoked": [],
+                    },
+                },
+                {"references_used": False, "scripts_used": False},
+            )
+            self.assertTrue(any("pristine=true requires adherence.skill_md_read=true" in e for e in errs_no3), errs_no3)
 
     def test_verify_harness_and_workspace_match_and_omitted_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1870,6 +1887,155 @@ class TestVerifyTranscriptJsonlValidation(unittest.TestCase):
             self.assertFalse(
                 verify._skill_has_lint_findings("shared--s1", [(p2 / "plugin.json").resolve()], sdir_m, s_plug_m, pdir_m, psib_m)
             )
+
+    def test_parse_finding_target_and_cross_harness_plugin_edge_cases(self) -> None:
+        p_ext = verify._parse_finding_target("file:////?/C:/fake/plugins/my-plugin/skills/alpha/SKILL.md#L5")
+        self.assertEqual(p_ext.kind, "file")
+        self.assertEqual(p_ext.head, "C:/fake/plugins/my-plugin/skills/alpha/SKILL.md")
+
+        p_plug = verify._parse_finding_target("plugin:antigravity:my-plugin:hooks/hooks.json")
+        self.assertEqual((p_plug.kind, p_plug.head, p_plug.sep, p_plug.subpath), ("plugin", "antigravity:my-plugin", ":", "hooks/hooks.json"))
+
+        pdir = Path(r"C:\fake\plugins\my-plugin")
+        sdir = pdir / "skills" / "alpha"
+        sib = pdir / "skills" / "other"
+        self.assertTrue(
+            verify._finding_targets_skill(
+                "plugin:antigravity:my-plugin:hooks/hooks.json",
+                "alpha",
+                "antigravity:my-plugin",
+                skill_dir=sdir,
+                plugin_dir=pdir,
+                sibling_dirs=[sib],
+            )
+        )
+        self.assertFalse(
+            verify._finding_targets_skill(
+                "plugin:claude-code:my-plugin/plugin.json",
+                "alpha",
+                "antigravity:my-plugin",
+                skill_dir=sdir,
+                plugin_dir=pdir,
+                sibling_dirs=[sib],
+            )
+        )
+        self.assertFalse(
+            verify._finding_targets_skill(
+                "plugin:antigravity:my-plugin/skills/other/SKILL.md",
+                "alpha",
+                "antigravity:my-plugin",
+                skill_dir=sdir,
+                plugin_dir=pdir,
+                sibling_dirs=[sib],
+            )
+        )
+        for empty_target in ("", "   ", ", ;"):
+            self.assertFalse(verify._finding_targets_skill(empty_target, "alpha", "my-plugin", skill_dir=sdir, plugin_dir=pdir))
+
+    def test_unwrap_file_uri_percent_encoded_authority_and_extended_prefix(self) -> None:
+        from lib.constants import _unwrap_file_uri
+
+        cases = [
+            ("file://%3F/C:/Users/foo", "C:/Users/foo"),
+            ("file://%2E/C:/Users/foo", "C:/Users/foo"),
+            ("file://localhost/%3F/C:/Users/foo", "C:/Users/foo"),
+            ("file://C%3A/Users/foo", "C:/Users/foo"),
+            ("file://C%3A%2Fskills%2Fmy%2FSKILL.md", "C:/skills/my/SKILL.md"),
+            ("file://%2F%2F%3F%2FC:/skills/my/SKILL.md", "C:/skills/my/SKILL.md"),
+            ("file://%6Cocalhost/C:/Users/foo", "C:/Users/foo"),
+            ("file://%6Cocalhost/%3F/C:/Users/foo", "C:/Users/foo"),
+            ("file://localhost%2F%3F%2FC:/Users/foo", "C:/Users/foo"),
+            ("file://%3F%2FC%3A/Users/foo", "C:/Users/foo"),
+            ("file:///C:/dir/a%3Fb.md", "C:/dir/a?b.md"),
+            ("file:///C:/dir/a%3Fb.md?v=1#L10", "C:/dir/a?b.md"),
+            ("file://localhost/C:/skills/my/SKILL.md?x=1#frag", "C:/skills/my/SKILL.md"),
+            ("file:////?/C:/skills/my/SKILL.md?v=1#L10", "C:/skills/my/SKILL.md"),
+            ("file:///?/UNC/server/share/file.md", "\\\\server/share/file.md"),
+            ("file://", ""),
+            ("file://localhost", "/"),
+            ("file:///localhost/etc/passwd", "/localhost/etc/passwd"),
+            ("file:/localhost/etc/passwd", "/localhost/etc/passwd"),
+            ("file:SKILL.md", "SKILL.md"),
+            ("file://server/share/file.md", "//server/share/file.md"),
+            ("file:///%2F?/C:/.gemini/config/mcp_config.json", "C:/.gemini/config/mcp_config.json"),
+            ("file://localhost/%2F?/C:/.gemini/config/mcp_config.json", "C:/.gemini/config/mcp_config.json"),
+            ("file://%6Cocalhost/?/C:/.gemini/config/mcp_config.json", "C:/.gemini/config/mcp_config.json"),
+            ("file:/?/C:/.gemini/config/mcp_config.json", "C:/.gemini/config/mcp_config.json"),
+            ("file:%2F%2F?/C:/.gemini/config/mcp_config.json", "C:/.gemini/config/mcp_config.json"),
+            ("file:%2F%2Flocalhost/C:/foo", "C:/foo"),
+            ("file:///./etc/passwd", "/./etc/passwd"),
+            ("file://localhost/./etc/passwd", "/./etc/passwd"),
+            ("file:///./C:/foo", "C:/foo"),
+        ]
+        for uri, expected in cases:
+            self.assertEqual(_unwrap_file_uri(uri), expected, uri)
+
+        self.assertTrue(adherence._is_red_forbidden_path("file:///%2F?/C:/.gemini/config/mcp_config.json", None))
+        self.assertTrue(adherence._is_red_forbidden_path("file:/?/C:/.gemini/config/mcp_config.json", None))
+
+        sdir_foo = Path(r"C:\Users\Admin\.gemini\config\skills\foo").resolve()
+        sib_other = Path(r"C:\Users\Admin\.gemini\config\skills\other").resolve()
+        for qtarget in (
+            "file://?/C:/Users/Admin/.gemini/config/skills/foo/SKILL.md?next=/../../other/SKILL.md",
+            "file://./C:/Users/Admin/.gemini/config/skills/foo/SKILL.md?next=/../../other/SKILL.md",
+            "file:C:/Users/Admin/.gemini/config/skills/foo/SKILL.md?next=/../../other/SKILL.md",
+        ):
+            self.assertTrue(verify._finding_targets_skill(qtarget, "foo", None, skill_dir=sdir_foo, sibling_dirs=[sib_other]), qtarget)
+            self.assertFalse(verify._finding_targets_skill(qtarget, "other", None, skill_dir=sib_other, sibling_dirs=[sdir_foo]), qtarget)
+
+        self.assertEqual(
+            adherence._match_skill_artifact(
+                "file://%3F/C:/skills/my/SKILL.md",
+                Path(r"C:\skills\my\SKILL.md"),
+                Path(r"C:\skills\my"),
+            ),
+            (True, None, None),
+        )
+        self.assertEqual(
+            adherence._match_skill_artifact(
+                "file://localhost/C:/skills/my/SKILL.md#L10",
+                Path(r"C:\skills\my\SKILL.md"),
+                Path(r"C:\skills\my"),
+            ),
+            (True, None, None),
+        )
+        self.assertTrue(adherence._is_red_forbidden_path("file:SKILL.md", None))
+        self.assertEqual(
+            verify._normalize_file_or_path_target("file", "//%3F/C:/foo"),
+            "C:/foo",
+        )
+        self.assertEqual(
+            verify._normalize_file_or_path_target("file", "/localhost/etc/passwd"),
+            "/localhost/etc/passwd",
+        )
+
+        # Symmetric status check when arm is omitted
+        d_omit_pass = {
+            "pristine": False,
+            "adherence": {
+                "required_checks": 1,
+                "passed_checks": 1,
+                "violations": [],
+                "turn_to_skill_read": None,
+                "references_read": [],
+                "scripts_invoked": [],
+                "skill_md_read": False,
+                "status": "PASS",
+            },
+        }
+        errs_pass = adherence._validate_adherence_block("s", d_omit_pass, {"references_used": False, "scripts_used": False})
+        self.assertTrue(any("status='PASS'" in e for e in errs_pass), errs_pass)
+        d_omit_fail = {
+            "pristine": False,
+            "adherence": {
+                **d_omit_pass["adherence"],
+                "status": "FAIL",
+            },
+        }
+        self.assertEqual(
+            adherence._validate_adherence_block("s", d_omit_fail, {"references_used": False, "scripts_used": False}),
+            [],
+        )
 
 
 if __name__ == "__main__":

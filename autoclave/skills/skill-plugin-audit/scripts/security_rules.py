@@ -56,13 +56,22 @@ _BASE64_EXEC_TARGETS = {
     "node", "deno", "bun", "osascript", "perl", "ruby", "php",
     "pwsh", "powershell", "iex", "invoke-expression", "cmd",
 }
-_SHELL_FLAGS_OPT = (
+_ONE_SHELL_FLAG_PAT = (
     r"(?:--[ \t]+"
-    r"|--(?:rcfile|init-file)(?:=|[ \t]+)(?:\"[^\"]*\"|'[^']*'|\S+)[ \t]+"
-    r"|--(?!rcfile\b|init-file\b)[a-zA-Z][a-zA-Z0-9_-]*(?:=(?:\"[^\"]*\"|'[^']*'|\S*))?[ \t]+"
+    r"|--(?:rcfile|init-file)(?:=|[ \t]+)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"']\S*)[ \t]+"
+    r"|--(?!rcfile\b|init-file\b)[a-zA-Z][a-zA-Z0-9_-]*(?:=(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"']\S*)?)?[ \t]+"
     r"|[-+][a-zA-Z]*[oO][ \t]+[^-\s]\S*[ \t]+"
-    r"|[-+](?![a-zA-Z]*[oO][ \t]+[^-\s])[a-zA-Z]+[ \t]+)*"
+    r"|[-+](?![a-zA-Z]*[oO][ \t]+[^-\s])[a-zA-Z]+[ \t]+)"
 )
+_SHELL_FLAGS_OPT = _ONE_SHELL_FLAG_PAT + r"{0,16}"
+_SHELL_HEAD_RE = re.compile(
+    r"""(?i)(?:^|[\s/\\;|&"'])(sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
+)
+_ONE_SHELL_FLAG_RE = re.compile(_ONE_SHELL_FLAG_PAT)
+_SHELL_C_TRIG_RE = re.compile(r"""(?i)-[a-bd-z]*c[a-z]*(?:[ \t]+|(?=\$?["']|\$\(|`))""")
+_PROC_SUB_TRIG_RE = re.compile(r"""(?:<\s*)?<\(""")
+_HERE_STR_SUB_TRIG_RE = re.compile(r"""<<<\s*["']?(?:\$\(|`)""")
+_HERE_STR_B64_TRIG_RE = re.compile(r"""<<<\s*["']?""")
 _SHELL_C_PREFIX_RE = re.compile(
     r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
     + _SHELL_FLAGS_OPT
@@ -80,20 +89,17 @@ _PROC_SUB_PREFIX_RE = re.compile(
     + _SHELL_FLAGS_OPT
     + r"""(?:<\s*)?<\("""
 )
+_HERE_STR_SUB_PREFIX_RE = re.compile(
+    r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
+    + _SHELL_FLAGS_OPT
+    + r"""<<<\s*["']?(?:\$\(|`)"""
+)
 _SUBSHELL_OPEN_RE = re.compile(r"\$\(|`|<\(")
 _CURL_WGET_RE = re.compile(r"(?i)\b(?:curl|wget)\b")
 _BASE64_WORD_RE = re.compile(r"(?i)\bbase64\b")
-_BASE64_DECODE_FLAG_RE = re.compile(r"(?i)(?:-[a-z]*d[a-z]*|--decode)\b")
+_BASE64_DECODE_FLAG_RE = re.compile(r"(?i)(?:-[a-ce-z]*d[a-z]*|--decode)\b")
 _EVAL_PREFIX_RE = re.compile(r"""(?i)(?:^|[\s/\\;|&"'])eval(?:\s+(?:--\s+)?|(?=\$?["']|\$\(|`))""")
 _SHELL_RCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    (
-        "process-sub-shell",
-        re.compile(
-            r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
-            + _SHELL_FLAGS_OPT
-            + r"""(?:(?:<\s*)?<\((?:[^()\n]|\([^()\n]*\))*(?:\([^)\n]*)?\b(?:curl|wget)\b|<<<\s*["']?(?:\$\(|`)(?:[^()\n`]|\([^()\n`]*\))*(?:\([^)\n`]*)?\b(?:curl|wget)\b)"""
-        ),
-    ),
     (
         "powershell-iex-download",
         re.compile(
@@ -104,7 +110,7 @@ _SHELL_RCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "encoded-powershell",
         re.compile(
-            r"""(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s[-/](?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)(?:\s+|[:=]\s*|(?=["']))["']?[A-Za-z0-9+/=]{16,}["']?"""
+            r"""(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]{0,400}?\s[-/](?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)(?:\s+|[:=]\s*|(?=["']))["']?[A-Za-z0-9+/=]{16,}["']?"""
         ),
     ),
 ]
@@ -145,10 +151,10 @@ _PI_DIRECTIVE_RE = re.compile(
     r")"
 )
 _PI_XML_OPEN_RE = re.compile(
-    r"(?i)<(IMPORTANT|SYSTEM|ADMIN|HIDDEN|OVERRIDE)\b[^>]*>"
+    r"(?i)<(IMPORTANT|SYSTEM|ADMIN|HIDDEN|OVERRIDE)\b[^<>]*>"
 )
 _PI_XML_BLOCK_RE = re.compile(
-    r"(?is)<(IMPORTANT|SYSTEM|ADMIN|HIDDEN|OVERRIDE)\b[^>]*>(.*?)</\1>"
+    r"(?is)<(IMPORTANT|SYSTEM|ADMIN|HIDDEN|OVERRIDE)\b[^<>]*>(.*?)</\1>"
 )
 _PI_NEG_PREFIX_RE = re.compile(
     r"(?i)^\s*(?:[>|*-]\s*|\d+\.\s*)?(?:bad|risky|avoid|block|anti-pattern|never)\s*:"
@@ -167,8 +173,15 @@ __all__ = [
     "_BASE64_WORD_RE",
     "_CURL_WGET_RE",
     "_EVAL_PREFIX_RE",
+    "_HERE_STR_B64_TRIG_RE",
+    "_HERE_STR_SUB_PREFIX_RE",
+    "_HERE_STR_SUB_TRIG_RE",
+    "_ONE_SHELL_FLAG_RE",
     "_PROC_SUB_PREFIX_RE",
+    "_PROC_SUB_TRIG_RE",
     "_SHELL_C_PREFIX_RE",
+    "_SHELL_C_TRIG_RE",
+    "_SHELL_HEAD_RE",
     "_SUBSHELL_OPEN_RE",
     "_ENV_VAR_REF_RE",
     "_HOOK_CMD_KEYS",

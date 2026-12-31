@@ -44,37 +44,40 @@ _TOOL_NESTED_KEYS_LOWER = frozenset(k.lower() for k in TOOL_CALL_NESTED_KEYS) | 
 
 
 def _count_transcript_tool_events(node: Any) -> int:
-    """Recursively count any tool call/use/result events in a parsed transcript JSON object."""
+    """Iteratively count any tool call/use/result events in a parsed transcript JSON object."""
     count = 0
-    if isinstance(node, dict):
-        for lbl_k in ("type", "event", "kind"):
-            if _is_tool_event_label(str(node.get(lbl_k, ""))):
-                count += 1
-                break
-        if str(node.get("role", "")).lower() in ("tool", "function"):
-            count += 1
-        for k, v in node.items():
-            kl = str(k).lower()
-            if kl in _NON_TOOL_CONTAINER_KEYS:
-                continue
-            if kl == "tool":
-                if isinstance(v, list) and v:
-                    count += len(v)
-                elif v is True or (isinstance(v, str) and v.strip()) or (isinstance(v, dict) and bool(v)):
+    stack: list[Any] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for lbl_k in ("type", "event", "kind"):
+                if _is_tool_event_label(str(cur.get(lbl_k, ""))):
                     count += 1
-            elif kl in _TOOL_SCALAR_KEYS_LOWER:
-                if (isinstance(v, str) and v.strip()) or (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, (dict, list)) and bool(v)):
-                    count += 1
-            elif kl in _TOOL_LIST_KEYS_LOWER and v:
-                count += len(v) if isinstance(v, list) else 1
-            elif kl in _TOOL_NESTED_KEYS_LOWER and v:
+                    break
+            if str(cur.get("role", "")).lower() in ("tool", "function"):
                 count += 1
-            elif isinstance(v, (dict, list)):
-                count += _count_transcript_tool_events(v)
-    elif isinstance(node, list):
-        for item in node:
-            if isinstance(item, (dict, list)):
-                count += _count_transcript_tool_events(item)
+            for k, v in cur.items():
+                kl = str(k).lower()
+                if kl in _NON_TOOL_CONTAINER_KEYS:
+                    continue
+                if kl == "tool":
+                    if isinstance(v, list) and v:
+                        count += len(v)
+                    elif v is True or (isinstance(v, str) and v.strip()) or (isinstance(v, dict) and bool(v)):
+                        count += 1
+                elif kl in _TOOL_SCALAR_KEYS_LOWER:
+                    if (isinstance(v, str) and v.strip()) or (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, (dict, list)) and bool(v)):
+                        count += 1
+                elif kl in _TOOL_LIST_KEYS_LOWER and v:
+                    count += len(v) if isinstance(v, list) else 1
+                elif kl in _TOOL_NESTED_KEYS_LOWER and v:
+                    count += 1
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
     return count
 
 
@@ -119,9 +122,15 @@ def _validate_skill_str_list(val: Any, label: str) -> list[str]:
 
 
 def _as_finite_float(val: Any, label: str) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"Invalid numeric {label}: {val!r}.")
-    return float(val)
+    try:
+        fv = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"Invalid numeric {label}: {val!r}.") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"Invalid numeric {label}: {val!r}.")
+    return fv
 
 
 def _strict_nonneg_int(val: Any, field: str) -> int:
@@ -158,7 +167,7 @@ def _normalize_rep_key(rep_id: Any) -> tuple[bool, Any]:
     if not rep_s:
         return True, None
     if rep_s.isascii() and rep_s.isdigit():
-        return True, str(int(rep_s))
+        return True, (rep_s.lstrip("0") or "0")
     return True, rep_s
 
 
@@ -415,7 +424,7 @@ def select_train_finalist(
     for c in candidates:
         if not isinstance(c, dict):
             raise ValueError(f"Each candidate must be a JSON object (got {type(c).__name__}).")
-        _strict_nonneg_int(c.get("error_count", 0), "error_count")
+        err_int = _strict_nonneg_int(c.get("error_count", 0), "error_count")
         if "train_fp_count" not in c and "fp_count" not in c:
             raise ValueError("Candidate missing required 'fp_count' (or 'train_fp_count').")
         if "train_passed" not in c and "query_passed" not in c:
@@ -431,10 +440,10 @@ def select_train_finalist(
         for dkey in ("query_total", "run_total"):
             if dkey in c and c[dkey] is not None:
                 dval = _strict_nonneg_int(c[dkey], dkey)
-                if dval <= 0:
-                    raise ValueError(f"Invalid non-positive {dkey} in candidate: {dval}")
-                seen_denoms[dkey].add(dval)
                 if dkey == "query_total":
+                    if dval <= 0:
+                        raise ValueError(f"Invalid non-positive {dkey} in candidate: {dval}")
+                    seen_denoms[dkey].add(dval)
                     if passed_int > dval:
                         raise ValueError(f"Candidate passed ({passed_int}) exceeds query_total ({dval}).")
                     if fp_int > dval:
@@ -444,6 +453,10 @@ def select_train_finalist(
                             f"Candidate passed + fp_count ({passed_int} + {fp_int}) exceeds query_total ({dval})."
                         )
                 elif dkey == "run_total":
+                    if err_int == 0:
+                        if dval <= 0:
+                            raise ValueError(f"Invalid non-positive {dkey} in candidate: {dval}")
+                        seen_denoms[dkey].add(dval)
                     if "run_correct" in c and c["run_correct"] is not None:
                         rc_int = _strict_nonneg_int(c["run_correct"], "run_correct")
                         if rc_int > dval:
@@ -455,7 +468,8 @@ def select_train_finalist(
                     if rfp_int > dval:
                         raise ValueError(f"Candidate run_fp_count ({rfp_int}) exceeds run_total ({dval}).")
             else:
-                missing_denoms[dkey] += 1
+                if dkey == "query_total" or err_int == 0:
+                    missing_denoms[dkey] += 1
         if "mode" in c and c["mode"] is not None:
             if c["mode"] not in ("single", "pair"):
                 raise ValueError(f"Invalid mode in candidate: {c['mode']!r}")

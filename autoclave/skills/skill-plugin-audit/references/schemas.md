@@ -144,6 +144,7 @@ Requires globally unique non-empty `conversation_ids`, `red.contaminated_count =
   },
   "adherence": {
     "skill_inline": false,
+    "skill_md_read": true,
     "required_checks": 2,
     "passed_checks": 2,
     "violations": [],

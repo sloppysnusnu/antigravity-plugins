@@ -9,6 +9,7 @@ import sys
 sys.dont_write_bytecode = True
 
 from .rules import (
+    _KNOWN_MOD_NAMES,
     _MATCH_CLS,
     _MAX_AST_DEPTH,
     _OS_EXEC_SPAWN_FUNCS,
@@ -20,6 +21,7 @@ from .rules import (
 )
 from .state import (
     _ScopeState,
+    _apply_import_stmt,
     _collect_comp_walrus_targets,
     _collect_scope_imports,
     _eval_bool_const,
@@ -32,8 +34,9 @@ from .state import (
     _merge_branch_states,
     _shadow_names,
 )
-from .resolver import _extract_call_kw_values
+from .resolver import _extract_call_kw_values, _resolve_expr
 from .bindings import (
+    _append_dicts_bounded,
     _apply_dict_method_mutation,
     _apply_name_binding,
     _assign_single,
@@ -87,8 +90,7 @@ def _check_ssl_attr_assign(
     elif tgt.attr == "check_hostname" and _is_falsy_verify(state, val_node):
         sinks.append(f"line {lineno}: TLS hostname verification disabled (check_hostname=False)")
     elif tgt.attr == "_create_default_https_context":
-        rm, ra, _ = _resolve_call_target(state, val_node)
-        if rm == "ssl" and ra == "_create_unverified_context":
+        if _resolve_expr(state, val_node).sym == ("ssl", "_create_unverified_context"):
             sinks.append(f"line {lineno}: ssl._create_default_https_context = ssl._create_unverified_context disables TLS verification")
 
 
@@ -204,9 +206,12 @@ class _PythonSinkAnalyzer:
             self._scan_node(node.args.kwarg.annotation, state, deferred_fns)
         if node.returns is not None:
             self._scan_node(node.returns, state, deferred_fns)
+        state.consts.pop(node.name, None)
+        state.dicts.pop(node.name, None)
         state.syms.pop(node.name, None)
         state.mods.pop(node.name, None)
-        if node.name in ("eval", "exec"):
+        state.ambiguous_mods.discard(node.name)
+        if node.name in ("eval", "exec") or node.name in _KNOWN_MOD_NAMES:
             state.shadowed.add(node.name)
         fn_state = state.copy()
         param_names = [a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
@@ -229,9 +234,12 @@ class _PythonSinkAnalyzer:
             self._scan_node(base, state, deferred_fns)
         for kw in node.keywords:
             self._scan_node(kw.value, state, deferred_fns)
+        state.consts.pop(node.name, None)
+        state.dicts.pop(node.name, None)
         state.syms.pop(node.name, None)
         state.mods.pop(node.name, None)
-        if node.name in ("eval", "exec"):
+        state.ambiguous_mods.discard(node.name)
+        if node.name in ("eval", "exec") or node.name in _KNOWN_MOD_NAMES:
             state.shadowed.add(node.name)
         self.visit_scope(node.body, state)
 
@@ -243,11 +251,11 @@ class _PythonSinkAnalyzer:
             isinstance(node.op, ast.BitOr)
             and tid in state.dicts
             and (
-                isinstance(node.value, (ast.Dict, ast.Call, ast.Name))
+                isinstance(node.value, (ast.Dict, ast.Call, ast.Name, ast.IfExp, ast.BoolOp, ast.Subscript))
                 or (isinstance(node.value, ast.BinOp) and isinstance(node.value.op, ast.BitOr))
             )
         ):
-            state.dicts[tid] = (state.dicts[tid] + [_snapshot_dict_expr(state, node.value)])[-64:]
+            state.dicts[tid] = _append_dicts_bounded(state.dicts[tid], [_snapshot_dict_expr(state, node.value)])
         elif isinstance(node.op, ast.BitOr) and tid in state.dicts and isinstance(node.value, (ast.List, ast.Tuple)):
             ks: list[ast.expr | None] = []
             vs: list[ast.expr] = []
@@ -258,7 +266,7 @@ class _PythonSinkAnalyzer:
                         ks.append(ast.Constant(value=kc))
                         vs.append(snap_v)
             if ks:
-                state.dicts[tid] = (state.dicts[tid] + [ast.Dict(keys=ks, values=vs)])[-64:]
+                state.dicts[tid] = _append_dicts_bounded(state.dicts[tid], [ast.Dict(keys=ks, values=vs)])
         elif isinstance(node.op, ast.Add) and tid in state.consts:
             rhs_list = _eval_str_exprs(state, node.value)
             if rhs_list:
@@ -266,6 +274,8 @@ class _PythonSinkAnalyzer:
                 for v in state.consts[tid]:
                     if isinstance(v, str):
                         for r in rhs_list:
+                            if len(v) + len(r) > 256:
+                                continue
                             c_val = v + r
                             if c_val not in combined_s:
                                 combined_s.append(c_val)
@@ -273,17 +283,32 @@ class _PythonSinkAnalyzer:
                                     break
                     if len(combined_s) >= 16:
                         break
-                state.consts[tid] = combined_s
+                if combined_s:
+                    state.consts[tid] = combined_s
+                else:
+                    state.consts.pop(tid, None)
             else:
                 state.consts.pop(tid, None)
         elif isinstance(node.op, ast.BitOr) and tid in state.consts:
             rhs_b = _eval_bool_const(state, node.value)
             if rhs_b:
-                state.consts[tid] = [bool(v) or b for v in state.consts[tid] for b in rhs_b]
+                dedup_b: list[bool] = []
+                for v in state.consts[tid]:
+                    for b in rhs_b:
+                        bv = bool(v) or b
+                        if bv not in dedup_b:
+                            dedup_b.append(bv)
+                state.consts[tid] = dedup_b[:16]
             else:
                 state.consts.pop(tid, None)
         else:
             state.consts.pop(tid, None)
+            state.dicts.pop(tid, None)
+            state.syms.pop(tid, None)
+            state.mods.pop(tid, None)
+            state.ambiguous_mods.discard(tid)
+            if tid in ("eval", "exec") or tid in _KNOWN_MOD_NAMES:
+                state.shadowed.add(tid)
 
     def _scan_node(
         self,
@@ -327,11 +352,15 @@ class _PythonSinkAnalyzer:
             self._scan_node(node.body, lam_state, deferred_fns)
             return
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # PEP 572 / Python scoping: outermost generator iter executes in enclosing `state`
+            # BEFORE creating the comprehension's inner scope.
+            if node.generators:
+                self._scan_node(node.generators[0].iter, state, deferred_fns)
             comp_state = state.copy()
             target_names: list[str] = []
             for gi, gen in enumerate(node.generators):
-                iter_state = state if gi == 0 else comp_state
-                self._scan_node(gen.iter, iter_state, deferred_fns)
+                if gi > 0:
+                    self._scan_node(gen.iter, comp_state, deferred_fns)
                 target_names.extend(_iter_target_names(gen.target))
                 _shadow_names(comp_state, target_names)
                 for if_expr in gen.ifs:
@@ -341,7 +370,30 @@ class _PythonSinkAnalyzer:
                 self._scan_node(node.value, comp_state, deferred_fns)
             else:
                 self._scan_node(node.elt, comp_state, deferred_fns)
-            for wt in _collect_comp_walrus_targets(node):
+            # Propagate walrus bindings from inner comprehension expressions (excluding gen[0].iter,
+            # which already wrote directly into `state`).
+            inner_walrus_targets: list[str] = []
+            seen_wt: set[str] = set()
+            inner_roots: list[ast.AST] = []
+            for gi, gen in enumerate(node.generators):
+                if gi > 0:
+                    inner_roots.append(gen.iter)
+                inner_roots.extend(gen.ifs)
+            if isinstance(node, ast.DictComp):
+                inner_roots.extend((node.key, node.value))
+            else:
+                inner_roots.append(node.elt)
+            for root_n in inner_roots:
+                if isinstance(root_n, ast.NamedExpr) and isinstance(root_n.target, ast.Name):
+                    wt0 = root_n.target.id
+                    if wt0 not in seen_wt:
+                        seen_wt.add(wt0)
+                        inner_walrus_targets.append(wt0)
+                for wt in _collect_comp_walrus_targets(root_n):
+                    if wt not in seen_wt:
+                        seen_wt.add(wt)
+                        inner_walrus_targets.append(wt)
+            for wt in inner_walrus_targets:
                 _apply_name_binding(
                     state,
                     wt,
@@ -385,13 +437,22 @@ class _PythonSinkAnalyzer:
             for st in node.body:
                 self._scan_node(st, body_state, deferred_fns)
             orelse_state = pre_for.copy()
+            _merge_branch_states(orelse_state, pre_for.shadowed, [pre_for.copy(), body_state.copy()])
             for st in node.orelse:
                 self._scan_node(st, orelse_state, deferred_fns)
             _merge_branch_states(state, pre_for.shadowed, [body_state, orelse_state, pre_for.copy()])
             return
         if isinstance(node, ast.While):
             self._scan_node(node.test, state, deferred_fns)
-            self._run_branches([node.body, node.orelse, []], state, deferred_fns)
+            pre_while = state.copy()
+            body_state = pre_while.copy()
+            for st in node.body:
+                self._scan_node(st, body_state, deferred_fns)
+            orelse_state = pre_while.copy()
+            _merge_branch_states(orelse_state, pre_while.shadowed, [pre_while.copy(), body_state.copy()])
+            for st in node.orelse:
+                self._scan_node(st, orelse_state, deferred_fns)
+            _merge_branch_states(state, pre_while.shadowed, [body_state, orelse_state, pre_while.copy()])
             return
         if isinstance(node, ast.Try) or (_TRY_STAR_CLS is not None and isinstance(node, _TRY_STAR_CLS)):
             for h in node.handlers:
@@ -416,8 +477,12 @@ class _PythonSinkAnalyzer:
                     self._scan_node(st, h_state, deferred_fns)
                 branches_try.append(h_state)
             _merge_branch_states(state, pre_try.shadowed, branches_try)
-            for f_st in node.finalbody:
-                self._scan_node(f_st, state, deferred_fns)
+            if node.finalbody:
+                fin_state = state.copy()
+                _merge_branch_states(fin_state, pre_try.shadowed, [pre_try.copy(), state.copy()])
+                for f_st in node.finalbody:
+                    self._scan_node(f_st, fin_state, deferred_fns)
+                state.restore(fin_state)
             return
         if _MATCH_CLS is not None and isinstance(node, _MATCH_CLS):
             self._scan_node(node.subject, state, deferred_fns)
@@ -439,6 +504,17 @@ class _PythonSinkAnalyzer:
             if not has_wildcard:
                 branches_match.append(match_pre.copy())
             _merge_branch_states(state, match_pre.shadowed, branches_match)
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _apply_import_stmt(node, state, sequential=True)
+            return
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                self._scan_node(item.context_expr, state, deferred_fns)
+                if item.optional_vars is not None:
+                    _shadow_names(state, _iter_target_names(item.optional_vars))
+            for b_st in node.body:
+                self._scan_node(b_st, state, deferred_fns)
             return
 
         for child in ast.iter_child_nodes(node):

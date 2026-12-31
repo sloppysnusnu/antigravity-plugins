@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 
 sys.dont_write_bytecode = True
@@ -76,8 +77,8 @@ def _validate_flow_sequence(s: str, _depth: int = 0) -> list[str]:
                     if tail:
                         if not (raw_tail[0] in (" ", "\t", "\n", "\r") and tail.startswith("#")):
                             return ["Unexpected trailing content after closing ']' in flow sequence"]
-                        # Verify no non-comment lines follow after the comment's newline
-                        for tln in tail.splitlines()[1:]:
+                        # Verify no non-comment lines follow after the comment's newline (YAML 1.2 line breaks only)
+                        for tln in re.split(r"\r\n|\n|\r", tail)[1:]:
                             ts = tln.strip()
                             if ts and not ts.startswith("#"):
                                 return ["Unexpected trailing content after closing ']' in flow sequence"]

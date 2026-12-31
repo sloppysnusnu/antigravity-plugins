@@ -102,17 +102,17 @@ _PLAIN_SWAPS: dict[str, str] = {
     "in order to": "to",
 }
 
-_VERSION_RE = re.compile(r"\b(?:v\d+(?:\.\d+)*|\d+(?:\.\d+)+)[\w.-]*\+?(?![\w%])")
+_VERSION_RE = re.compile(r"\b(?:v\d+(?:\.\d+)*|\d+(?:\.\d+)+)(?:(?:\.[A-Za-z_-]|[A-Za-z_-])[\w.-]*)?\+?(?![\w%])")
 _NUMBER_RE = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?:%|x|KB|MB|GB|\+)?(?![\w])", re.IGNORECASE)
 _IDENTIFIER_RES = (
-    re.compile(r"\b[\w-]+_[\w-]+\b"),
-    re.compile(r"\b[\w-]+(?:\.[A-Za-z][\w-]*)+\b"),
+    re.compile(r"(?<![\w-])[\w-]+_[\w-]+\b"),
+    re.compile(r"(?<![\w-])[\w-]+(?:\.[A-Za-z][\w-]*)+\b"),
     re.compile(r"(?<!\w)--[A-Za-z0-9][\w-]*\b"),
     re.compile(r"(?<!\w)\.[a-z][a-z0-9]{0,15}\b"),
-    re.compile(r"\b[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*\b"),
+    re.compile(r"\b[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*\b"),
 )
 _ACRONYM_RE = re.compile(
-    r"(?<![A-Za-z0-9_])[A-Z]{2,}[A-Z0-9]*(?:[-.]\d+(?:\.\d+)*)*(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_])[A-Z]{2,}(?:[0-9][A-Z0-9]*)?(?:[-.]\d+(?:\.\d+)*)*(?![A-Za-z0-9_])"
 )
 
 _PERM_OPT_TAIL = r"(?:\s+(?:ever\s+)?(?:(?:going\s+to\s+|have\s+|been\s+)?be\s+|(?:have\s+)?been\s+)?(?:allowed|permitted)(?:\s+to)?)?"

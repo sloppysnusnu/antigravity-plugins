@@ -24,7 +24,13 @@ for _p in (_PLUGIN_ROOT, _SCRIPT_DIR):
 from lib.constants import _strip_ext_path_prefix, is_int, read_json_object, strip_jsonc  # noqa: E402
 from lib.inventory import collect_hashes  # noqa: E402
 from lint_mcp import _iter_mcp_tool_defs  # noqa: E402
-from lint_security import _has_inline_secret, _is_placeholder_value  # noqa: E402
+from lint_security import (  # noqa: E402
+    _ENV_VAR_REF_RE,
+    _SINGLE_BRACE_TEMPLATE_RE,
+    _WIN_ENV_VAR_REF_RE,
+    _has_inline_secret,
+    _is_placeholder_value,
+)
 from mcp_rules import _MCP_URL_KEYS  # noqa: E402
 from security_rules import _AUTH_SCHEME_PREFIX_RE, _SECRET_ENV_KEY_RE  # noqa: E402
 
@@ -73,20 +79,36 @@ def _is_secret_placeholder_or_ref(val: Any) -> bool:
     return _is_placeholder_value(val, min_len=0)
 
 
+def _is_env_var_ref(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    v = val.strip()
+    return bool(
+        v.startswith(("${", "{{"))
+        or _SINGLE_BRACE_TEMPLATE_RE.match(v)
+        or _ENV_VAR_REF_RE.match(v)
+        or _WIN_ENV_VAR_REF_RE.match(v)
+    )
+
+
 def _fingerprint_env_value(key: str, val: Any) -> bool | str:
     """Build secret-safe fingerprint for one env/headers entry.
 
-    Secret-named keys, placeholder/env-ref values, and values matching inline
-    secret or auth-scheme patterns stay boolean (placeholder vs concrete).
-    Non-secret concrete values are SHA-256 hashed so drift (e.g. NODE_OPTIONS,
-    LD_PRELOAD, PATH) is detected without storing raw values in pins.json.
+    Secret-named keys, env-var references (`${VAR}`, `$VAR`, `%VAR%`), and
+    values matching inline secret or auth-scheme patterns stay boolean
+    (placeholder/ref vs concrete). Non-secret concrete values (even words like
+    'true'/'false'/'example' or whitespace) are SHA-256 hashed so drift
+    (e.g. NODE_OPTIONS, LD_PRELOAD, PATH) is detected without storing raw
+    values in pins.json.
     """
-    if _is_secret_placeholder_or_ref(val):
+    if _is_env_var_ref(val):
         return True
-    if _SECRET_ENV_KEY_RE.search(key):
-        return False
-    if isinstance(val, str) and (_has_inline_secret(val) or _AUTH_SCHEME_PREFIX_RE.match(val.strip())):
-        return False
+    is_secret_key = bool(_SECRET_ENV_KEY_RE.search(key))
+    is_inline_or_auth = isinstance(val, str) and (
+        _has_inline_secret(val) or bool(_AUTH_SCHEME_PREFIX_RE.match(val.strip()))
+    )
+    if is_secret_key or is_inline_or_auth:
+        return True if _is_secret_placeholder_or_ref(val) else False
     return f"sha256:{sha256_canonical(val)}"
 
 
@@ -99,11 +121,16 @@ def _build_mcp_server_fingerprint(entry: dict[str, Any]) -> dict[str, Any]:
             payload[key] = entry[key]
             handled_keys.add(key)
     urls: dict[str, Any] = {}
-    for k, v in sorted(entry.items(), key=lambda kv: (str(kv[0]).lower(), str(kv[0]))):
+    for k, v in sorted(entry.items(), key=lambda kv: (str(kv[0]).lower(), str(kv[0]) != str(kv[0]).lower(), str(kv[0]))):
         if isinstance(k, str) and k.lower() in _MCP_URL_KEYS_LOWER:
             kl = k.lower()
             if kl not in urls:
                 urls[kl] = v
+                handled_keys.add(k)
+            else:
+                # Case-variant duplicate URL key: keep concrete value under unique key
+                # instead of leaking into extra where secret placeholder rules might apply.
+                urls[k] = v
                 handled_keys.add(k)
     if urls:
         payload["urls"] = urls
@@ -144,25 +171,67 @@ def _extract_mcp_servers(obj: Any, norm_path: str, out: dict[str, dict[str, Any]
             if not isinstance(entry, dict):
                 continue
             key = f"{norm_path}#{srv_name}"
+            if key in out:
+                base_key = f"{norm_path}#{container_key}.{srv_name}"
+                key = base_key
+                suffix = 2
+                while key in out:
+                    key = f"{base_key}#{suffix}"
+                    suffix += 1
             out[key] = {
                 "config_sha256": sha256_canonical(_build_mcp_server_fingerprint(entry)),
                 "source": norm_path,
             }
 
 
-def _extract_mcp_tools(obj: Any, fp: Path, norm_path: str, out: dict[str, dict[str, Any]]) -> None:
+def _extract_mcp_tools(
+    obj: Any,
+    fp: Path,
+    norm_path: str,
+    out: dict[str, dict[str, Any]],
+    *,
+    collided_keys: set[str] | None = None,
+) -> None:
     tools = _iter_mcp_tool_defs(obj, fp)
     if not tools:
         return
     server = _derive_mcp_server_name(fp)
+    seen_collided = collided_keys if collided_keys is not None else set()
+    def _alloc_free_key(prefix_path: str, preferred_suffix: str, fallback_idx: int) -> str:
+        cand = f"{prefix_path}#{preferred_suffix}"
+        if cand not in out:
+            return cand
+        fb = f"{prefix_path}#tool-{fallback_idx}"
+        if fb not in out:
+            return fb
+        n_dup = 1
+        while f"{prefix_path}#tool-{fallback_idx}-{n_dup}" in out:
+            n_dup += 1
+        return f"{prefix_path}#tool-{fallback_idx}-{n_dup}"
+
     for idx, tool in enumerate(tools):
         raw_name = tool.get("name")
         if isinstance(raw_name, str) and raw_name.strip():
-            key = f"{server}/{raw_name.strip()}"
-            if key in out:
-                key = f"{norm_path}#tool-{idx}"
+            stripped_name = raw_name.strip()
+            base_key = f"{server}/{stripped_name}"
+            if base_key in seen_collided:
+                key = _alloc_free_key(norm_path, stripped_name, idx)
+            elif base_key in out:
+                existing = out[base_key]
+                existing_src = existing.get("source")
+                # Keep keys order-independent across 2+ files: once base_key collides
+                # across files, record it in seen_collided and migrate both to file-qualified keys.
+                if existing_src and existing_src != norm_path:
+                    seen_collided.add(base_key)
+                    moved_key = _alloc_free_key(existing_src, stripped_name, 0)
+                    out[moved_key] = out.pop(base_key)
+                    key = _alloc_free_key(norm_path, stripped_name, idx)
+                else:
+                    key = _alloc_free_key(norm_path, f"tool-{idx}", idx)
+            else:
+                key = base_key
         else:
-            key = f"{norm_path}#tool-{idx}"
+            key = _alloc_free_key(norm_path, f"tool-{idx}", idx)
         schema_val: Any = None
         for cand in ("inputSchema", "input_schema", "parameters"):
             if cand in tool:
@@ -194,33 +263,69 @@ def _is_mcp_server_map(val: Any) -> bool:
     return isinstance(val, dict) and all(isinstance(sv, dict) for sv in val.values())
 
 
-def _is_standalone_tool_obj(obj: Any) -> bool:
+def _is_mcp_tool_dir_file(fp: Path) -> bool:
     return (
-        isinstance(obj, dict)
-        and "name" in obj
-        and any(tk in obj for tk in ("inputSchema", "input_schema", "parameters"))
-        and not any(k in obj for k in ("mcpServers", "mcp_servers", "tools", "hooks"))
+        (fp.parent.name.lower() == "mcp" or fp.parent.parent.name.lower() == "mcp")
+        and fp.name.lower() not in ("mcp_config.json", ".mcp.json", "config.json", "hooks.json")
     )
 
 
-def _strip_mcp_sections(obj: Any, *, _is_root: bool = True) -> Any:
-    """Return JSON structure with MCP server/tool containers stripped for non-MCP tamper checks."""
+def _is_standalone_tool_obj(obj: Any, *, is_root: bool = True, in_mcp_dir: bool = False) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if any(k in obj for k in ("mcpServers", "mcp_servers", "tools", "hooks")):
+        return False
+    if "inputSchema" in obj or "input_schema" in obj:
+        return True
+    return bool(is_root and in_mcp_dir and ("name" in obj or "parameters" in obj))
+
+
+def _strip_mcp_sections(obj: Any, *, _is_root: bool = True, in_mcp_dir: bool = False) -> Any:
+    """Return JSON structure with MCP server/tool containers stripped for non-MCP tamper checks (iterative)."""
     if isinstance(obj, dict):
-        if not _is_root and _is_standalone_tool_obj(obj):
+        if not _is_root and _is_standalone_tool_obj(obj, is_root=False, in_mcp_dir=in_mcp_dir):
             return None
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            if _is_root and k in ("mcpServers", "mcp_servers") and _is_mcp_server_map(v):
-                continue
-            if k == "tools" and _is_mcp_tool_list(v):
-                continue
-            if _is_standalone_tool_obj(v):
-                continue
-            out[k] = _strip_mcp_sections(v, _is_root=False)
-        return out
-    if isinstance(obj, list):
-        return [_strip_mcp_sections(x, _is_root=False) for x in obj if not _is_standalone_tool_obj(x)]
-    return obj
+        root_out: Any = {}
+    elif isinstance(obj, list):
+        root_out = []
+    else:
+        return obj
+    stack: list[tuple[Any, bool, Any]] = [(obj, _is_root, root_out)]
+    while stack:
+        cur, is_r, dest = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if is_r and k in ("mcpServers", "mcp_servers") and _is_mcp_server_map(v):
+                    continue
+                if k == "tools" and _is_mcp_tool_list(v):
+                    continue
+                if _is_standalone_tool_obj(v, is_root=False, in_mcp_dir=in_mcp_dir):
+                    continue
+                if isinstance(v, dict):
+                    child: Any = {}
+                    dest[k] = child
+                    stack.append((v, False, child))
+                elif isinstance(v, list):
+                    child = []
+                    dest[k] = child
+                    stack.append((v, False, child))
+                else:
+                    dest[k] = v
+        elif isinstance(cur, list):
+            for x in cur:
+                if _is_standalone_tool_obj(x, is_root=is_r, in_mcp_dir=in_mcp_dir):
+                    continue
+                if isinstance(x, dict):
+                    child = {}
+                    dest.append(child)
+                    stack.append((x, False, child))
+                elif isinstance(x, list):
+                    child = []
+                    dest.append(child)
+                    stack.append((x, False, child))
+                else:
+                    dest.append(x)
+    return root_out
 
 
 def collect_pin_data(
@@ -237,6 +342,7 @@ def collect_pin_data(
     mcp_tools: dict[str, dict[str, Any]] = {}
     mcp_servers: dict[str, dict[str, Any]] = {}
     seen_file_cmp: dict[str, str] = {}
+    collided_tool_keys: set[str] = set()
 
     for raw_path, raw_hash in sorted(snap["files"].items()):
         if isinstance(raw_hash, str) and raw_hash.startswith("<read-error:"):
@@ -260,9 +366,10 @@ def collect_pin_data(
             else:
                 files_out[norm_path] = sha256_canonical(parsed)
                 _extract_mcp_servers(parsed, norm_path, mcp_servers)
-                _extract_mcp_tools(parsed, fp, norm_path, mcp_tools)
-                if (isinstance(parsed, dict) and not _is_standalone_tool_obj(parsed)) or isinstance(parsed, list):
-                    non_mcp_files[norm_path] = sha256_canonical(_strip_mcp_sections(parsed))
+                _extract_mcp_tools(parsed, fp, norm_path, mcp_tools, collided_keys=collided_tool_keys)
+                in_mcp_dir = _is_mcp_tool_dir_file(fp)
+                if (isinstance(parsed, dict) and not _is_standalone_tool_obj(parsed, is_root=True, in_mcp_dir=in_mcp_dir)) or isinstance(parsed, list):
+                    non_mcp_files[norm_path] = sha256_canonical(_strip_mcp_sections(parsed, in_mcp_dir=in_mcp_dir))
         else:
             files_out[norm_path] = raw_hash
 
@@ -306,7 +413,9 @@ def _validate_pin_data(data: Any, *, label: str = "pins.json") -> dict[str, Any]
         for hkey in ("description_sha256", "schema_sha256", "full_sha256"):
             if not _is_hex64(entry.get(hkey)):
                 raise ValueError(f"Malformed {label}: mcp_tools[{k!r}] invalid {hkey!r}")
-        ann = entry.get("annotations_sha256")
+        if "annotations_sha256" not in entry:
+            raise ValueError(f"Malformed {label}: mcp_tools[{k!r}] missing 'annotations_sha256'")
+        ann = entry["annotations_sha256"]
         if ann is not None and not _is_hex64(ann):
             raise ValueError(f"Malformed {label}: mcp_tools[{k!r}] invalid 'annotations_sha256'")
         if not isinstance(entry.get("source"), str) or not entry["source"].strip():

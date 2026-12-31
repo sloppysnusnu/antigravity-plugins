@@ -109,8 +109,11 @@ def _path_to_sarif_uri(path_str: str, base_dir: Path | None = None) -> str:
         return f"file://{encoded_posix}"
     # Relative path
     rel_posix = raw.replace("\\", "/")
-    while rel_posix.startswith("./"):
-        rel_posix = rel_posix[2:]
+    rp_pos = 0
+    while rel_posix.startswith("./", rp_pos):
+        rp_pos += 2
+    if rp_pos:
+        rel_posix = rel_posix[rp_pos:]
     return urllib.parse.quote(rel_posix, safe="/:@!$&'()*+,;=-._~")
 
 

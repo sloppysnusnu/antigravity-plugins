@@ -183,6 +183,10 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
     # Locate matching closing '}' and collect top-level comma-separated entry spans
     depth = 0
     in_quote: str | None = None
+    last_ns = ""
+    closed_q = False
+    colon_after_closed_q = False
+    saw_sep = False
     i = open_idx
     entry_starts = [open_idx + 1]
     entry_spans: list[tuple[int, int]] = []
@@ -196,12 +200,20 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
                     continue
                 if ch == '"':
                     in_quote = None
+                    last_ns = '"'
+                    closed_q = True
+                    colon_after_closed_q = False
+                    saw_sep = False
             else:
                 if ch == "'" and i + 1 < n and fm_content[i + 1] == "'":
                     i += 2
                     continue
                 if ch == "'":
                     in_quote = None
+                    last_ns = "'"
+                    closed_q = True
+                    colon_after_closed_q = False
+                    saw_sep = False
             i += 1
             continue
         if ch == "#":
@@ -209,16 +221,37 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
             if i == 0 or fm_content[i - 1] in " \t\r\n":
                 while i < n and fm_content[i] not in "\r\n":
                     i += 1
+                saw_sep = True
                 continue
+        if ch in " \t\r\n":
+            saw_sep = True
+            i += 1
+            continue
         if ch in ('"', "'"):
-            if _is_flow_quote_start(fm_content, i):
+            can_open = last_ns in ("", "{", "[", ",") or (
+                last_ns == ":" and (saw_sep or colon_after_closed_q)
+            )
+            if can_open:
                 in_quote = ch
+            else:
+                last_ns = ch
+            closed_q = False
+            colon_after_closed_q = False
+            saw_sep = False
             i += 1
             continue
         elif ch in ("{", "["):
             depth += 1
+            last_ns = ch
+            closed_q = False
+            colon_after_closed_q = False
+            saw_sep = False
         elif ch in ("}", "]"):
             depth -= 1
+            last_ns = ch
+            closed_q = False
+            colon_after_closed_q = False
+            saw_sep = False
             if depth == 0 and ch == "}":
                 close_idx = i
                 entry_spans.append((entry_starts[-1], i))
@@ -226,6 +259,20 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
         elif ch == "," and depth == 1:
             entry_spans.append((entry_starts[-1], i))
             entry_starts.append(i + 1)
+            last_ns = ","
+            closed_q = False
+            colon_after_closed_q = False
+            saw_sep = False
+        elif ch == ":":
+            last_ns = ":"
+            colon_after_closed_q = closed_q
+            closed_q = False
+            saw_sep = False
+        else:
+            last_ns = ch
+            closed_q = False
+            colon_after_closed_q = False
+            saw_sep = False
         i += 1
 
     if close_idx == -1:
@@ -278,6 +325,10 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
                     k_was_quoted = True
                 j += 1
                 continue
+            if c == "#" and (j == k_start or seg[j - 1] in " \t\r\n"):
+                while j < sn and seg[j] not in "\r\n":
+                    j += 1
+                continue
             if c in ('"', "'"):
                 if j == k_start:
                     k_quote = c
@@ -304,34 +355,71 @@ def _rewrite_flow_mapping_description(fm_content: str, new_desc: str) -> str | N
                         v_start += 1
                 else:
                     break
-            v_end = sn
-            # Trim trailing whitespace and any whitespace-preceded inline '#' comment outside quotes
+            last_content_end = v_start
+            # Skip internal '#' comments through EOL while tracking the last real value token
+            # so trailing comments after the value are preserved without truncating multi-line values.
             vq: str | None = None
+            v_last_ns = ":"
+            v_closed_q = False
+            v_colon_after_cq = False
+            v_saw_sep = True
             vi = v_start
             while vi < sn:
                 vc = seg[vi]
                 if vq is not None:
                     if vq == '"' and vc == "\\" and vi + 1 < sn:
+                        last_content_end = vi + 2
                         vi += 2
                         continue
                     if vq == "'" and vc == "'" and vi + 1 < sn and seg[vi + 1] == "'":
+                        last_content_end = vi + 2
                         vi += 2
                         continue
                     if vc == vq:
                         vq = None
+                        v_last_ns = vc
+                        v_closed_q = True
+                        v_colon_after_cq = False
+                        v_saw_sep = False
+                    last_content_end = vi + 1
+                    vi += 1
+                    continue
+                if vc in " \t\r\n":
+                    v_saw_sep = True
                     vi += 1
                     continue
                 if vc in ('"', "'"):
-                    if _is_flow_quote_start(seg, vi):
+                    can_open_v = v_last_ns in ("", "{", "[", ",") or (
+                        v_last_ns == ":" and (v_saw_sep or v_colon_after_cq)
+                    )
+                    if can_open_v:
                         vq = vc
+                    else:
+                        v_last_ns = vc
+                    v_closed_q = False
+                    v_colon_after_cq = False
+                    v_saw_sep = False
+                    last_content_end = vi + 1
                     vi += 1
                     continue
                 elif vc == "#" and vi > v_start and seg[vi - 1] in " \t\r\n":
-                    v_end = vi
-                    break
+                    while vi < sn and seg[vi] not in "\r\n":
+                        vi += 1
+                    v_saw_sep = True
+                    continue
+                elif vc == ":":
+                    v_last_ns = ":"
+                    v_colon_after_cq = v_closed_q
+                    v_closed_q = False
+                    v_saw_sep = False
+                else:
+                    v_last_ns = vc
+                    v_closed_q = False
+                    v_colon_after_cq = False
+                    v_saw_sep = False
+                last_content_end = vi + 1
                 vi += 1
-            while v_end > v_start and seg[v_end - 1] in " \t\r\n":
-                v_end -= 1
+            v_end = last_content_end
             desc_val_span = (s_idx + v_start, s_idx + v_end)
 
     if desc_val_span is None:
@@ -401,17 +489,23 @@ def _skip_description_value_lines(
             break
         else:
             return peek
+    allow_col0_seq = val_rest == "" or val_rest.startswith("#")
     while i < len(fm_lines):
         nxt = fm_lines[i]
         if nxt.strip() == "":
             j = i + 1
             while j < len(fm_lines) and fm_lines[j].strip() == "":
                 j += 1
-            if j < len(fm_lines) and (fm_lines[j].startswith(" ") or fm_lines[j].startswith("\t")):
-                i += 1
+            if j < len(fm_lines) and (
+                fm_lines[j].startswith((" ", "\t"))
+                or (allow_col0_seq and (fm_lines[j].startswith("- ") or fm_lines[j].rstrip("\r\n") == "-"))
+            ):
+                i = j
                 continue
             break
-        if nxt.startswith(" ") or nxt.startswith("\t"):
+        if nxt.startswith((" ", "\t")) or (
+            allow_col0_seq and (nxt.startswith("- ") or nxt.rstrip("\r\n") == "-")
+        ):
             i += 1
             continue
         break

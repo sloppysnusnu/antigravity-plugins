@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import posixpath
 import re
 import sys
@@ -19,7 +20,7 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parents[3])
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
-from lib.constants import _path_within, is_int
+from lib.constants import _path_within, _split_raw_scheme, _strip_ext_path_prefix, _unwrap_file_uri, is_int
 from lib.transcript import (
     TOOL_CALL_EVENT_TYPES as _TOOL_CALL_EVENT_TYPES,
     TOOL_CALL_LIST_KEYS as _TOOL_CALL_LIST_KEYS,
@@ -79,37 +80,21 @@ def _norm_slash_path(raw: str) -> str:
 
 def _unwrap_uri_or_ext_path(raw: str) -> str:
     raw_s = raw.strip().strip('"').strip("'")
-    s_dec = raw_s
-    for _ in range(3):
-        dec = urllib.parse.unquote(s_dec)
-        if dec == s_dec:
-            break
-        s_dec = dec
-    if raw_s.lower().startswith("file://") or s_dec.lower().startswith("file://"):
-        # Handle Windows extended-length `?` before urlparse() truncates it as a query string
-        m_ext_uri = re.match(r"(?i)^file://(?:localhost)?[/\\]*([/\\]{2}[?.][/\\].*)$", s_dec)
-        if m_ext_uri:
-            s = m_ext_uri.group(1)
-        else:
-            parse_src = raw_s if raw_s.lower().startswith("file://") else s_dec
-            parsed_u = urllib.parse.urlparse(parse_src)
-            uri_path = parsed_u.path or ""
-            for _ in range(3):
-                dec_up = urllib.parse.unquote(uri_path)
-                if dec_up == uri_path:
-                    break
-                uri_path = dec_up
-            if parsed_u.netloc and parsed_u.netloc.lower() != "localhost":
-                if re.fullmatch(r"[A-Za-z]:", parsed_u.netloc):
-                    uri_path = f"{parsed_u.netloc}{uri_path}"
-                else:
-                    uri_path = f"//{parsed_u.netloc}{uri_path}"
-            elif re.match(r"^/+[A-Za-z]:", uri_path):
-                uri_path = uri_path.lstrip("/")
-            s = uri_path
+    raw_scheme = _split_raw_scheme(raw_s)
+    if raw_scheme is not None and raw_scheme[0] == "file":
+        s = _unwrap_file_uri(f"file:{raw_scheme[1]}")
     else:
-        s = s_dec
-    m_unc_a = re.match(r"(?i)^([/\\]{2})[?.][/\\]unc[/\\](.*)$", s)
+        s_dec = raw_s
+        for _ in range(3):
+            dec = urllib.parse.unquote(s_dec)
+            if dec == s_dec:
+                break
+            s_dec = dec
+        if s_dec.lower().startswith("file:"):
+            s = _unwrap_file_uri(s_dec)
+        else:
+            s = s_dec
+    m_unc_a = re.match(r"(?i)^([/\\]{2})[?.][/\\]unc[/\\](.*)$", s, flags=re.S)
     if m_unc_a:
         s = ("\\\\" if m_unc_a.group(1).startswith("\\") else "//") + m_unc_a.group(2)
     elif re.match(r"^[/\\]{2}[?.][/\\]", s):
@@ -181,7 +166,9 @@ def _match_skill_artifact(
             if rp == skill_file:
                 return True, None, None
             if _path_within(rp, skill_dir):
-                rel_from_skill = rp.relative_to(skill_dir).as_posix()
+                rp_norm = Path(os.path.normpath(_strip_ext_path_prefix(str(rp))))
+                sd_norm = Path(os.path.normpath(_strip_ext_path_prefix(str(skill_dir))))
+                rel_from_skill = rp_norm.relative_to(sd_norm).as_posix()
             else:
                 return False, None, None
     except OSError:
@@ -556,8 +543,21 @@ def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any
         else:
             skill_inline = adh["skill_inline"]
 
+    if "arm" in adh:
+        arm_val = adh["arm"]
+        if not isinstance(arm_val, str) or arm_val.strip().lower() not in VALID_ADHERENCE_ARMS:
+            errs.append(
+                f"{slug}: adherence.arm must be one of {sorted(VALID_ADHERENCE_ARMS)} (got {arm_val!r})"
+            )
+        else:
+            if arm_val.strip().lower() == "red" and d.get("pristine") is True:
+                errs.append(f"{slug}: pristine=true cannot use adherence.arm='red'")
+            if arm_val.strip().lower() == "red" and skill_inline:
+                errs.append(f"{slug}: adherence.arm='red' cannot be combined with adherence.skill_inline=true")
+
     if "status" in adh:
         st_val = adh["status"]
+        arm_low = adh["arm"].strip().lower() if isinstance(adh.get("arm"), str) else ""
         if not isinstance(st_val, str) or st_val not in ("PASS", "FAIL"):
             errs.append(f"{slug}: adherence.status must be 'PASS' or 'FAIL' (got {st_val!r})")
         else:
@@ -568,10 +568,12 @@ def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any
                 or (is_int(req_c) and is_int(pass_c) and pass_c < req_c)
                 or (adh.get("contaminated") is True)
                 or (isinstance(adh.get("contaminated_paths"), list) and len(adh["contaminated_paths"]) > 0)
+                or (arm_low != "red" and adh.get("skill_md_read") is False and not skill_inline)
+                or (arm_low == "red" and adh.get("skill_md_read") is True)
             )
             if st_val == "PASS" and has_fail_signal:
                 errs.append(f"{slug}: adherence.status='PASS' contradicts violations/failed checks/contamination")
-            elif st_val == "FAIL" and not has_fail_signal and adh.get("skill_md_read") is not False:
+            elif st_val == "FAIL" and not has_fail_signal:
                 errs.append(f"{slug}: adherence.status='FAIL' contradicts 0 violations and all checks passed")
 
     if "skill_md_read" in adh:
@@ -579,8 +581,8 @@ def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any
             errs.append(f"{slug}: adherence.skill_md_read must be boolean (got {adh['skill_md_read']!r})")
         elif d.get("pristine") is True and adh["skill_md_read"] is False and not skill_inline:
             errs.append(f"{slug}: pristine=true requires adherence.skill_md_read=true")
-    elif d.get("pristine") is True and req_c == 0 and pass_c == 0 and not skill_inline:
-        errs.append(f"{slug}: pristine=true with 0 checks requires adherence.skill_md_read=true")
+    elif d.get("pristine") is True and not skill_inline:
+        errs.append(f"{slug}: pristine=true requires adherence.skill_md_read=true")
 
     if "contaminated" in adh:
         if not isinstance(adh["contaminated"], bool):

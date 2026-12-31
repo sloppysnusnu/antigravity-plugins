@@ -10,7 +10,7 @@ import re
 import sys
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.dont_write_bytecode = True
 
@@ -20,6 +20,7 @@ if _PLUGIN_ROOT not in sys.path:
 
 from lib.constants import (
     BLOCKING_FINDING_SEVERITIES,
+    SUPPORTED_HARNESSES,
     VALID_ATTRIBUTIONS,
     VALID_DISPOSITIONS,
     VALID_EXEC_MODES,
@@ -29,7 +30,9 @@ from lib.constants import (
     VALID_VERDICTS,
     WIN_RESERVED_NAMES,
     _path_within,
+    _split_raw_scheme,
     _strip_ext_path_prefix,
+    _unwrap_file_uri,
     parse_harnesses,
     _norm_resolved_path,
     is_int,
@@ -55,7 +58,7 @@ def _validate_schema_fields(
         label = f"{field_prefix}{field}"
         val = obj.get(field)
         if kind == "enum":
-            if val not in arg:
+            if not isinstance(val, str) or val not in arg:
                 errors.append(f"{prefix}: invalid {label}={val!r}")
         elif kind == "bool":
             if not isinstance(val, bool):
@@ -306,6 +309,163 @@ def _skill_has_lint_findings(
     return False
 
 
+class _ParsedFindingTarget(NamedTuple):
+    kind: str  # "file" | "path" | "skill" | "plugin" | "bare"
+    head: str
+    subpath: str | None = None
+    sep: str = ""
+    raw_ident: str = ""
+
+
+def _unquote_bounded(value: str, max_passes: int = 3) -> str:
+    cur = value
+    for _ in range(max_passes):
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _looks_like_path_sub(sub: str) -> bool:
+    return "/" in sub or "\\" in sub or "." in sub
+
+
+def _normalize_file_or_path_target(kind: str, ident: str) -> str:
+    if kind == "file":
+        return _unwrap_file_uri(f"file:{ident}")
+    val = ident.split("#", 1)[0] if "#" in ident else ident
+    val = _unquote_bounded(val) if "%" in val else val
+    return _strip_ext_path_prefix(val)
+
+
+def _split_head_and_subpath(
+    ident: str,
+    *,
+    allow_harness_prefix: bool = False,
+    allow_colon_subpath: bool = False,
+) -> tuple[str, str, str | None]:
+    prefix = ""
+    rest = ident
+    if allow_harness_prefix and ":" in ident:
+        cand_h, cand_rest = ident.split(":", 1)
+        if cand_h.strip().lower() in SUPPORTED_HARNESSES and cand_rest.strip():
+            prefix = f"{cand_h.strip()}:"
+            rest = cand_rest.strip()
+    m = re.search(r"[:/\\#\s]", rest)
+    if not m:
+        return prefix + rest.strip(), "", None
+    sep = m.group(0)
+    head = prefix + rest[: m.start()].strip()
+    tail = rest[m.start() + 1 :]
+    if sep == ":" and allow_colon_subpath:
+        return head, ":", tail.strip()
+    if sep in ("/", "\\"):
+        return head, sep, tail
+    return head, sep, None
+
+
+def _parse_finding_target(target: str) -> _ParsedFindingTarget:
+    t = target.strip()
+    raw_scheme = _split_raw_scheme(t)
+    if raw_scheme is not None and raw_scheme[0] in ("file", "path"):
+        kind_l, ident_s = raw_scheme[0], raw_scheme[1].strip()
+        norm_path = _normalize_file_or_path_target(kind_l, ident_s)
+        return _ParsedFindingTarget(kind=kind_l, head=norm_path, raw_ident=norm_path)
+    t_scheme = _unquote_bounded(t) if "%" in t else t
+    if ":" in t_scheme and not (len(t_scheme) >= 2 and t_scheme[1] == ":"):
+        raw_kind, raw_ident = t_scheme.split(":", 1)
+        kind_l = raw_kind.strip().lower()
+        ident_s = raw_ident.strip()
+        if kind_l in ("file", "path"):
+            norm_path = _normalize_file_or_path_target(kind_l, ident_s)
+            return _ParsedFindingTarget(kind=kind_l, head=norm_path, raw_ident=norm_path)
+    if ":" in t and not (len(t) >= 2 and t[1] == ":"):
+        raw_kind, raw_ident = t.split(":", 1)
+        kind_l = raw_kind.strip().lower()
+        ident_s = raw_ident.strip()
+        if kind_l == "skill":
+            head, sep, sub = _split_head_and_subpath(ident_s)
+            return _ParsedFindingTarget(kind="skill", head=head, subpath=sub, sep=sep, raw_ident=ident_s)
+        if kind_l == "plugin":
+            head, sep, sub = _split_head_and_subpath(ident_s, allow_harness_prefix=True, allow_colon_subpath=True)
+            return _ParsedFindingTarget(kind="plugin", head=head, subpath=sub, sep=sep, raw_ident=ident_s)
+
+    t_clean = _strip_ext_path_prefix(t)
+    if bool(re.match(r"^[A-Za-z]:[/\\]", t_clean)) or Path(t_clean).is_absolute():
+        return _ParsedFindingTarget(kind="bare", head=t_clean, raw_ident=t_clean)
+    t_rel = t_clean
+    while t_rel.startswith(("./", ".\\")):
+        t_rel = t_rel[2:]
+    head, sep, sub = _split_head_and_subpath(t_rel, allow_harness_prefix=True, allow_colon_subpath=True)
+    return _ParsedFindingTarget(kind="bare", head=head, subpath=sub, sep=sep, raw_ident=t_rel)
+
+
+def _resolved_path_matches(
+    candidate: str,
+    skill_dir: Path | None,
+    plugin_dir: Path | None,
+    sibling_dirs: list[Path],
+    is_top_level_dir: bool,
+) -> bool:
+    try:
+        rp = Path(_strip_ext_path_prefix(candidate)).resolve()
+    except OSError:
+        return False
+    if skill_dir is not None and _path_within(rp, skill_dir):
+        if not (is_top_level_dir and any(_path_within(rp, sib) for sib in sibling_dirs)):
+            return True
+    if plugin_dir is not None and _path_within(rp, plugin_dir):
+        if not any(_path_within(rp, sib) for sib in sibling_dirs):
+            return True
+    return False
+
+
+def _match_path_candidate(
+    raw_path: str,
+    *,
+    skill_matches: set[str],
+    pname_matches: set[str],
+    skill_dir: Path | None,
+    plugin_dir: Path | None,
+    sibling_dirs: list[Path],
+    is_top_level_dir: bool,
+) -> bool:
+    candidate = _strip_ext_path_prefix(raw_path)
+    if "/" not in candidate and "\\" not in candidate:
+        return False
+    while candidate.startswith(("./", ".\\")):
+        candidate = candidate[2:]
+    is_abs = bool(re.match(r"^[A-Za-z]:[/\\]", candidate)) or Path(candidate).is_absolute()
+    if not is_abs:
+        rel_parts = re.split(r"[/\\]", candidate, maxsplit=1)
+        rel_head = rel_parts[0].strip().lower()
+        rel_sub = rel_parts[1] if len(rel_parts) > 1 else ""
+        if pname_matches and rel_head in pname_matches:
+            if plugin_dir is not None and rel_sub:
+                candidate = str(plugin_dir / rel_sub)
+            else:
+                return True
+        elif rel_head in skill_matches:
+            if skill_dir is not None and rel_sub:
+                candidate = str(skill_dir / rel_sub)
+            else:
+                return True
+        elif skill_dir is not None and rel_head == skill_dir.name.lower():
+            if is_top_level_dir and plugin_dir is not None:
+                candidate = str(plugin_dir / candidate)
+            elif rel_sub and ".." in rel_sub:
+                candidate = str(skill_dir / rel_sub)
+            else:
+                return True
+        elif plugin_dir is not None and rel_head == "skills":
+            candidate = str(plugin_dir / candidate)
+        elif skill_dir is not None and rel_sub and ".." in rel_sub:
+            base_parent = (plugin_dir / "skills") if (is_top_level_dir and plugin_dir is not None) else skill_dir.parent
+            candidate = str(base_parent / rel_parts[0].strip() / rel_sub)
+    return _resolved_path_matches(candidate, skill_dir, plugin_dir, sibling_dirs, is_top_level_dir)
+
+
 def _finding_targets_skill(
     target: str,
     slug: str,
@@ -330,189 +490,93 @@ def _finding_targets_skill(
                 sibling_dirs=sibling_dirs,
             ):
                 return True
+    if not t:
+        return False
+
     slug_l = slug.lower()
     sname_l = skill_name.strip().lower() if isinstance(skill_name, str) and skill_name.strip() else None
+    skill_matches = {s for s in (slug_l, sname_l) if s}
     pname_l = plugin_name.lower() if plugin_name else None
     pname_base = pname_l.split(":", 1)[1] if (pname_l and ":" in pname_l) else None
     pname_matches = {p for p in (pname_l, pname_base) if p}
+    if pname_l and not pname_base:
+        pname_matches.update(f"{h}:{pname_l}" for h in SUPPORTED_HARNESSES)
+    sibs = sibling_dirs or []
     is_top_level_dir = bool(plugin_dir and skill_dir and skill_dir == (plugin_dir / "skills"))
-    raw_path_candidate = t
-    if ":" in t and not (len(t) >= 2 and t[1] == ":"):
-        kind, ident = t.split(":", 1)
-        kind_l = kind.strip().lower()
-        ident_s = ident.strip()
-        t = f"{kind_l}:{ident_s}"
-        if kind_l in ("file", "path"):
-            ident_dec = ident_s
-            if kind_l == "file":
-                for _ in range(3):
-                    nxt_i = urllib.parse.unquote(ident_dec)
-                    if nxt_i == ident_dec:
-                        break
-                    ident_dec = nxt_i
-            if kind_l == "file" and (ident_dec.startswith("//") or ident_dec.startswith("/")):
-                # Strip extended-length `?` device prefix before urlparse() truncates at `?`
-                t_dec = f"file:{ident_dec}"
-                m_ext_v = re.match(r"(?i)^file://(?:localhost)?[/\\]*([/\\]{2}[?.][/\\].*)$", t_dec)
-                if m_ext_v:
-                    raw_ext = m_ext_v.group(1)
-                    if "#" in raw_ext:
-                        raw_ext = raw_ext.split("#", 1)[0]
-                    m_unc_v = re.match(r"(?i)^[/\\]{2}[?.][/\\]unc[/\\](.*)$", raw_ext)
-                    if m_unc_v:
-                        raw_path_candidate = "\\\\" + m_unc_v.group(1)
-                    else:
-                        raw_path_candidate = raw_ext[4:]
-                else:
-                    parsed_u = urllib.parse.urlparse(t_dec)
-                    uri_path = parsed_u.path or ""
-                    for _ in range(3):
-                        dec_up = urllib.parse.unquote(uri_path)
-                        if dec_up == uri_path:
-                            break
-                        uri_path = dec_up
-                    if parsed_u.netloc and parsed_u.netloc.lower() != "localhost":
-                        if re.fullmatch(r"[A-Za-z]:", parsed_u.netloc):
-                            uri_path = f"{parsed_u.netloc}{uri_path}"
-                        else:
-                            uri_path = f"//{parsed_u.netloc}{uri_path}"
-                    elif re.match(r"^/+[A-Za-z]:", uri_path):
-                        uri_path = uri_path.lstrip("/")
-                    raw_path_candidate = uri_path
-            else:
-                if kind_l == "file":
-                    raw_path_candidate = ident_dec
-                else:
-                    raw_path_candidate = ident_s
-                if "#" in raw_path_candidate:
-                    raw_path_candidate = raw_path_candidate.split("#", 1)[0]
-        elif kind_l == "skill":
-            sl_pos = min((p for p in (ident_s.find("/"), ident_s.find("\\")) if p != -1), default=-1)
-            if sl_pos != -1:
-                head, sub = re.split(r"[/\\]", ident_s, maxsplit=1)
-                head_l = head.strip().lower()
-                if head_l == slug_l or (sname_l and head_l == sname_l):
-                    if skill_dir is None:
-                        return True
-                    raw_path_candidate = str(skill_dir / sub)
-                elif not is_top_level_dir and plugin_dir is not None and skill_dir is not None and _path_within((plugin_dir / "skills" / sub).resolve(), skill_dir.resolve()):
-                    raw_path_candidate = str(plugin_dir / "skills" / sub)
-                elif skill_dir is not None and ".." in sub:
-                    base_parent = (plugin_dir / "skills") if (is_top_level_dir and plugin_dir is not None) else skill_dir.parent
-                    raw_path_candidate = str(base_parent / head.strip() / sub)
-                else:
-                    raw_path_candidate = ident_s
-            else:
-                head = re.split(r"[:#\s]", ident_s, maxsplit=1)[0].strip().lower()
-                if head == slug_l or (sname_l and head == sname_l):
-                    return True
-                raw_path_candidate = ident_s
-        elif kind_l == "plugin":
-            # Check full disambiguated plugin name (e.g. `antigravity:my-plugin/...`) before splitting on ':'
-            ident_low = ident_s.lower()
-            matched_pm: str | None = None
-            for pm in sorted(pname_matches, key=len, reverse=True):
-                if ident_low == pm or (
-                    ident_low.startswith(pm)
-                    and ident_low[len(pm)] in (":", "/", "\\", "#", " ", "\t")
-                ):
-                    matched_pm = pm
-                    break
-            if matched_pm is not None:
-                rest_pm = ident_s[len(matched_pm) :]
-                if not rest_pm or rest_pm[0] in ("#", " ", "\t"):
-                    return True
-                sep_pm = rest_pm[0]
-                sub_pm = rest_pm[1:].strip() if sep_pm == ":" else rest_pm[1:]
-                if plugin_dir is not None and (sep_pm in ("/", "\\") or "/" in sub_pm or "\\" in sub_pm or "." in sub_pm):
-                    raw_path_candidate = str(plugin_dir / sub_pm)
-                else:
-                    return True
-            else:
-                col_pos = ident_s.find(":")
-                sl_pos = min((p for p in (ident_s.find("/"), ident_s.find("\\")) if p != -1), default=-1)
-                is_colon_sub = col_pos != -1 and (sl_pos == -1 or col_pos < sl_pos)
-                is_slash_sub = sl_pos != -1 and not (
-                    ("#" in ident_s and ident_s.find("#") < sl_pos)
-                    or any(c.isspace() for c in ident_s[:sl_pos])
-                )
-                if is_colon_sub or is_slash_sub:
-                    head, sub = ident_s.split(":", 1) if is_colon_sub else re.split(r"[/\\]", ident_s, maxsplit=1)
-                    sub_s = sub.strip() if is_colon_sub else sub
-                    if pname_matches and head.strip().lower() in pname_matches:
-                        if plugin_dir is not None and (not is_colon_sub or "/" in sub or "\\" in sub or "." in sub):
-                            raw_path_candidate = str(plugin_dir / sub_s)
-                        else:
-                            return True
-                    elif plugin_dir is not None and ".." in sub:
-                        raw_path_candidate = str(plugin_dir.parent / head.strip() / sub_s)
-                elif "#" in ident_s or any(c.isspace() for c in ident_s):
-                    head = re.split(r"[#\s]", ident_s, maxsplit=1)[0].strip().lower()
-                    if pname_matches and head in pname_matches:
-                        return True
-    tl = t.lower()
-    tl_head = re.split(r"[:#\s]", tl, maxsplit=1)[0].strip()
-    if tl_head == slug_l or (sname_l and tl_head == sname_l):
-        if pname_matches and tl_head in pname_matches and ":" in t and plugin_dir is not None:
-            _, sub_p_chk = t.split(":", 1)
-            if "/" in sub_p_chk or "\\" in sub_p_chk or "." in sub_p_chk:
-                raw_path_candidate = str(plugin_dir / sub_p_chk.strip())
-            else:
+
+    parsed = _parse_finding_target(t)
+    head_l = parsed.head.lower()
+
+    if parsed.kind in ("file", "path"):
+        return _match_path_candidate(
+            parsed.head,
+            skill_matches=skill_matches,
+            pname_matches=pname_matches,
+            skill_dir=skill_dir,
+            plugin_dir=plugin_dir,
+            sibling_dirs=sibs,
+            is_top_level_dir=is_top_level_dir,
+        )
+
+    if parsed.kind == "skill":
+        if parsed.subpath is None:
+            return head_l in skill_matches
+        if head_l in skill_matches:
+            if skill_dir is None:
                 return True
-        else:
-            return True
-    if pname_matches and any(tl == f"plugin:{pm}" for pm in pname_matches):
-        return True
-    if pname_matches and tl_head in pname_matches:
-        if ":" in t:
-            _, sub_p = t.split(":", 1)
-            if plugin_dir is not None and ("/" in sub_p or "\\" in sub_p or "." in sub_p):
-                raw_path_candidate = str(plugin_dir / sub_p.strip())
-            else:
+            return _resolved_path_matches(str(skill_dir / parsed.subpath), skill_dir, plugin_dir, sibs, is_top_level_dir)
+        if head_l == "skills" and not is_top_level_dir and plugin_dir is not None and skill_dir is not None:
+            plug_sub = plugin_dir / "skills" / parsed.subpath
+            try:
+                if _path_within(plug_sub.resolve(), skill_dir.resolve()):
+                    return _resolved_path_matches(str(plug_sub), skill_dir, plugin_dir, sibs, is_top_level_dir)
+            except OSError:
+                return False
+        if skill_dir is not None and ".." in parsed.subpath:
+            base_parent = (plugin_dir / "skills") if (is_top_level_dir and plugin_dir is not None) else skill_dir.parent
+            return _resolved_path_matches(str(base_parent / parsed.head / parsed.subpath), skill_dir, plugin_dir, sibs, is_top_level_dir)
+        return _match_path_candidate(
+            parsed.raw_ident,
+            skill_matches=skill_matches,
+            pname_matches=pname_matches,
+            skill_dir=skill_dir,
+            plugin_dir=plugin_dir,
+            sibling_dirs=sibs,
+            is_top_level_dir=is_top_level_dir,
+        )
+
+    if parsed.kind == "plugin":
+        if head_l in pname_matches:
+            if parsed.subpath is None:
                 return True
-        else:
+            if plugin_dir is not None and (parsed.sep in ("/", "\\") or _looks_like_path_sub(parsed.subpath)):
+                return _resolved_path_matches(str(plugin_dir / parsed.subpath), skill_dir, plugin_dir, sibs, is_top_level_dir)
             return True
-    raw_path_candidate = _strip_ext_path_prefix(raw_path_candidate)
-    if "/" in raw_path_candidate or "\\" in raw_path_candidate:
-        while raw_path_candidate.startswith(("./", ".\\")):
-            raw_path_candidate = raw_path_candidate[2:]
-        rel_parts = re.split(r"[/\\]", raw_path_candidate, maxsplit=1)
-        rel_head = rel_parts[0].strip().lower()
-        if not Path(raw_path_candidate).is_absolute():
-            if pname_matches and rel_head in pname_matches:
-                if plugin_dir is not None and len(rel_parts) > 1:
-                    raw_path_candidate = str(plugin_dir / rel_parts[1])
-                else:
-                    return True
-            elif rel_head == slug_l or (sname_l and rel_head == sname_l):
-                if skill_dir is not None and len(rel_parts) > 1:
-                    raw_path_candidate = str(skill_dir / rel_parts[1])
-                else:
-                    return True
-            elif skill_dir is not None and rel_head == skill_dir.name.lower():
-                if is_top_level_dir and plugin_dir is not None:
-                    raw_path_candidate = str(plugin_dir / raw_path_candidate)
-                elif len(rel_parts) > 1 and ".." in rel_parts[1]:
-                    raw_path_candidate = str(skill_dir / rel_parts[1])
-                else:
-                    return True
-            elif plugin_dir is not None and rel_head == "skills":
-                raw_path_candidate = str(plugin_dir / raw_path_candidate)
-            elif skill_dir is not None and len(rel_parts) > 1 and ".." in rel_parts[1]:
-                base_parent = (plugin_dir / "skills") if (is_top_level_dir and plugin_dir is not None) else skill_dir.parent
-                raw_path_candidate = str(base_parent / rel_parts[0].strip() / rel_parts[1])
-        try:
-            rp = Path(_strip_ext_path_prefix(raw_path_candidate)).resolve()
-            sibs = sibling_dirs or []
-            if skill_dir is not None and _path_within(rp, skill_dir):
-                if not (is_top_level_dir and any(_path_within(rp, sib) for sib in sibs)):
-                    return True
-            if plugin_dir is not None and _path_within(rp, plugin_dir):
-                if not any(_path_within(rp, sib) for sib in sibs):
-                    return True
-        except OSError:
-            pass
-    return False
+        if plugin_dir is not None and parsed.subpath is not None and ".." in parsed.subpath:
+            head_dir = parsed.head.split(":", 1)[1] if ":" in parsed.head else parsed.head
+            return _resolved_path_matches(str(plugin_dir.parent / head_dir / parsed.subpath), skill_dir, plugin_dir, sibs, is_top_level_dir)
+        return False
+
+    # parsed.kind == "bare"
+    if parsed.sep in ("/", "\\") or (not parsed.sep and ("/" in parsed.head or "\\" in parsed.head)):
+        return _match_path_candidate(
+            parsed.raw_ident,
+            skill_matches=skill_matches,
+            pname_matches=pname_matches,
+            skill_dir=skill_dir,
+            plugin_dir=plugin_dir,
+            sibling_dirs=sibs,
+            is_top_level_dir=is_top_level_dir,
+        )
+    if parsed.sep == ":" and parsed.subpath is not None:
+        if head_l in pname_matches:
+            if plugin_dir is not None and _looks_like_path_sub(parsed.subpath):
+                return _resolved_path_matches(str(plugin_dir / parsed.subpath), skill_dir, plugin_dir, sibs, is_top_level_dir)
+            return True
+        if head_l in skill_matches:
+            return True
+        return False
+    return head_l in skill_matches or head_l in pname_matches
 
 
 def _validate_catalog_budget_json(budget_path: Path) -> str | None:
@@ -710,7 +774,8 @@ def _verify_lite(
             blocking_findings = [
                 f for f in (findings if isinstance(findings, list) else [])
                 if isinstance(f, dict)
-                and f.get("severity") in BLOCKING_FINDING_SEVERITIES
+                and isinstance(f.get("severity"), str)
+                and f["severity"] in BLOCKING_FINDING_SEVERITIES
                 and isinstance(f.get("target"), str)
                 and f["target"].strip()
             ]
@@ -733,7 +798,7 @@ def _verify_lite(
                     if s.get("pristine") is not None:
                         errors.append(f"lite depth requires pristine=null (skill={slug!r}, got {s.get('pristine')!r})")
                     cert = s.get("certification")
-                    if cert not in {"STATIC_CLEAN", "NEEDS_WORK"}:
+                    if not isinstance(cert, str) or cert not in {"STATIC_CLEAN", "NEEDS_WORK"}:
                         errors.append(f"lite depth requires certification in {{'STATIC_CLEAN', 'NEEDS_WORK'}} (skill={slug!r}, got {cert!r})")
                     if cert == "STATIC_CLEAN":
                         if lint_error_msg is None and lint_path.is_file() and lint_path.stat().st_size > 0:
@@ -758,8 +823,9 @@ def _verify_lite(
                                 errors.append(
                                     f"audit_ledger.json skill {slug!r}: cannot be STATIC_CLEAN with {bf['severity']} finding {bf.get('id', '?')!r} targeting {bf['target']!r}"
                                 )
-                    if s.get("disposition") not in VALID_DISPOSITIONS:
-                        errors.append(f"audit_ledger.json skill {slug!r}: invalid disposition={s.get('disposition')!r}")
+                    disp = s.get("disposition")
+                    if not isinstance(disp, str) or disp not in VALID_DISPOSITIONS:
+                        errors.append(f"audit_ledger.json skill {slug!r}: invalid disposition={disp!r}")
                 missing = sorted(expected_slugs - seen_slugs)
                 if missing:
                     errors.append(f"audit_ledger.json missing expected skills: {missing}")
@@ -865,7 +931,8 @@ def _verify_standard_deliverables(
             blocking_findings = [
                 f for f in (findings if isinstance(findings, list) else [])
                 if isinstance(f, dict)
-                and f.get("severity") in BLOCKING_FINDING_SEVERITIES
+                and isinstance(f.get("severity"), str)
+                and f["severity"] in BLOCKING_FINDING_SEVERITIES
                 and isinstance(f.get("target"), str)
                 and f["target"].strip()
             ]
@@ -886,12 +953,13 @@ def _verify_standard_deliverables(
                         errors.append(f"audit_ledger.json duplicate skill slug: {slug!r}")
                     seen_slugs.add(slug)
                     cert = s.get("certification")
-                    if cert not in VALID_STANDARD_CERTIFICATIONS:
+                    cert_valid = isinstance(cert, str) and cert in VALID_STANDARD_CERTIFICATIONS
+                    if not cert_valid:
                         errors.append(f"audit_ledger.json skill {slug!r}: invalid standard certification={cert!r}")
                     pristine = s.get("pristine")
                     if not isinstance(pristine, bool):
                         errors.append(f"audit_ledger.json skill {slug!r}: standard depth requires boolean pristine (got {pristine!r})")
-                    elif cert in VALID_STANDARD_CERTIFICATIONS and pristine != (cert == "PRISTINE"):
+                    elif cert_valid and pristine != (cert == "PRISTINE"):
                         errors.append(f"audit_ledger.json skill {slug!r}: pristine={pristine!r} contradicts certification={cert!r}")
                     pname = skill_plugin_map.get(slug)
                     sdir = skill_dir_map.get(slug) if skill_dir_map else None
@@ -907,8 +975,9 @@ def _verify_standard_deliverables(
                             errors.append(
                                 f"audit_ledger.json skill {slug!r}: cannot be PRISTINE/pristine=true with {bf['severity']} finding {bf.get('id', '?')!r} targeting {bf['target']!r}"
                             )
-                    if s.get("disposition") not in VALID_DISPOSITIONS:
-                        errors.append(f"audit_ledger.json skill {slug!r}: invalid disposition={s.get('disposition')!r}")
+                    disp = s.get("disposition")
+                    if not isinstance(disp, str) or disp not in VALID_DISPOSITIONS:
+                        errors.append(f"audit_ledger.json skill {slug!r}: invalid disposition={disp!r}")
                     if slug in tdd_results:
                         tdd = tdd_results[slug]
                         if pristine != tdd.get("pristine"):
@@ -1196,7 +1265,11 @@ def _validate_tdd_checkpoint(
     inv_maps: tuple[dict[str, Path], dict[str, str | None], dict[str, Path], dict[str, list[Path]]],
     check_adherence: bool,
 ) -> tuple[dict[str, Any] | None, list[str]]:
+    if not slug or "/" in slug or "\\" in slug or slug in (".", ".."):
+        return None, [f"INVALID skill slug for TDD checkpoint path: {slug!r}"]
     fp = tdd_dir / f"{slug}.json"
+    if not _path_within(fp, tdd_dir):
+        return None, [f"INVALID skill slug escapes tdd_dir: {slug!r}"]
     if not fp.is_file():
         return None, [f"MISSING TDD checkpoint: {fp}"]
     try:

@@ -30,6 +30,7 @@ from catalog import (  # noqa: E402,F401
 )
 from scoring import (  # noqa: E402,F401
     _count_transcript_tool_events,
+    _extract_and_validate_run_route,
     _is_tool_event_label,
     _parse_csv_skills,
     _strict_nonneg_int,
@@ -50,7 +51,7 @@ from yaml_rewrite import (  # noqa: E402,F401
 
 
 def cmd_prepare(args: argparse.Namespace) -> int:
-    home = Path(args.home) if args.home else Path.home()
+    home = Path(args.home).expanduser() if args.home else Path.home()
     workspace = Path(args.workspace).expanduser() if getattr(args, "workspace", None) else None
     inv, catalog = load_catalog(
         home=home,
@@ -239,12 +240,22 @@ def build_rewriter_brief(
         t0 = targets[0]
         single_target_name = t0.get("name") or t0.get("slug")
     train_queries: dict[str, dict[str, Any]] = {}
+    train_acceptable: dict[str, set[str]] = {}
+    eval_acc_raw = eval_data.get("acceptable_skills")
+    eval_acc_set = (
+        {s.strip().lower() for s in eval_acc_raw if isinstance(s, str) and s.strip()}
+        if isinstance(eval_acc_raw, list)
+        else set()
+    )
     for q in raw_queries:
         if not isinstance(q, dict) or q.get("split") != "train":
             continue
         qid = q.get("id")
         if not isinstance(qid, str) or not qid.strip():
             continue
+        q_acc_raw = q.get("acceptable_skills")
+        if isinstance(q_acc_raw, list):
+            train_acceptable[qid] = {s.strip().lower() for s in q_acc_raw if isinstance(s, str) and s.strip()}
         exp_q = q.get("expected")
         if exp_q is None:
             if q.get("should_trigger") is False:
@@ -333,6 +344,11 @@ def build_rewriter_brief(
             )
         misses_out: list[dict[str, Any]] = []
         seen_misses: set[tuple[str, Any, Any]] = set()
+        max_turns_raw = eval_data.get("max_turns", 3)
+        max_turns_val = max_turns_raw if isinstance(max_turns_raw, int) and not isinstance(max_turns_raw, bool) and max_turns_raw > 0 else 3
+        traj_enabled = eval_data.get("trajectory_enabled")
+        if not isinstance(traj_enabled, bool):
+            traj_enabled = None
         for mr in raw_misses:
                 if not isinstance(mr, dict):
                     continue
@@ -346,28 +362,34 @@ def build_rewriter_brief(
                 exp_val = tq.get("expected")
                 if exp_val is None and tq.get("should_trigger") is False:
                     exp_val = "NONE"
-                routed_norm = (
-                    "NONE"
-                    if (routed is None or (isinstance(routed, str) and not routed.strip()))
-                    else routed
+                q_acc_set = eval_acc_set | train_acceptable.get(qid, set())
+                mr_check = mr if "status" in mr else {**mr, "status": "OK"}
+                resolved_route, _ = _extract_and_validate_run_route(
+                    mr_check, max_turns_val, q_acc_set, target_names_lower, traj_enabled
                 )
-                if isinstance(exp_val, str) and exp_val.strip().upper() == "NONE":
-                    routed_match = (
-                        isinstance(routed_norm, str)
-                        and routed_norm.strip().lower() not in target_names_lower
-                    )
-                else:
-                    routed_match = (
-                        routed_norm.strip().lower() == exp_val.strip().lower()
-                        if isinstance(routed_norm, str) and isinstance(exp_val, str)
-                        else routed_norm == exp_val
-                    )
-                if routed_match and status_ok:
-                    continue
+                if (
+                    resolved_route is None
+                    and status_ok
+                    and "trajectory" not in mr
+                    and (routed is None or (isinstance(routed, str) and not routed.strip()))
+                ):
+                    resolved_route = "NONE"
+                if resolved_route is not None:
+                    if isinstance(exp_val, str) and exp_val.strip().upper() == "NONE":
+                        routed_match = resolved_route.strip().lower() not in target_names_lower
+                    else:
+                        routed_match = (
+                            resolved_route.strip().lower() == exp_val.strip().lower()
+                            if isinstance(exp_val, str)
+                            else resolved_route == exp_val
+                        )
+                    if routed_match:
+                        continue
+                routed_out = routed if routed is not None else resolved_route
                 routed_key = (
-                    (type(routed).__name__, routed)
-                    if isinstance(routed, (str, int, float, bool, type(None)))
-                    else ("json", json.dumps(routed, sort_keys=True, default=str))
+                    (type(routed_out).__name__, routed_out)
+                    if isinstance(routed_out, (str, int, float, bool, type(None)))
+                    else ("json", json.dumps(routed_out, sort_keys=True, default=str))
                 )
                 status_key = (
                     (type(status).__name__, status)
@@ -382,7 +404,7 @@ def build_rewriter_brief(
                     "query_id": qid,
                     "prompt": tq["prompt"],
                     "expected": exp_val,
-                    "routed_to": routed,
+                    "routed_to": routed_out,
                 }
                 if not status_ok:
                     miss_entry["status"] = status

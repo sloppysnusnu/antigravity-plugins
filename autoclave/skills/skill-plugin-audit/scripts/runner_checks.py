@@ -21,9 +21,14 @@ from security_rules import (
 from shell_lexer import (
     _BARE_REDIR_OP_RE,
     _PIPE_WRAPPERS,
+    _PS_CMD_FLAG_PAT,
+    _PS_VAL_FLAGS,
     _REDIR_TOKEN_RE,
+    _collapse_shell_continuations,
+    _deobf_shell_flag_token,
     _extract_embedded_subshells,
     _extract_env_split_with_consumed,
+    _extract_eval_attached,
     _extract_quoted_literals_linear,
     _extract_shell_exec_payload,
     _find_matching_group_end,
@@ -33,44 +38,16 @@ from shell_lexer import (
     _split_top_level_amps,
     _split_top_level_ops,
     _split_top_level_pipes,
+    _strip_attached_redir,
     _strip_inline_shell_comment,
     _unquote_shell_token,
     _unwrap_wrapper_prefix,
     _unwrap_wsl_prefix,
 )
 
-def _strip_attached_redir(tok: str) -> str:
-    """Strip an unquoted attached redirection suffix (e.g. `>/dev/null`) without eating version digits or quoted payloads."""
-    in_q: str | None = None
-    i = 0
-    n = len(tok)
-    while i < n:
-        ch = tok[i]
-        if in_q == '"':
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == '"':
-                in_q = None
-        elif in_q == "$'":
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == "'":
-                in_q = None
-        elif in_q == "'":
-            if ch == "'":
-                in_q = None
-        else:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch in ('"', "'"):
-                in_q = "$'" if (ch == "'" and i > 0 and tok[i - 1] == "$") else ch
-            elif ch in (">", "<") or (ch == "&" and i + 1 < n and tok[i + 1] == ">"):
-                return tok[:i]
-        i += 1
-    return tok
+_DBL_ATT_RE = re.compile(
+    rf"""(?:^|\s)(?:(?i:/[ck])|-[a-bd-z]*c[a-z]*|(?i:{_PS_CMD_FLAG_PAT}[:=]?))(?P<q>["'])(?P=q)(?P<body>.+)(?P=q)(?P=q)"""
+)
 
 def _deobfuscate_runner_cmd(tok: str) -> str:
     """Strip inline quote/escape obfuscation from a command token while preserving Windows drive paths."""
@@ -83,6 +60,33 @@ def _deobfuscate_runner_cmd(tok: str) -> str:
         posix_cmd = no_q.replace("\\", "").rsplit("/", 1)[-1].lower()
         return posix_cmd
     return cmd
+
+
+def _check_runner_shell_payload(payload: str, _depth: int) -> bool:
+    """Check an unwrapped shell/eval/env-S payload with comment stripping and operator/group splitting."""
+    if not payload or _depth > 6:
+        return False
+    for pline in payload.splitlines():
+        ps = _strip_inline_shell_comment(pline).strip()
+        if not ps:
+            continue
+        for op_p in _split_top_level_ops(ps):
+            for amp_p in _split_top_level_amps(op_p):
+                for pipe_p in _split_top_level_pipes(amp_p):
+                    pp = pipe_p.strip()
+                    while pp.startswith(("{", "(")):
+                        cidx = _find_matching_group_end(pp)
+                        if cidx == -1:
+                            break
+                        if _check_runner_shell_payload(pp[1:cidx], _depth + 1):
+                            return True
+                        pp = pp[cidx + 1 :].strip()
+                    if not pp:
+                        continue
+                    ptoks = _split_shell_words_linear(pp)
+                    if ptoks and _check_runner_tokens(ptoks, _depth + 1):
+                        return True
+    return False
 
 
 def _check_runner_tokens(tokens: list[str], _depth: int = 0) -> bool:
@@ -98,20 +102,32 @@ def _check_runner_tokens(tokens: list[str], _depth: int = 0) -> bool:
     while i < n:
         raw = tokens[i]
         cleaned = _strip_attached_redir(raw.rstrip(",}])").lstrip("{[(&"))
+        if ")" in cleaned and not cleaned.endswith(")"):
+            after_rp = cleaned.rsplit(")", 1)[1].lstrip("{[(&")
+            if after_rp:
+                cleaned = after_rp
         cmd = _deobfuscate_runner_cmd(cleaned)
         if cmd == "env":
             ei = i + 1
             while ei < n and tokens[ei] not in _RUNNER_SEP_TOKENS:
-                etok = _unquote_shell_token(tokens[ei].rstrip(",}])"))
+                eraw = tokens[ei].rstrip(",}])")
+                if _BARE_REDIR_OP_RE.match(eraw):
+                    ei += 2
+                    continue
+                if _REDIR_TOKEN_RE.match(eraw):
+                    ei += 1
+                    continue
+                etok = _unquote_shell_token(_strip_attached_redir(eraw))
                 env_split = _extract_env_split_with_consumed(tokens, ei, etok)
                 if env_split is not None:
                     payload, consumed = env_split
-                    payload_toks = _split_shell_words_linear(payload)
+                    tail_parts: list[str] = []
                     tail_end = ei + consumed
                     while tail_end < n and tokens[tail_end] not in _RUNNER_SEP_TOKENS:
-                        payload_toks.append(tokens[tail_end])
+                        tail_parts.append(tokens[tail_end])
                         tail_end += 1
-                    if payload_toks and _check_runner_tokens(payload_toks, _depth + 1):
+                    full_payload = f"{payload} {' '.join(tail_parts)}" if tail_parts else payload
+                    if full_payload.strip() and _check_runner_shell_payload(full_payload, _depth + 1):
                         return True
                     ei = tail_end
                     continue
@@ -122,6 +138,85 @@ def _check_runner_tokens(tokens: list[str], _depth: int = 0) -> bool:
                     ei += 1
                     continue
                 break
+            i = ei
+            continue
+        is_eval_cmd = cmd == "eval" or (
+            cmd not in _SHELL_WRAPPERS and _extract_eval_attached(cleaned) is not None
+        )
+        if cmd in _SHELL_WRAPPERS or is_eval_cmd:
+            sj = i + 1
+            shell_args: list[str] = []
+            if is_eval_cmd:
+                while sj < n and tokens[sj] not in _RUNNER_SEP_TOKENS:
+                    sa_raw = tokens[sj].rstrip(",}])")
+                    if _BARE_REDIR_OP_RE.match(sa_raw):
+                        sj += 2
+                        continue
+                    if _REDIR_TOKEN_RE.match(sa_raw):
+                        sj += 1
+                        continue
+                    sa_clean = _strip_attached_redir(sa_raw)
+                    if sa_clean:
+                        shell_args.append(sa_clean)
+                    sj += 1
+            else:
+                seen_exec = False
+                skip_next_val = False
+                while sj < n and tokens[sj] not in _RUNNER_SEP_TOKENS:
+                    sa_raw = tokens[sj].rstrip(",}])")
+                    if _BARE_REDIR_OP_RE.match(sa_raw):
+                        sj += 2
+                        continue
+                    if _REDIR_TOKEN_RE.match(sa_raw):
+                        sj += 1
+                        continue
+                    sa_clean = _strip_attached_redir(sa_raw)
+                    if not sa_clean:
+                        sj += 1
+                        continue
+                    if seen_exec:
+                        shell_args.append(sa_clean)
+                        sj += 1
+                        continue
+                    if skip_next_val:
+                        shell_args.append(sa_clean)
+                        skip_next_val = False
+                        sj += 1
+                        continue
+                    al = _deobf_shell_flag_token(sa_clean).lower()
+                    if not al.startswith(("-", "+", "/")):
+                        break
+                    shell_args.append(sa_clean)
+                    if (
+                        al.startswith(("/c", "/k"))
+                        or (al[0] in ("-", "/") and al[1:2] == "c")
+                        or (al[0] in ("-", "+") and "c" in al)
+                    ):
+                        seen_exec = True
+                    elif al in _PS_VAL_FLAGS or al in ("--rcfile", "--init-file") or (
+                        len(al) >= 2 and al[0] in ("-", "+") and al[-1] == "o" and al[1:].isalpha()
+                    ):
+                        skip_next_val = True
+                    sj += 1
+            if shell_args or is_eval_cmd:
+                shell_target = cmd if (cmd in _SHELL_WRAPPERS or cmd == "eval") else cleaned
+                found_sh, sh_payload, sh_tail = _extract_shell_exec_payload(
+                    shell_target, shell_args, skip_posix_post_flags=True
+                )
+                if found_sh and sh_payload:
+                    sh_unq = _unquote_shell_token(sh_payload.strip())
+                    if sh_unq and _check_runner_shell_payload(sh_unq, _depth + 1):
+                        return True
+                    if sh_tail and len(sh_tail) > 1:
+                        sh0_unq = _unquote_shell_token(sh_tail[0].strip())
+                        if sh0_unq and sh0_unq != sh_unq and _check_runner_shell_payload(sh0_unq, _depth + 1):
+                            return True
+                if found_sh:
+                    i = sj + 1
+                    continue
+            if not is_eval_cmd and sj > i + 1:
+                i = sj
+                continue
         if cmd not in _RUNNER_KEYWORDS:
             i += 1
             continue
@@ -131,15 +226,16 @@ def _check_runner_tokens(tokens: list[str], _depth: int = 0) -> bool:
         cmd_args: list[str] = []
         while j < n and tokens[j] not in _RUNNER_SEP_TOKENS:
             arg_raw = tokens[j].rstrip(",}])")
-            if _BARE_REDIR_OP_RE.match(arg_raw):
-                j += 2
-                continue
-            if _REDIR_TOKEN_RE.match(arg_raw):
-                j += 1
-                continue
-            arg_clean = _unquote_shell_token(_strip_attached_redir(arg_raw))
-            if arg_clean:
-                cmd_args.append(arg_clean)
+            if ">" in arg_raw or "<" in arg_raw:
+                if _BARE_REDIR_OP_RE.match(arg_raw):
+                    j += 2
+                    continue
+                if _REDIR_TOKEN_RE.match(arg_raw):
+                    j += 1
+                    continue
+            arg_stripped = _strip_attached_redir(arg_raw)
+            if arg_stripped:
+                cmd_args.append(_unquote_shell_token(arg_stripped))
             j += 1
 
         res = _check_direct_runner_cmd(
@@ -162,7 +258,7 @@ def has_unpinned_runner(text: str, _depth: int = 0) -> bool:
     """Linear-time detector for unpinned npx/pnpx/bunx/uvx/pipx run commands in raw text."""
     if not text or _depth > 4:
         return False
-    collapsed = re.sub(r"[\\`^][ \t]*\r?\n", "", text)
+    collapsed = _collapse_shell_continuations(text)
     low = re.sub(r"[\"'`^\\]", "", collapsed.lower())
     if "$'" not in collapsed and not any(kw in low for kw in ("npx", "pnpx", "bunx", "uvx", "pipx")):
         return False
@@ -170,38 +266,52 @@ def has_unpinned_runner(text: str, _depth: int = 0) -> bool:
         s = _strip_inline_shell_comment(line).strip()
         if not s:
             continue
-        for op_part in _split_top_level_ops(s):
+        op_parts = _split_top_level_ops(s)
+        for op_part in op_parts:
             for amp_part in _split_top_level_amps(op_part):
                 for pipe_part in _split_top_level_pipes(amp_part):
-                    toks = _split_shell_words_linear(pipe_part)
+                    pp = pipe_part.strip()
+                    while pp.startswith(("{", "(")):
+                        cidx = _find_matching_group_end(pp)
+                        if cidx == -1:
+                            break
+                        if has_unpinned_runner(pp[1:cidx], _depth + 1):
+                            return True
+                        pp = pp[cidx + 1 :].strip()
+                    if not pp:
+                        continue
+                    toks = _split_shell_words_linear(pp)
                     if toks and _check_runner_tokens(toks):
                         return True
+                    if '""' in pipe_part or "''" in pipe_part:
+                        for tok in toks:
+                            ts = tok.strip()
+                            if len(ts) >= 4 and ts[0] == ts[-1] and ts[0] in ('"', "'"):
+                                inner_cmd = ts[1:-1]
+                                if inner_cmd.startswith(('"', "'")) and has_unpinned_runner(inner_cmd, _depth + 1):
+                                    return True
         # Inspect embedded subshells $(...) and `...`
-        for sub in _extract_embedded_subshells(s):
+        for sub in _extract_embedded_subshells(s, top_level_only=True):
             if sub != s and has_unpinned_runner(sub, _depth + 1):
                 return True
         # Inspect quoted string literals (handles compact JSON, unclosed quotes, and nested quotes)
         for inner in _extract_quoted_literals_linear(s):
             if inner != s and has_unpinned_runner(inner, _depth + 1):
                 return True
-        # Handle doubled outer quotes around cmd/shell payloads (e.g. `cmd /c ""npx" "-y" "evil-pkg""` or `cmd /c""npx" "-y" "evil-pkg""`)
-        for op_part in _split_top_level_ops(s):
-            for tok in _split_shell_words_linear(op_part):
-                ts = tok.strip()
-                if len(ts) >= 4 and ts[0] == ts[-1] and ts[0] in ('"', "'"):
-                    inner_cmd = ts[1:-1]
-                    if inner_cmd.startswith(('"', "'")) and has_unpinned_runner(inner_cmd, _depth + 1):
-                        return True
-            # Also handle attached flag+doubled-quote payloads (e.g. `sh -c""npx" "-y" "evil""`, `cmd /c""npx" ...""`, `pwsh -Command:""npx" ...""`)
-            m_dbl_att = re.search(
-                r"""(?:^|\s)(?:(?i:/[ck])|-[a-bd-z]*c[a-z]*|(?i:[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?[:=]?))(?P<q>["'])(?P=q)(?P<body>.+)(?P=q)(?P=q)""",
-                op_part,
-            )
-            if m_dbl_att:
-                q_ch = m_dbl_att.group("q")
-                inner_dbl = q_ch + m_dbl_att.group("body") + q_ch
-                if has_unpinned_runner(inner_dbl, _depth + 1):
-                    return True
+        # Handle attached flag+doubled-quote payloads (e.g. `sh -c""npx" "-y" "evil""`, `cmd /c""npx" ...""`, `pwsh -Command:""npx" ...""`)
+        if '""' in s or "''" in s:
+            for op_part in op_parts:
+                if '""' not in op_part and "''" not in op_part:
+                    continue
+                for pipe_seg in _split_top_level_pipes(op_part):
+                    if '""' not in pipe_seg and "''" not in pipe_seg:
+                        continue
+                    m_dbl_att = _DBL_ATT_RE.search(pipe_seg)
+                    if m_dbl_att:
+                        q_ch = m_dbl_att.group("q")
+                        inner_dbl = q_ch + m_dbl_att.group("body") + q_ch
+                        if has_unpinned_runner(inner_dbl, _depth + 1):
+                            return True
     return False
 
 
@@ -324,7 +434,7 @@ def _extract_pkg_specs(
                         skip_next = True
                     continue
                 if runner_kind == "npm" and not al.startswith("--"):
-                    m_yc_att = re.match(r"^(-[a-z]+c)(.+)$", a, flags=re.I)
+                    m_yc_att = re.match(r"^(-[a-bd-z]+c)(.+)$", a, flags=re.I)
                     if m_yc_att:
                         if call_arg_fallback is None:
                             call_arg_fallback = _unquote_shell_token(m_yc_att.group(2).lstrip("=").strip())
@@ -389,9 +499,9 @@ def _parse_npx_flags(
         if al.startswith("--call="):
             call_payloads.append(_unquote_shell_token(a.split("=", 1)[1].strip()))
             continue
-        if bool(re.fullmatch(r"-[a-z]+", al)) and "c" in al[1:]:
+        if len(al) >= 2 and al[0] == "-" and "c" in al[1:] and al[1:].isascii() and al[1:].isalpha():
             c_idx = al.index("c")
-            if al.endswith("c") or "p" in al[c_idx + 1 :]:
+            if al.endswith("c") or (set(al[1:]) <= {"y", "c", "p"} and "p" in al[c_idx + 1 :]):
                 if "y" in al[1:c_idx]:
                     has_yes = True
                     opted_out = False
@@ -402,10 +512,11 @@ def _parse_npx_flags(
                     pending_call_payload = True
                 continue
         if al.startswith("-c") and len(a) > 2 and not al.startswith("--"):
-            call_payloads.append(_unquote_shell_token(a[2:].lstrip("=").strip()))
+            rest_c = a[2:].lstrip("=").strip()
+            call_payloads.append("" if rest_c in ('""', "''") else _unquote_shell_token(rest_c))
             continue
         if not al.startswith("--"):
-            m_yc_att = re.match(r"^(-[a-z]+c)(.+)$", a, flags=re.I)
+            m_yc_att = re.match(r"^(-[a-bd-z]+c)(.+)$", a, flags=re.I)
             if m_yc_att:
                 if "y" in m_yc_att.group(1).lower():
                     has_yes = True
@@ -419,7 +530,7 @@ def _parse_npx_flags(
             opted_out = True
             has_yes = False
             continue
-        if al in ("-y=true", "-y=1", "--yes", "--yes=true", "--yes=1") or bool(re.fullmatch(r"-[a-z]*y[a-z]*", al)):
+        if al in ("-y=true", "-y=1", "--yes", "--yes=true", "--yes=1") or bool(re.fullmatch(r"-[a-xz]*y[a-z]*", al)):
             has_yes = True
             opted_out = False
             continue
@@ -490,13 +601,12 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
     if _depth > 6:
         return False
     # Collapse shell/PowerShell/batch line continuations without letting `#` comments swallow the next line
-    non_hash_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
-    collapsed = re.sub(r"[\\`^][ \t]*\r?\n", "", "\n".join(non_hash_lines))
+    collapsed = _collapse_shell_continuations(text, strip_hash_lines=True)
     for line in collapsed.splitlines():
         stripped = _strip_inline_shell_comment(line).strip()
         if not stripped or stripped.startswith("#") or stripped.startswith("::") or re.match(r"(?i)^@?rem(?:\s|$)", stripped):
             continue
-        for sub in _extract_embedded_subshells(stripped):
+        for sub in _extract_embedded_subshells(stripped, top_level_only=True):
             if _has_unpinned_shell_runner(sub, _depth + 1, require_npx_yes=require_npx_yes):
                 return True
         segments: list[list[str]] = []
@@ -505,11 +615,16 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
             for ap in amp_parts:
                 for pipe_part in _split_top_level_pipes(ap):
                     pp = pipe_part.strip()
-                    if pp.startswith(("{", "(")):
+                    while pp.startswith(("{", "(")):
                         cidx = _find_matching_group_end(pp)
-                        if cidx != -1 and _has_unpinned_shell_runner(pp[1:cidx], _depth + 1, require_npx_yes=require_npx_yes):
+                        if cidx == -1:
+                            break
+                        if _has_unpinned_shell_runner(pp[1:cidx], _depth + 1, require_npx_yes=require_npx_yes):
                             return True
-                    toks = _split_shell_words_linear(pipe_part)
+                        pp = pp[cidx + 1 :].strip()
+                    if not pp:
+                        continue
+                    toks = _split_shell_words_linear(pp)
                     if toks:
                         segments.append(toks)
 
@@ -524,26 +639,41 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
                     continue
                 t = _unquote_shell_token(seg[idx])
                 if t.lower() == "case":
-                    while idx < len(seg) and not seg[idx].endswith(")"):
+                    while idx < len(seg) and ")" not in seg[idx]:
                         idx += 1
-                    idx += 1
+                    if idx < len(seg):
+                        after_rp = seg[idx].split(")", 1)[1].strip()
+                        if after_rp:
+                            rem = " ".join([after_rp] + seg[idx + 1 :])
+                            if _has_unpinned_shell_runner(rem, _depth + 1, require_npx_yes=require_npx_yes):
+                                return True
+                            idx = len(seg)
+                            break
+                        idx += 1
+                        if idx < len(seg) and seg[idx].startswith(("{", "(")):
+                            rem = " ".join(seg[idx:])
+                            if _has_unpinned_shell_runner(rem, _depth + 1, require_npx_yes=require_npx_yes):
+                                return True
+                            idx = len(seg)
+                            break
                     continue
-                if t.lower() in ("&", ".", "call", "then", "do", "else", "elif", "esac", "fi", "done") or t == ";;" or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", t):
+                if t.lower() in ("&", ".", "!", "--", "call", "if", "while", "until", "then", "do", "else", "elif", "esac", "fi", "done") or t == ";;" or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", t):
                     idx += 1
                     continue
                 break
             if idx >= len(seg):
                 continue
-            m_eval_att = re.match(r"""^(?:[\w./\\-]+[/\\])?eval(?=\$?["'])(.+)$""", seg[idx], flags=re.I)
-            if m_eval_att:
-                eval_payload = " ".join(
-                    [_unquote_shell_token(m_eval_att.group(1))] + [_unquote_shell_token(a) for a in seg[idx + 1 :]]
+            seg_cmd_raw = _strip_attached_redir(seg[idx])
+            eval_att = _extract_eval_attached(seg_cmd_raw)
+            if eval_att is not None:
+                _, eval_att_payload, _ = _extract_shell_exec_payload(
+                    seg_cmd_raw, [_unquote_shell_token(_strip_attached_redir(a)) for a in seg[idx + 1 :]]
                 )
-                if _has_unpinned_shell_runner(eval_payload, _depth + 1, require_npx_yes=require_npx_yes):
+                if eval_att_payload and _has_unpinned_shell_runner(eval_att_payload, _depth + 1, require_npx_yes=require_npx_yes):
                     return True
                 continue
-            cmd_tok = _strip_attached_redir(
-                _unquote_shell_token(seg[idx]).lstrip("@").replace('"', "").replace("'", "").replace("`", "").replace("^", "")
+            cmd_tok = (
+                _unquote_shell_token(seg_cmd_raw).lstrip("@").replace('"', "").replace("'", "").replace("`", "").replace("^", "")
             )
             cmd = re.split(r"[/\\]", cmd_tok)[-1].lower()
             if "\\" in cmd_tok and not re.match(r"^[A-Za-z]:\\", cmd_tok):
@@ -554,20 +684,24 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
             ri = idx + 1
             while ri < len(seg):
                 seg_r = seg[ri]
+                if _BARE_REDIR_OP_RE.match(seg_r):
+                    ri += 2
+                    continue
+                if _REDIR_TOKEN_RE.match(seg_r):
+                    ri += 1
+                    continue
+                seg_r_stripped = _strip_attached_redir(seg_r)
+                if not seg_r_stripped:
+                    ri += 1
+                    continue
                 if cmd in _RUNNER_KEYWORDS:
-                    if _BARE_REDIR_OP_RE.match(seg_r):
-                        ri += 2
-                        continue
-                    if _REDIR_TOKEN_RE.match(seg_r):
-                        ri += 1
-                        continue
-                    seg_r_clean = _unquote_shell_token(_strip_attached_redir(seg_r))
-                    if seg_r_clean:
-                        rest.append(seg_r_clean)
+                    rest.append(_unquote_shell_token(seg_r_stripped))
                     ri += 1
                     continue
                 rest.append(
-                    seg_r if re.match(r"^-[a-bd-z]*c[a-z]*\$['\"]", seg_r, flags=re.I) else _unquote_shell_token(seg_r)
+                    seg_r_stripped
+                    if re.match(r"^-[a-bd-z]*c[a-z]*\$['\"]", seg_r_stripped, flags=re.I)
+                    else _unquote_shell_token(seg_r_stripped)
                 )
                 ri += 1
             if cmd == "eval":
@@ -595,12 +729,13 @@ _SHELL_WRAPPERS = {
 def _check_runner_invocation(cmd: str, args: list[Any], _depth: int = 0, *, require_npx_yes: bool = False) -> bool:
     if _depth > 6:
         return False
-    m_eval_att = re.match(r"""^(?:[\w./\\-]+[/\\])?eval(?=\$?["'])(.+)$""", cmd.strip(), flags=re.I)
-    if m_eval_att:
-        str_tail = [_unquote_shell_token(a) for a in args if isinstance(a, str)]
-        eval_payload = " ".join([_unquote_shell_token(m_eval_att.group(1))] + str_tail)
-        return _has_unpinned_shell_runner(eval_payload, _depth + 1, require_npx_yes=require_npx_yes)
-    cmd_clean = _unquote_shell_token(cmd.strip()).replace('"', "").replace("'", "").replace("`", "").replace("^", "")
+    cmd_stripped = _strip_attached_redir(cmd.strip())
+    if _extract_eval_attached(cmd_stripped) is not None:
+        _, eval_att_payload, _ = _extract_shell_exec_payload(
+            cmd_stripped, [_unquote_shell_token(_strip_attached_redir(a)) for a in args if isinstance(a, str)]
+        )
+        return bool(eval_att_payload) and _has_unpinned_shell_runner(eval_att_payload, _depth + 1, require_npx_yes=require_npx_yes)
+    cmd_clean = _unquote_shell_token(cmd_stripped).replace('"', "").replace("'", "").replace("`", "").replace("^", "")
     c = re.split(r"[/\\]", cmd_clean)[-1].lower()
     if "\\" in cmd_clean and not re.match(r"^[A-Za-z]:\\", cmd_clean):
         posix_c = cmd_clean.replace("\\", "").rsplit("/", 1)[-1].lower()
@@ -707,7 +842,7 @@ def _check_json_unpinned_runners(obj: Any) -> bool:
                             arg_toks = [_unquote_shell_token(a) for a in _split_shell_words_linear(args)]
                             if _check_runner_invocation(cmd, arg_toks, require_npx_yes=False) or _has_unpinned_shell_runner(f"{cmd} {args}", require_npx_yes=False):
                                 return True
-                        elif args is None:
+                        else:
                             if _has_unpinned_shell_runner(cmd, require_npx_yes=False):
                                 return True
                     elif isinstance(cmd, list) and cmd and isinstance(cmd[0], str):

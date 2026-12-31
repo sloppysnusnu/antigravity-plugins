@@ -123,6 +123,10 @@ def _scan_skills_root(
     else:
         raw = None
     if has_top_level and raw is not None:
+        try:
+            seen_skill_dirs.add(os.path.normcase(str(root.resolve(strict=True))))
+        except (OSError, RuntimeError):
+            pass
         fm_name, fm_desc, fm_len = parse_frontmatter(raw)
         body_text = raw[fm_len:]
         raw_slug_base = (fm_name or plugin_name).replace("/", "-").replace("\\", "-").strip() or plugin_name
@@ -812,17 +816,16 @@ def collect_hashes(
                         follow_skill_dir_links
                         and os.path.normcase(dp.name) == "skills"
                         and (
-                            dp == resolved_start
+                            (target_label.startswith("plugin:") and dp.parent == resolved_start)
                             or (
-                                dp.parent == resolved_start
+                                target_label == "machine"
                                 and (
-                                    target_label.startswith("plugin:")
-                                    or os.path.normcase(resolved_start.name) != "skills"
+                                    dp == resolved_start
+                                    or (
+                                        dp.parent.parent == resolved_start
+                                        and os.path.normcase(resolved_start.name) in ("plugins", "extensions")
+                                    )
                                 )
-                            )
-                            or (
-                                dp.parent.parent == resolved_start
-                                and os.path.normcase(resolved_start.name) in ("plugins", "extensions")
                             )
                         )
                     )
@@ -952,8 +955,18 @@ def _diff_snapshots(pre: dict[str, Any], post: dict[str, Any]) -> dict[str, Any]
         if pre_links_m[k][1] != post_links_m[k][1]
     )
 
-    pre_skipped_m = {norm(str(s)): str(s) for s in pre_skipped_raw}
-    post_skipped_m = {norm(str(s)): str(s) for s in post_skipped_raw}
+    def _norm_skipped(items: list[Any]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for s in items:
+            if not isinstance(s, str):
+                raise ValueError(f"Malformed snapshot skipped_dirs entry: {s!r} (expected string)")
+            ns = norm(s)
+            if ns not in out:
+                out[ns] = s
+        return out
+
+    pre_skipped_m = _norm_skipped(pre_skipped_raw)
+    post_skipped_m = _norm_skipped(post_skipped_raw)
     skipped_added = sorted(post_skipped_m[k] for k in set(post_skipped_m) - set(pre_skipped_m))
     skipped_deleted = sorted(pre_skipped_m[k] for k in set(pre_skipped_m) - set(post_skipped_m))
 

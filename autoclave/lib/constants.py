@@ -40,13 +40,152 @@ INVISIBLE_CHARS_RE = re.compile(
     r"\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 _UNICODE_TAG_RUN_RE = re.compile(r"[\U000e0000-\U000e007f]{2,}")
-MD_LINK_RE = re.compile(r"(?<!!)\[(?:[^\[\]]|\[[^\[\]]*\])+\]\((<[^>]+>(?:\s+[^)]*)?|(?:[^()\s]|\((?:[^()\s]|\([^()\s]*\))*\))+(?:\s+[^)]*)?)\)")
+MD_LINK_RE = re.compile(
+    r"(?<!!)\[(?:[^\[\]]|\[[^\[\]]*\])+\]\((<[^<>\r\n]+>(?:\s[^)\r\n]*)?|(?:[^()\s]|\((?:[^()\s]|\([^()\s]*\))*\))+(?:\s[^)\r\n]*)?)\)"
+)
 FENCED_CODE_RE = re.compile(
     r"(?m)^[ \t]{0,3}(?:(`{3,})[^\n]*\r?\n(?:.*?\r?\n)??[ \t]{0,3}\1`*|(~{3,})[^\n]*\r?\n(?:.*?\r?\n)??[ \t]{0,3}\2~*)[ \t]*(?:\r?\n|\Z)",
     flags=re.S,
 )
+_FENCE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+
+
+def iter_fenced_code_spans(text: str, pos: int = 0) -> list[tuple[int, int]]:
+    """Linear-time CommonMark fenced code block `(start, end)` finder (immune to O(n^3) unclosed fences)."""
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    if pos < 0:
+        pos = 0
+    # Align to start of current line if pos > 0
+    if pos > 0:
+        nl_prev = text.rfind("\n", 0, pos)
+        cur = 0 if nl_prev == -1 else nl_prev + 1
+    else:
+        cur = 0
+    in_fence = False
+    fence_ch = ""
+    fence_len = 0
+    fence_start = 0
+    while cur < n:
+        nl = text.find("\n", cur)
+        line_end = n if nl == -1 else nl + 1
+        line_raw = text[cur:line_end]
+        line = line_raw.rstrip("\r\n")
+        m = _FENCE_LINE_RE.match(line)
+        if not in_fence:
+            if m:
+                marker = m.group(1)
+                info = m.group(2)
+                # CommonMark: backtick info strings cannot contain backticks
+                if marker[0] == "~" or "`" not in info:
+                    in_fence = True
+                    fence_ch = marker[0]
+                    fence_len = len(marker)
+                    fence_start = cur
+        else:
+            if m:
+                marker = m.group(1)
+                rest = m.group(2)
+                if marker[0] == fence_ch and len(marker) >= fence_len and rest.strip(" \t") == "":
+                    spans.append((fence_start, line_end))
+                    in_fence = False
+                    fence_ch = ""
+                    fence_len = 0
+        cur = line_end
+    if in_fence:
+        spans.append((fence_start, n))
+    return spans
+
+
+def sub_fenced_code(text: str, repl) -> str:
+    """Linear-time replacement of fenced code blocks (accepts string or callable(text_slice))."""
+    spans = iter_fenced_code_spans(text)
+    if not spans:
+        return text
+    out: list[str] = []
+    pos = 0
+    is_call = callable(repl)
+    for s, e in spans:
+        if s > pos:
+            out.append(text[pos:s])
+        out.append(repl(text[s:e]) if is_call else repl)
+        pos = e
+    if pos < len(text):
+        out.append(text[pos:])
+    return "".join(out)
 INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\1)[^\r\n])*?\1(?!`)")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.S)
+
+
+def iter_inline_code_spans(text: str) -> list[tuple[int, int]]:
+    """Linear-time inline code span `(start, end)` finder (immune to O(n^2) unmatched backtick runs)."""
+    if "`" not in text:
+        return []
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        nl = text.find("\n", pos)
+        line_end = n if nl == -1 else nl
+        line_next = n if nl == -1 else nl + 1
+        # Exclude trailing \r on CRLF lines so spans stay within a single line
+        scan_end = line_end - 1 if (line_end > pos and text[line_end - 1] == "\r") else line_end
+        if "`" in text[pos:scan_end]:
+            # Collect all maximal backtick runs `(start, length)` on this line in O(line_len)
+            runs: list[tuple[int, int]] = []
+            by_len: dict[int, list[int]] = {}
+            i = pos
+            while i < scan_end:
+                bt = text.find("`", i, scan_end)
+                if bt == -1:
+                    break
+                j = bt + 1
+                while j < scan_end and text[j] == "`":
+                    j += 1
+                rlen = j - bt
+                idx_r = len(runs)
+                runs.append((bt, rlen))
+                by_len.setdefault(rlen, []).append(idx_r)
+                i = j
+            # Match each opening run to the next run of identical length in O(runs)
+            cursors: dict[int, int] = {k: 0 for k in by_len}
+            ri = 0
+            nr = len(runs)
+            while ri < nr:
+                r_start, r_len = runs[ri]
+                idxs = by_len[r_len]
+                ci = cursors[r_len]
+                while ci < len(idxs) and idxs[ci] <= ri:
+                    ci += 1
+                cursors[r_len] = ci
+                if ci < len(idxs):
+                    close_ri = idxs[ci]
+                    c_start, c_len = runs[close_ri]
+                    spans.append((r_start, c_start + c_len))
+                    cursors[r_len] = ci + 1
+                    ri = close_ri + 1
+                else:
+                    ri += 1
+        pos = line_next
+    return spans
+
+
+def sub_inline_code(text: str, repl) -> str:
+    """Linear-time replacement of inline code spans (accepts string or callable(text_slice))."""
+    spans = iter_inline_code_spans(text)
+    if not spans:
+        return text
+    out: list[str] = []
+    pos = 0
+    is_call = callable(repl)
+    for s, e in spans:
+        if s > pos:
+            out.append(text[pos:s])
+        out.append(repl(text[s:e]) if is_call else repl)
+        pos = e
+    if pos < len(text):
+        out.append(text[pos:])
+    return "".join(out)
 
 
 def iter_html_comment_spans(text: str, pos: int = 0) -> list[tuple[int, int]]:
@@ -383,12 +522,128 @@ def _is_loopback_host(host: str) -> bool:
 
 def _strip_ext_path_prefix(raw: str) -> str:
     """Strip Windows extended-length device prefixes (`\\\\?\\`, `//?/`, `\\\\?\\UNC\\`)."""
-    m_unc = re.match(r"(?i)^[/\\]{2}[?.][/\\]unc[/\\](.*)$", raw)
+    m_unc = re.match(r"(?i)^[/\\]{2}[?.][/\\]unc[/\\](.*)$", raw, flags=re.S)
     if m_unc:
         return "\\\\" + m_unc.group(1)
     if re.match(r"^[/\\]{2}[?.][/\\]", raw):
         return raw[4:]
     return raw
+
+
+def _split_raw_scheme(raw: str) -> tuple[str, str] | None:
+    """Split a leading scheme (e.g. `file:`, `path:`, including percent-encoded forms) without unquoting the body."""
+    import urllib.parse
+
+    _hex = "0123456789abcdefABCDEF"
+    n = len(raw)
+    i = 0
+    sep_end = -1
+    while i < n:
+        ch = raw[i]
+        if ch == ":":
+            sep_end = i + 1
+            break
+        if ch == "%":
+            k = i + 1
+            reps = 0
+            while reps < 2 and k + 2 <= n and raw[k : k + 2] == "25":
+                k += 2
+                reps += 1
+            if k + 2 <= n and raw[k] == "3" and raw[k + 1] in "aA":
+                sep_end = k + 2
+                break
+            if k + 2 <= n and raw[k] in _hex and raw[k + 1] in _hex:
+                i = k + 2
+                continue
+            if i + 3 <= n and raw[i + 1] in _hex and raw[i + 2] in _hex:
+                i += 3
+                continue
+            return None
+        if ("A" <= ch <= "Z") or ("a" <= ch <= "z"):
+            i += 1
+            continue
+        return None
+    if sep_end == -1 or i == 0:
+        return None
+    pfx = raw[:i]
+    for _ in range(3):
+        dec = urllib.parse.unquote(pfx)
+        if dec == pfx:
+            break
+        pfx = dec
+    scheme = pfx.strip().lower()
+    if len(scheme) < 2 or not scheme.isalpha():
+        return None
+    return scheme, raw[sep_end:]
+
+
+def _unwrap_file_uri(raw: str) -> str:
+    """Unwrap `file:` / `file://` URIs (including Windows extended-length, localhost, percent-encoded, and backslash forms)."""
+    import urllib.parse
+
+    def _unquote_3(val: str) -> str:
+        for _ in range(3):
+            dec = urllib.parse.unquote(val)
+            if dec == val:
+                break
+            val = dec
+        return val
+
+    s_norm = raw.replace("\\", "/")
+    if not s_norm.lower().startswith("file:"):
+        return _strip_ext_path_prefix(raw)
+
+    after = s_norm[5:].split("#", 1)[0]
+    if "?" in after:
+        q_pos = after.find("?")
+        before_q = _unquote_3(after[:q_pos]).replace("\\", "/")
+        after_q_raw = after[q_pos + 1 :].split("?", 1)[0]
+        after_q_head = _unquote_3(after_q_raw).replace("\\", "/")
+        if before_q and after_q_head.startswith("/") and re.fullmatch(r"(?i)/+(?:localhost/+)?", before_q):
+            after = after[: q_pos + 1] + after_q_raw
+        else:
+            after = after[:q_pos]
+
+    dec = _unquote_3(after).replace("\\", "/")
+    if not dec.startswith("//"):
+        if dec.startswith("/?/"):
+            return _strip_ext_path_prefix("//" + dec[1:])
+        if re.match(r"^/+[A-Za-z]:", dec):
+            dec = dec.lstrip("/")
+        return _strip_ext_path_prefix(dec)
+
+    body_dec = dec[2:]
+    if not body_dec:
+        return ""
+
+    had_localhost = False
+    rest = body_dec.lstrip("/")
+    if not body_dec.startswith("/"):
+        if body_dec.lower() == "localhost":
+            return "/"
+        if body_dec.lower().startswith("localhost/"):
+            had_localhost = True
+            rest = body_dec[10:].lstrip("/")
+    elif rest.lower().startswith("localhost/"):
+        after_lh = rest[10:].lstrip("/")
+        if re.match(r"^(?:[A-Za-z]:|[?.]/)", after_lh):
+            had_localhost = True
+            rest = after_lh
+
+    if rest.startswith("?/"):
+        return _strip_ext_path_prefix("//" + rest)
+    if rest.startswith("./") and (
+        re.match(r"(?i)^(?:[A-Za-z]:|unc/)", rest[2:])
+        or (not had_localhost and (not body_dec.startswith("/") or body_dec.startswith("//")))
+    ):
+        return _strip_ext_path_prefix("//" + rest)
+    if re.match(r"^[A-Za-z]:(?:/|$)", rest):
+        return _strip_ext_path_prefix(rest)
+    if had_localhost:
+        return "/" + rest
+    if body_dec.startswith("/"):
+        return body_dec
+    return "//" + body_dec
 
 
 def _path_within(child: Path, parent: Path) -> bool:

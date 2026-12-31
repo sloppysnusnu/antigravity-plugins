@@ -1254,6 +1254,29 @@ class TestHardenRound6McpAndRunners(unittest.TestCase):
             )
         )
 
+    def test_wildcard_bind_schemeless_path_suffix(self) -> None:
+        for addr in (
+            "0.0.0.0/mcp",  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            "::/mcp",  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            "0.0.0.0?foo=1",  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            "::#frag",  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            "0.0.0.0/?email=a@b.com",  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            "0.0.0.0:8080/?email=a@b.com",  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            "user@0.0.0.0:8080/?a=b@c",  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            "[::]:8080/?a=b@c",  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        ):
+            self.assertTrue(lint_mcp._is_wildcard_bind_addr(addr), addr)
+        self.assertTrue(
+            lint_mcp._find_mcp_code_wildcard_and_origin_issues('host = "0.0.0.0/mcp"', ".py")  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        )
+        self.assertTrue(
+            lint_mcp._find_mcp_code_wildcard_and_origin_issues('host = "0.0.0.0?foo=bar"', ".py")  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        )
+        self.assertTrue(
+            lint_mcp._find_mcp_code_wildcard_and_origin_issues('host = "::/mcp"', ".py")  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        )
+        self.assertFalse(lint_mcp._is_wildcard_bind_addr("127.0.0.1/mcp"))
+
 
 if __name__ == "__main__":
     unittest.main()

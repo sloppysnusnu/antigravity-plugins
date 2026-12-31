@@ -188,6 +188,22 @@ def _parse_yaml_single_quoted(raw: str) -> tuple[str, str | None]:
     return "".join(out), "Unclosed single-quoted scalar"
 
 
+def _strip_inline_yaml_comment(s: str) -> str:
+    """Linear-time removal of trailing `[ \t]+#.*` YAML inline comment (immune to O(n^2) whitespace backtracking)."""
+    if "#" not in s:
+        return s
+    n = len(s)
+    pos = 0
+    while pos < n:
+        idx = s.find("#", pos)
+        if idx == -1:
+            break
+        if idx > 0 and s[idx - 1] in (" ", "\t"):
+            return s[:idx].rstrip(" \t")
+        pos = idx + 1
+    return s
+
+
 def _strip_yaml_scalar(val: str) -> str:
     v = val.strip()
     if not v or v.startswith("#"):
@@ -198,7 +214,7 @@ def _strip_yaml_scalar(val: str) -> str:
     if v[0] == "'":
         parsed, _ = _parse_yaml_single_quoted(v)
         return parsed
-    return re.sub(r"[ \t]+#.*$", "", v).strip()
+    return _strip_inline_yaml_comment(v).strip()
 
 
 
@@ -446,7 +462,7 @@ def _is_flow_quote_start(s: str, idx: int) -> bool:
                 nl = s.find("\n", k, idx)
                 cr = s.find("\r", k, idx)
                 if nl == -1 and cr == -1:
-                    break
+                    return False
                 k = min(x for x in (nl, cr) if x != -1) + 1
                 saw_sep_after_last_ns = True
                 continue

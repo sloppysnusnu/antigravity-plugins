@@ -16,6 +16,7 @@ from .bindings import (
     _snapshot_dict_value_node,
 )
 from .resolver import (
+    _ExprResult,
     _collect_dict_key_values,
     _extract_call_kw_values,
     _is_globals_call,
@@ -26,6 +27,7 @@ from .resolver import (
     _resolve_dict_get_target,
     _resolve_dict_mod_name,
     _resolve_dyn_import_mod,
+    _resolve_expr,
     _resolve_getattr_target,
     _unwrap_globals_sym,
 )

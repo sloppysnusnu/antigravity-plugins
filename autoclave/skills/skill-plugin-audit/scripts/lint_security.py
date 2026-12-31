@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import json
 import re
 import sys
@@ -16,12 +17,13 @@ if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
 from lib.constants import (
-    FENCED_CODE_RE,
-    INLINE_CODE_RE,
     INVISIBLE_CHARS_RE,
     _UNICODE_TAG_RUN_RE,
     _is_loopback_host,
+    iter_fenced_code_spans,
     iter_html_comment_spans,
+    iter_inline_code_spans,
+    sub_fenced_code,
     sub_html_comments,
 )
 from runner_checks import _check_runner_tokens
@@ -31,14 +33,16 @@ from security_rules import (
     _BASE64_CMD_RE,
     _BASE64_DEC_RE,
     _BASE64_DECODE_FLAG_RE,
-    _BASE64_EXEC_PREFIX_RE,
     _BASE64_EXEC_TARGETS,
     _BASE64_WORD_RE,
     _CURL_WGET_RE,
     _EVAL_PREFIX_RE,
-    _PROC_SUB_PREFIX_RE,
-    _SHELL_C_PREFIX_RE,
-    _SUBSHELL_OPEN_RE,
+    _HERE_STR_B64_TRIG_RE,
+    _HERE_STR_SUB_TRIG_RE,
+    _ONE_SHELL_FLAG_RE,
+    _PROC_SUB_TRIG_RE,
+    _SHELL_C_TRIG_RE,
+    _SHELL_HEAD_RE,
     _ENV_VAR_REF_RE,
     _HOOK_CMD_KEYS,
     _PEM_HEADER_RE,
@@ -58,25 +62,29 @@ from security_rules import (
     _WIN_ENV_VAR_REF_RE,
 )
 from shell_lexer import (
-    _ATTACHED_REDIR_RE,
     _BARE_REDIR_OP_RE,
     _ENV_ASSIGN_RE,
     _PIPE_WRAPPERS,
     _REDIR_TOKEN_RE,
+    _collapse_shell_continuations,
     _command_segment_end,
     _decode_inline_ansi_c_segments,
     _extract_embedded_subshells,
     _extract_env_split_payload,
     _extract_env_split_with_consumed,
+    _extract_eval_attached,
+    _extract_shell_exec_payload,
     _find_matching_group_end,
     _is_wrapper_positional_arg,
     _is_wrapper_value_flag,
     _iter_subshell_spans_linear,
     _norm_wrapper_cmd_base,
+    _scan_shell_exec_flag,
     _split_shell_words_linear,
     _split_top_level_amps,
     _split_top_level_ops,
     _split_top_level_pipes,
+    _strip_attached_redir,
     _strip_inline_shell_comment,
     _unquote_shell_token,
 )
@@ -99,13 +107,17 @@ def _find_invisible_unicode_all(text: str, *, max_hits: int = 5) -> list[tuple[i
     hits: list[tuple[int, str]] = []
     seen: set[tuple[int, str]] = set()
     pos = 0
+    prev_pos = 0
+    cur_line = 1
     while len(hits) < max_hits:
         m = INVISIBLE_CHARS_RE.search(text, pos)
         if not m:
             break
         ch = m.group(0)
         cp = ord(ch)
-        line_no = text.count("\n", 0, m.start()) + 1
+        cur_line += text.count("\n", prev_pos, m.start())
+        prev_pos = m.start()
+        line_no = cur_line
         next_pos = m.end()
         if 0xE0000 <= cp <= 0xE007F:
             tag_m = _UNICODE_TAG_RUN_RE.match(text, m.start())
@@ -131,19 +143,28 @@ def _find_invisible_unicode_all(text: str, *, max_hits: int = 5) -> list[tuple[i
     if len(hits) < max_hits:
         # Emoji-aware ZWJ (\u200d): allow single ZWJ joining real emoji codepoints only
         idx = text.find("\u200d")
+        prev_idx = 0
+        zwj_line = 1
         while idx != -1 and len(hits) < max_hits:
+            zwj_line += text.count("\n", prev_idx, idx)
+            prev_idx = idx
             prev_ch = text[idx - 1] if idx > 0 else ""
             next_ch = text[idx + 1] if idx + 1 < len(text) else ""
             clustered = (prev_ch == "\u200d") or (next_ch == "\u200d")
             prev_ok = bool(prev_ch and (_is_emoji_base_char(prev_ch) or (prev_ch in ("\ufe0f", "\u20e3") and idx >= 2 and _is_emoji_base_char(text[idx - 2]))))
             next_ok = bool(next_ch and _is_emoji_base_char(next_ch))
             if clustered or not (prev_ok and next_ok):
-                line_no = text.count("\n", 0, idx) + 1
-                msg = f"Suspicious non-emoji ZWJ (U+200D) detected at line {line_no}"
-                sig = (line_no, msg)
+                msg = f"Suspicious non-emoji ZWJ (U+200D) detected at line {zwj_line}"
+                sig = (zwj_line, msg)
                 if sig not in seen:
                     seen.add(sig)
                     hits.append(sig)
+                    # One hit per line suffices; jump past current line to stay O(n)
+                    nl_next = text.find("\n", idx + 1)
+                    if nl_next == -1:
+                        break
+                    idx = text.find("\u200d", nl_next + 1)
+                    continue
             idx = text.find("\u200d", idx + 1)
     return hits
 
@@ -189,12 +210,20 @@ def _find_inline_secrets(text: str, *, max_hits: int = 5) -> list[tuple[int, str
             seen.add(sig)
             hits.append(sig)
 
+    prev_p = 0
+    cur_l = 1
     for pem_m in _PEM_HEADER_RE.finditer(text):
-        _add(text.count("\n", 0, pem_m.start()) + 1, "PEM private key")
+        cur_l += text.count("\n", prev_p, pem_m.start())
+        prev_p = pem_m.start()
+        _add(cur_l, "PEM private key")
         if len(hits) >= max_hits:
             return hits
 
+    prev_p = 0
+    cur_l = 1
     for m in INLINE_SECRET_RE.finditer(text):
+        cur_l += text.count("\n", prev_p, m.start())
+        prev_p = m.start()
         tok = m.group(0)
         if _is_placeholder_value(tok, strict_only=True):
             continue
@@ -202,18 +231,22 @@ def _find_inline_secrets(text: str, *, max_hits: int = 5) -> list[tuple[int, str
             body = tok[3:]
             if not any(ch.isupper() or ch.isdigit() for ch in body):
                 continue
-        _add(text.count("\n", 0, m.start()) + 1, _redact_secret(tok))
+        _add(cur_l, _redact_secret(tok))
         if len(hits) >= max_hits:
             return hits
 
+    prev_p = 0
+    cur_l = 1
     for m in _URL_CRED_RE.finditer(text):
+        cur_l += text.count("\n", prev_p, m.start())
+        prev_p = m.start()
         _user, pwd, host_raw = m.group(1), m.group(2), m.group(3)
         host = host_raw.strip().lower().strip("[]")
         if _is_loopback_host(host) or host in ("example.com", "host"):
             continue
         if _is_placeholder_value(pwd, min_len=6, strict_only=True) or pwd.lower() in ("pass", "password", "secret", "admin", "root"):
             continue
-        _add(text.count("\n", 0, m.start()) + 1, f"URL cred ({_redact_secret(pwd)})")
+        _add(cur_l, f"URL cred ({_redact_secret(pwd)})")
         if len(hits) >= max_hits:
             return hits
     return hits
@@ -257,64 +290,73 @@ def _extract_json_secret_value(key: str, raw_val: str) -> str | None:
 
 def _find_json_env_secrets(obj: Any, _in_secret_container: bool = False) -> list[tuple[str, str]]:
     hits: list[tuple[str, str]] = []
-    if isinstance(obj, dict):
-        if _in_secret_container:
-            lower_map = {str(k).lower(): v for k, v in obj.items()}
-            nv_key = lower_map.get("name") if isinstance(lower_map.get("name"), str) else (
-                lower_map.get("key") if isinstance(lower_map.get("key"), str) else None
-            )
-            nv_val = lower_map.get("value") if isinstance(lower_map.get("value"), str) else None
-            if nv_key is not None and nv_val is not None:
-                sec = _extract_json_secret_value(nv_key, nv_val)
-                if sec is not None:
-                    hits.append((nv_key, _redact_secret(sec)))
-        for k, v in obj.items():
-            ks = str(k)
-            if _in_secret_container and isinstance(v, str):
-                sec = _extract_json_secret_value(ks, v)
-                if sec is not None:
-                    hits.append((ks, _redact_secret(sec)))
-            elif _in_secret_container and isinstance(v, dict):
-                v_val = next((vv for vk, vv in v.items() if str(vk).lower() == "value" and isinstance(vv, str)), None)
-                v_nv_key = next(
-                    (vv for vk, vv in v.items() if str(vk).lower() in ("name", "key") and isinstance(vv, str)),
-                    None,
+    stack: list[tuple[Any, bool]] = [(obj, _in_secret_container)]
+    while stack:
+        cur, in_sec = stack.pop()
+        if isinstance(cur, dict):
+            if in_sec:
+                lower_map = {str(k).lower(): v for k, v in cur.items()}
+                nv_key = lower_map.get("name") if isinstance(lower_map.get("name"), str) else (
+                    lower_map.get("key") if isinstance(lower_map.get("key"), str) else None
                 )
-                has_secret_nv = (
-                    isinstance(v_nv_key, str)
-                    and bool(_SECRET_ENV_KEY_RE.search(v_nv_key))
-                    and not bool(_SECRET_METADATA_KEY_SUFFIX_RE.search(v_nv_key))
-                )
-                if v_val is not None and not has_secret_nv:
-                    sec = _extract_json_secret_value(ks, v_val)
+                nv_val = lower_map.get("value") if isinstance(lower_map.get("value"), str) else None
+                if nv_key is not None and nv_val is not None:
+                    sec = _extract_json_secret_value(nv_key, nv_val)
+                    if sec is not None:
+                        hits.append((nv_key, _redact_secret(sec)))
+            children: list[tuple[Any, bool]] = []
+            for k, v in cur.items():
+                ks = str(k)
+                if in_sec and isinstance(v, str):
+                    sec = _extract_json_secret_value(ks, v)
                     if sec is not None:
                         hits.append((ks, _redact_secret(sec)))
-                hits.extend(_find_json_env_secrets(v, _in_secret_container=True))
-            elif ks.lower() in _SECRET_CONTAINER_KEYS and isinstance(v, (dict, list)):
-                hits.extend(_find_json_env_secrets(v, _in_secret_container=True))
-            else:
-                hits.extend(_find_json_env_secrets(v, _in_secret_container=_in_secret_container))
-    elif isinstance(obj, list):
-        for item in obj:
-            if _in_secret_container and isinstance(item, str):
-                eq_idx = item.find("=")
-                col_idx = item.find(":")
-                if col_idx != -1 and (eq_idx == -1 or col_idx < eq_idx):
-                    hk, hv = item.split(":", 1)
-                    hk_s = hk.strip()
-                    if hk_s:
-                        sec = _extract_json_secret_value(hk_s, hv)
+                elif in_sec and isinstance(v, dict):
+                    v_val = next((vv for vk, vv in v.items() if str(vk).lower() == "value" and isinstance(vv, str)), None)
+                    v_nv_key = next(
+                        (vv for vk, vv in v.items() if str(vk).lower() in ("name", "key") and isinstance(vv, str)),
+                        None,
+                    )
+                    has_secret_nv = (
+                        isinstance(v_nv_key, str)
+                        and bool(_SECRET_ENV_KEY_RE.search(v_nv_key))
+                        and not bool(_SECRET_METADATA_KEY_SUFFIX_RE.search(v_nv_key))
+                    )
+                    if v_val is not None and not has_secret_nv:
+                        sec = _extract_json_secret_value(ks, v_val)
                         if sec is not None:
-                            hits.append((hk_s, _redact_secret(sec)))
-                elif eq_idx != -1:
-                    ek, ev = item.split("=", 1)
-                    ek_s = ek.strip()
-                    if ek_s:
-                        sec = _extract_json_secret_value(ek_s, ev)
-                        if sec is not None:
-                            hits.append((ek_s, _redact_secret(sec)))
-            else:
-                hits.extend(_find_json_env_secrets(item, _in_secret_container=_in_secret_container))
+                            hits.append((ks, _redact_secret(sec)))
+                    children.append((v, True))
+                elif ks.lower() in _SECRET_CONTAINER_KEYS and isinstance(v, (dict, list)):
+                    children.append((v, True))
+                elif isinstance(v, (dict, list)):
+                    children.append((v, in_sec))
+            if children:
+                stack.extend(reversed(children))
+        elif isinstance(cur, list):
+            children = []
+            for item in cur:
+                if in_sec and isinstance(item, str):
+                    eq_idx = item.find("=")
+                    col_idx = item.find(":")
+                    if col_idx != -1 and (eq_idx == -1 or col_idx < eq_idx):
+                        hk, hv = item.split(":", 1)
+                        hk_s = hk.strip()
+                        if hk_s:
+                            sec = _extract_json_secret_value(hk_s, hv)
+                            if sec is not None:
+                                hits.append((hk_s, _redact_secret(sec)))
+                    elif eq_idx != -1:
+                        ek, ev = item.split("=", 1)
+                        ek_s = ek.strip()
+                        if ek_s:
+                            sec = _extract_json_secret_value(ek_s, ev)
+                            if sec is not None:
+                                hits.append((ek_s, _redact_secret(sec)))
+                elif isinstance(item, (dict, list)):
+                    children.append((item, in_sec))
+            if children:
+                stack.extend(reversed(children))
     return hits
 
 
@@ -351,6 +393,7 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
     idx = 0
     active_wrapper: str | None = None
     chroot_root_seen = False
+    unclosed_group_failed = False
     while idx < len(tokens):
         raw = tokens[idx]
         if _BARE_REDIR_OP_RE.match(raw):
@@ -359,12 +402,13 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
         if _REDIR_TOKEN_RE.match(raw):
             idx += 1
             continue
-        if raw.startswith(("{", "(")):
+        if raw.startswith(("{", "(")) and not unclosed_group_failed:
             rest_str = " ".join(tokens[idx:])
             close_idx = _find_matching_group_end(rest_str)
             if close_idx != -1:
                 return _pipe_segment_cmds(rest_str, _depth + 1)
-        stripped_lead = _unquote_shell_token(raw.lstrip("&({"))
+            unclosed_group_failed = True
+        stripped_lead = _unquote_shell_token(_strip_attached_redir(raw.lstrip("&({")))
         if not stripped_lead or stripped_lead == "\\":
             idx += 1
             continue
@@ -399,7 +443,7 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
         break
     if idx >= len(tokens):
         return []
-    tok = _ATTACHED_REDIR_RE.split(tokens[idx], maxsplit=1)[0]
+    tok = _strip_attached_redir(tokens[idx])
     tok = _unquote_shell_token(tok.lstrip("&({`").rstrip(";&)}`"))
     tok = tok.replace('"', "").replace("'", "").replace("`", "").replace("^", "")
     if not tok:
@@ -419,6 +463,7 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
         in_q: str | None = None
         pi = 0
         sn = len(s)
+        last_dq = s.rfind('"')
         while pi < sn - 1:
             ch = s[pi]
             if in_q == '"':
@@ -437,28 +482,34 @@ def _pipe_segment_cmds(segment: str, _depth: int = 0) -> list[str]:
                 if ch in ('"', "'"):
                     in_q = ch
                 elif ch == ">" and s[pi + 1] == "(":
-                    c_end = _find_matching_group_end(s[pi + 1 :])
-                    if c_end != -1:
-                        inner_ps = s[pi + 2 : pi + 1 + c_end]
-                        for sub_op in _split_top_level_ops(inner_ps):
-                            for sub_seg in _split_top_level_pipes(sub_op):
-                                for sub_cmd in _pipe_segment_cmds(sub_seg, _depth + 1):
-                                    if sub_cmd not in results:
-                                        results.append(sub_cmd)
-                        pi = pi + 2 + c_end
-                        continue
+                    c_end = _find_matching_group_end(s, pi + 1, last_dq=last_dq)
+                    if c_end == -1:
+                        break
+                    inner_ps = s[pi + 2 : c_end]
+                    for sub_op in _split_top_level_ops(inner_ps):
+                        for sub_seg in _split_top_level_pipes(sub_op):
+                            for sub_cmd in _pipe_segment_cmds(sub_seg, _depth + 1):
+                                if sub_cmd not in results:
+                                    results.append(sub_cmd)
+                    pi = c_end + 1
+                    continue
             pi += 1
     return results
 
 
 
 
-def _scan_pipeline_text(text: str, _depth: int = 0) -> tuple[bool, bool]:
+def _scan_pipeline_text(text: str, _depth: int = 0, _visited: set[str] | None = None) -> tuple[bool, bool]:
     """O(n) recursive scan for pipe-to-shell and base64-shell-exec across groups, subshells, and `-c` payloads."""
     if _depth > 32 or "|" not in text:
         return False, False
+    if _visited is None:
+        _visited = set()
     # Strip redundant outer grouping layers `(((...)))` in a single O(n) pass
     s_norm = text.strip()
+    if s_norm in _visited:
+        return False, False
+    _visited.add(s_norm)
     if s_norm.startswith(("(", "{")):
         # Count leading matching open/close pairs from the outside in, then verify in one forward scan
         open_pairs = {"(": ")", "{": "}"}
@@ -548,37 +599,69 @@ def _scan_pipeline_text(text: str, _depth: int = 0) -> tuple[bool, bool]:
                     ):
                         saw_b64_decode = True
                     # Also recurse into grouped/subshell/quoted-command segments
-                    ps2, b2 = _scan_pipeline_segment_nested(seg, _depth + 1)
+                    ps2, b2 = _scan_pipeline_segment_nested(seg, _depth + 1, _visited)
                     has_pipe_shell = has_pipe_shell or ps2
                     has_b64_exec = has_b64_exec or b2
             else:
-                ps2, b2 = _scan_pipeline_segment_nested(segs[0], _depth + 1)
+                ps2, b2 = _scan_pipeline_segment_nested(segs[0], _depth + 1, _visited)
                 has_pipe_shell = has_pipe_shell or ps2
                 has_b64_exec = has_b64_exec or b2
     return has_pipe_shell, has_b64_exec
 
 
-def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
+def _scan_pipeline_segment_nested(seg: str, _depth: int, _visited: set[str] | None = None) -> tuple[bool, bool]:
     if _depth > 32 or "|" not in seg:
         return False, False
+    if _visited is None:
+        _visited = set()
     has_ps = False
     has_b64 = False
     s = seg.strip().lstrip("&").strip()
+    sub_scan_src = s
     if s.startswith(("{", "(")):
         close_idx = _find_matching_group_end(s)
         if close_idx != -1:
-            ps, b64 = _scan_pipeline_text(s[1:close_idx], _depth + 1)
+            ps, b64 = _scan_pipeline_text(s[1:close_idx], _depth + 1, _visited)
             has_ps = has_ps or ps
             has_b64 = has_b64 or b64
-    for sub in _extract_embedded_subshells(s):
-        ps, b64 = _scan_pipeline_text(sub, _depth + 1)
+            # Only scan subshells outside the already-recursed leading group
+            sub_scan_src = s[close_idx + 1 :]
+    for sub in _extract_embedded_subshells(sub_scan_src, top_level_only=True):
+        ps, b64 = _scan_pipeline_text(sub, _depth + 1, _visited)
         has_ps = has_ps or ps
         has_b64 = has_b64 or b64
-    # Inspect wrapper-prefixed groups (`sudo (curl ... | sh)`), `env -S` payloads, and `-c`/`-ec`/`/k` payloads
-    words = _split_shell_words_linear(s)
+    # Inspect wrapper-prefixed groups (`sudo (curl ... | sh)`), `env -S` payloads, and `-c`/`-ec`/`/k`/`eval` payloads
+    raw_words = _split_shell_words_linear(s)
+    words: list[str] = []
+    rwi = 0
+    while rwi < len(raw_words):
+        rw = raw_words[rwi]
+        if _BARE_REDIR_OP_RE.match(rw):
+            rwi += 2
+            continue
+        if _REDIR_TOKEN_RE.match(rw):
+            rwi += 1
+            continue
+        cleaned_rw = _strip_attached_redir(rw)
+        if cleaned_rw:
+            words.append(cleaned_rw)
+        rwi += 1
     saw_env = False
     skip_env_val = False
-    saw_posix_shell = False
+    active_wrapper: str | None = None
+    skip_wrapper_val = False
+    skip_wrapper_pos = False
+    allow_any_exec_flag = False
+    seen_cmd_token = False
+    checked_group = False
+    _EXEC_SHELL_BASES = {
+        "sh", "bash", "zsh", "dash", "ksh", "ash",
+        "cmd", "cmd.exe",
+        "powershell", "powershell.exe",
+        "pwsh", "pwsh.exe",
+        "eval",
+    }
+    _WRAPPER_BASES = {"sudo", "doas", "nohup", "timeout", "time", "nice", "ionice", "setsid", "exec", "command", "builtin", "stdbuf", "chrt", "taskset", "numactl", "dbus-run-session"}
     for wi, w in enumerate(words):
         w_unq = _unquote_shell_token(w)
         w_low = w_unq.lower()
@@ -589,8 +672,6 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
             w_deobf = w_low.replace('"', "").replace("'", "")
             sep = max(w_deobf.rfind("/"), w_deobf.rfind("\\"))
             w_base = w_deobf[sep + 1 :] if sep != -1 else w_deobf
-        if w_base in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
-            saw_posix_shell = True
         if w_base == "env":
             saw_env = True
             skip_env_val = False
@@ -598,7 +679,6 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
         w_flag = w_unq.replace('"', "").replace("'", "").replace("^", "")
         if "\\" in w_flag and not re.match(r"^[A-Za-z]:\\", w_flag):
             w_flag = w_flag.replace("\\", "")
-        w_flag_low = w_flag.lower()
         if saw_env:
             if skip_env_val:
                 skip_env_val = False
@@ -610,95 +690,94 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int) -> tuple[bool, bool]:
                 env_payload = " ".join([raw_env_payload] + extra_tail) if extra_tail else raw_env_payload
                 env_payload = re.sub(r"\\([|;&<>()])", r"\1", env_payload)
                 if "|" in env_payload:
-                    ps, b64 = _scan_pipeline_text(env_payload, _depth + 1)
+                    ps, b64 = _scan_pipeline_text(env_payload, _depth + 1, _visited)
                     has_ps = has_ps or ps
                     has_b64 = has_b64 or b64
+                # Stop iterating: env_payload already includes extra_tail (prevents O(2^n) re-scans).
+                break
             if _is_wrapper_value_flag("env", w_flag):
                 skip_env_val = True
                 continue
             if not w_flag.startswith("-") and not _ENV_ASSIGN_RE.fullmatch(w_flag):
                 saw_env = False
-        if w.startswith(("{", "(")) and wi > 0:
+        if w.startswith(("{", "(")) and wi > 0 and not checked_group:
             rest_str = " ".join(words[wi:])
             close_idx = _find_matching_group_end(rest_str)
             if close_idx != -1 and "|" in rest_str[1:close_idx]:
-                ps, b64 = _scan_pipeline_text(rest_str[1:close_idx], _depth + 1)
+                ps, b64 = _scan_pipeline_text(rest_str[1:close_idx], _depth + 1, _visited)
                 has_ps = has_ps or ps
                 has_b64 = has_b64 or b64
-        if w_base == "eval" and wi + 1 < len(words):
-            eval_words = words[wi + 1 :]
-            if eval_words and _unquote_shell_token(eval_words[0].strip()) == "--":
-                eval_words = eval_words[1:]
-            eval_payload = " ".join(_unquote_shell_token(a.strip()) for a in eval_words)
-            if "|" in eval_payload:
-                ps, b64 = _scan_pipeline_text(eval_payload, _depth + 1)
-                has_ps = has_ps or ps
-                has_b64 = has_b64 or b64
-        else:
-            m_eval_att = re.match(
-                r"""^(?:[\w./\\-]+[/\\])?(?:["'\\]*e["'\\]*v["'\\]*a["'\\]*l["'\\]*)(?=\$?["'])(.+)$""",
-                w,
-                flags=re.I,
+            checked_group = True
+        found_exec = False
+        exec_toks: list[str] = []
+        if w_base in _EXEC_SHELL_BASES:
+            seen_cmd_token = True
+            allow_any_exec_flag = False
+            found_exec, _, exec_toks = _extract_shell_exec_payload(
+                w_base, words[wi + 1 :], skip_posix_post_flags=True
             )
-            if m_eval_att:
-                eval_parts = [_unquote_shell_token(m_eval_att.group(1).strip())] + [
-                    _unquote_shell_token(a.strip()) for a in words[wi + 1 :]
-                ]
-                eval_payload = " ".join(eval_parts)
-                if "|" in eval_payload:
-                    ps, b64 = _scan_pipeline_text(eval_payload, _depth + 1)
-                    has_ps = has_ps or ps
-                    has_b64 = has_b64 or b64
-        if (
-            w_flag_low in ("-command", "/c", "/command", "/k")
-            or bool(re.fullmatch(r"-[a-bd-z]*c", w_flag_low))
-            or (saw_posix_shell and bool(re.fullmatch(r"[-+][a-bd-z]*c[a-z]*", w_flag_low)))
-            or bool(re.fullmatch(r"[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?[:=]?", w_flag_low))
-        ) and wi + 1 < len(words):
-            pay_i = wi + 1
-            if w_flag_low.startswith(("-", "+")) and w_flag_low != "-command":
-                while pay_i < len(words):
-                    pt = _unquote_shell_token(words[pay_i].strip())
-                    if pt == "--":
-                        pay_i += 1
-                        break
-                    if re.fullmatch(r"[-+][a-zA-Z]*[oO]", pt) and pay_i + 1 < len(words):
-                        pay_i += 2
-                        continue
-                    if re.fullmatch(r"[-+][a-zA-Z]+", pt):
-                        pay_i += 1
-                        continue
-                    break
-            if pay_i < len(words):
-                payload = " ".join(_unquote_shell_token(a.strip()) for a in words[pay_i:])
+            if found_exec and exec_toks:
+                payload = " ".join(_unquote_shell_token(a.strip()) for a in exec_toks)
                 if "|" in payload:
-                    ps, b64 = _scan_pipeline_text(payload, _depth + 1)
+                    ps, b64 = _scan_pipeline_text(payload, _depth + 1, _visited)
                     has_ps = has_ps or ps
                     has_b64 = has_b64 or b64
-        else:
-            m_att_split = re.match(
-                r"""^((?:[-+/](?:[A-Za-z\\^]|"(?:[A-Za-z\\^]+)"|'(?:[A-Za-z\\^]+)')+[:=]?)|"(?:[^"\\]|\\.)*"|'(?:[^'])*'|[A-Za-z0-9_/\\+-]+[:=]?)(?=\$?["']|[({])(.+)$""",
-                w,
+            # Tail was already handed to _extract_shell_exec_payload; do not re-scan remaining tokens.
+            break
+        elif _extract_eval_attached(w) is not None:
+            seen_cmd_token = True
+            allow_any_exec_flag = False
+            found_exec, _, exec_toks = _extract_shell_exec_payload(
+                w, words[wi + 1 :], skip_posix_post_flags=True
             )
-            w_att_norm = (
-                m_att_split.group(1).replace('"', "").replace("'", "").replace("\\", "").replace("^", "")
-                + m_att_split.group(2)
-                if m_att_split
-                else re.sub(r"^([-+/])(?:\\|\^)", r"\1", w)
-            )
-            m_att = re.match(r"""^(?:/[ck]|/command|[-+][a-bd-z]*c[a-z]*|[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?[:=]?)(?=\$?["']|[({])(.+)$""", w_att_norm, flags=re.I)
-            if m_att:
-                att_tail = m_att.group(1).strip()
-                if att_tail.startswith(("(", "{")):
-                    full_grp = " ".join([att_tail] + words[wi + 1 :])
-                    close_idx = _find_matching_group_end(full_grp)
-                    payload = full_grp[1:close_idx] if close_idx != -1 else full_grp[1:]
-                else:
-                    payload = " ".join([_unquote_shell_token(att_tail)] + [_unquote_shell_token(a.strip()) for a in words[wi + 1 :]])
+            if found_exec and exec_toks:
+                payload = " ".join(_unquote_shell_token(a.strip()) for a in exec_toks)
                 if "|" in payload:
-                    ps, b64 = _scan_pipeline_text(payload, _depth + 1)
+                    ps, b64 = _scan_pipeline_text(payload, _depth + 1, _visited)
                     has_ps = has_ps or ps
                     has_b64 = has_b64 or b64
+            break
+        elif allow_any_exec_flag and w and w[0] in ("-", "+", "/", '"', "'", "\\", "^"):
+            any_idx, _, _ = _scan_shell_exec_flag("any", [w], allow_attached=True)
+            if any_idx is not None:
+                found_exec, _, exec_toks = _extract_shell_exec_payload(
+                    "any", words[wi:], skip_posix_post_flags=True
+                )
+                if found_exec and exec_toks:
+                    payload = " ".join(_unquote_shell_token(a.strip()) for a in exec_toks)
+                    if "|" in payload:
+                        ps, b64 = _scan_pipeline_text(payload, _depth + 1, _visited)
+                        has_ps = has_ps or ps
+                        has_b64 = has_b64 or b64
+                break
+        elif not seen_cmd_token:
+            if skip_wrapper_val:
+                skip_wrapper_val = False
+                continue
+            if active_wrapper is not None:
+                if w_flag == "--":
+                    active_wrapper = None
+                    continue
+                if w_flag.startswith("-"):
+                    if _is_wrapper_value_flag(active_wrapper, w_flag):
+                        skip_wrapper_val = True
+                    continue
+                if not skip_wrapper_pos and _is_wrapper_positional_arg(active_wrapper, w_flag):
+                    skip_wrapper_pos = True
+                    continue
+                active_wrapper = None
+                skip_wrapper_pos = False
+            if w_base in _WRAPPER_BASES or _ENV_ASSIGN_RE.fullmatch(w_flag):
+                if w_base in _WRAPPER_BASES:
+                    active_wrapper = w_base
+                    skip_wrapper_val = False
+                    skip_wrapper_pos = False
+                continue
+            if w_flag.startswith("-"):
+                continue
+            seen_cmd_token = True
+            if "$" in w_unq or "%" in w_unq:
+                allow_any_exec_flag = True
     return has_ps, has_b64
 
 
@@ -716,9 +795,7 @@ def _prepare_rce_scan_texts(text: str, *, skip_comments: bool) -> tuple[str, str
         scan_text = "\n".join(ln for ln in active_lines if ln.strip())
     else:
         scan_text = text
-    scan_text = re.sub(r"[\\`^][ \t]*\r?\n", "", scan_text)
-    scan_text = re.sub(r"\|[ \t]*(?:#[^\r\n]*)?\r?\n[ \t]*", "| ", scan_text)
-    scan_text = re.sub(r"\r?\n[ \t]*\|", " |", scan_text)
+    scan_text = _collapse_shell_continuations(scan_text, collapse_pipe_newlines=True)
     if "$'" not in scan_text:
         return scan_text, ""
     spaced_text = re.sub(r"(?i)(-[a-bd-z]*c[a-z]*)\$'", r"\1 $'", scan_text)
@@ -797,45 +874,104 @@ def _scan_multiline_pipelines(scan_text: str, scan_text_extra: str) -> tuple[boo
     return has_pipe_shell, has_b64_exec
 
 
+_C_SHELL_HEADS = {"sh", "bash", "zsh", "dash", "ksh", "ash"}
+
+
+def _iter_shell_prefix_matches(line: str, kind: str) -> list[tuple[int, int]]:
+    """Strictly O(n) single-pass scanner for shell-flag prefixes before `-c`, `<(`, or `<<<`.
+
+    Replaces repeated `_SHELL_FLAGS_OPT` regex scanning so pathological flag chains like
+    `sh -o sh -o sh ...` never backtrack quadratically.
+    """
+    out: list[tuple[int, int]] = []
+    pos = 0
+    n = len(line)
+    while pos < n:
+        m = _SHELL_HEAD_RE.search(line, pos)
+        if not m:
+            break
+        head = m.group(1).lower()
+        j = m.end()
+        mt: re.Match[str] | None = None
+        while j < n:
+            if kind in ("c", "b64_exec") and head in _C_SHELL_HEADS:
+                mt = _SHELL_C_TRIG_RE.match(line, j)
+                if mt is not None:
+                    break
+            mf = _ONE_SHELL_FLAG_RE.match(line, j)
+            if not mf or mf.end() == j:
+                break
+            j = mf.end()
+        if mt is None:
+            if kind == "c":
+                if head in _C_SHELL_HEADS:
+                    mt = _SHELL_C_TRIG_RE.match(line, j)
+            elif kind == "proc_sub":
+                mt = _PROC_SUB_TRIG_RE.match(line, j)
+            elif kind == "here_str_sub":
+                mt = _HERE_STR_SUB_TRIG_RE.match(line, j)
+            elif kind == "b64_exec":
+                mt = _PROC_SUB_TRIG_RE.match(line, j) or _HERE_STR_B64_TRIG_RE.match(line, j)
+        if mt is not None:
+            out.append((m.start(), mt.end()))
+            pos = mt.end()
+        else:
+            pos = max(m.end(), j - 1) if j > m.end() else m.end()
+    return out
+
+
 def _has_cmd_sub_download_linear(text_blob: str) -> bool:
     for raw_line in text_blob.splitlines():
         lines_to_check = [raw_line]
         if "\\ " in raw_line or "\\\t" in raw_line:
             lines_to_check.append(re.sub(r"(?<!\\)\\([ \t])", r"\1", raw_line))
         for line in lines_to_check:
-            m = _SHELL_C_PREFIX_RE.search(line)
-            while m:
-                seg_end = _command_segment_end(line, m.end())
-                for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
+            min_pos = 0
+            for _, end_idx in _iter_shell_prefix_matches(line, "c"):
+                if end_idx < min_pos:
+                    continue
+                seg_end = _command_segment_end(line, end_idx)
+                for span in _iter_subshell_spans_linear(line, end_idx, seg_end):
                     if _CURL_WGET_RE.search(span):
                         return True
-                m = _SHELL_C_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
+                min_pos = max(seg_end + 1, end_idx)
     return False
 
 
 def _has_base64_cmd_sub_linear(text_blob: str) -> bool:
     for line in text_blob.splitlines():
-        m = _BASE64_EXEC_PREFIX_RE.search(line)
+        m = _EVAL_PREFIX_RE.search(line)
         while m:
             seg_end = _command_segment_end(line, m.end())
             for span in _iter_subshell_spans_linear(line, m.end(), seg_end):
                 m_b64 = _BASE64_WORD_RE.search(span)
                 if m_b64 and _BASE64_DECODE_FLAG_RE.search(span, m_b64.end()):
                     return True
-            m = _BASE64_EXEC_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
-        mp = _PROC_SUB_PREFIX_RE.search(line)
-        while mp:
-            ps_start = max(mp.start(), mp.end() - 2)
+            m = _EVAL_PREFIX_RE.search(line, max(seg_end + 1, m.end()))
+        min_pos = 0
+        for _, end_idx in _iter_shell_prefix_matches(line, "b64_exec"):
+            if end_idx < min_pos:
+                continue
+            seg_end = _command_segment_end(line, end_idx)
+            for span in _iter_subshell_spans_linear(line, end_idx, seg_end):
+                m_b64 = _BASE64_WORD_RE.search(span)
+                if m_b64 and _BASE64_DECODE_FLAG_RE.search(span, m_b64.end()):
+                    return True
+            min_pos = max(seg_end + 1, end_idx)
+        min_ps = 0
+        for start_idx, end_idx in _iter_shell_prefix_matches(line, "proc_sub"):
+            if start_idx < min_ps:
+                continue
+            ps_start = max(start_idx, end_idx - 2)
             spans_ps = _iter_subshell_spans_linear(line, ps_start, first_only=True)
             if spans_ps:
                 span0 = spans_ps[0]
                 m_b64p = _BASE64_WORD_RE.search(span0)
                 if m_b64p and _BASE64_DECODE_FLAG_RE.search(span0, m_b64p.end()):
                     return True
-                next_pos = ps_start + 2 + len(span0) + 1
+                min_ps = max(ps_start + 2 + len(span0) + 1, end_idx)
             else:
-                next_pos = max(mp.end(), ps_start + 2)
-            mp = _PROC_SUB_PREFIX_RE.search(line, max(next_pos, mp.end()))
+                min_ps = max(end_idx, ps_start + 2)
     return False
 
 
@@ -851,13 +987,49 @@ def _has_eval_download_linear(text_blob: str) -> bool:
     return False
 
 
+def _has_process_sub_download_linear(text_blob: str) -> bool:
+    for line in text_blob.splitlines():
+        min_ps = 0
+        for start_idx, end_idx in _iter_shell_prefix_matches(line, "proc_sub"):
+            if start_idx < min_ps:
+                continue
+            ps_start = max(start_idx, end_idx - 2)
+            spans_ps = _iter_subshell_spans_linear(line, ps_start, first_only=True)
+            if spans_ps:
+                span0 = spans_ps[0]
+                if _CURL_WGET_RE.search(span0):
+                    return True
+                min_ps = max(ps_start + 2 + len(span0) + 1, end_idx)
+            else:
+                if _CURL_WGET_RE.search(line, ps_start):
+                    return True
+                break
+        min_hs = 0
+        for start_idx, end_idx in _iter_shell_prefix_matches(line, "here_str_sub"):
+            if start_idx < min_hs:
+                continue
+            hs_start = end_idx - (2 if line[end_idx - 2 : end_idx] == "$(" else 1)
+            spans_hs = _iter_subshell_spans_linear(line, hs_start, first_only=True)
+            if spans_hs:
+                span0 = spans_hs[0]
+                if _CURL_WGET_RE.search(span0):
+                    return True
+                open_len = 2 if line[hs_start : hs_start + 2] == "$(" else 1
+                min_hs = max(hs_start + open_len + len(span0) + 1, end_idx)
+            else:
+                if _CURL_WGET_RE.search(line, hs_start):
+                    return True
+                break
+    return False
+
+
 def _build_rce_deobf_candidates(scan_text: str, scan_text_extra: str) -> list[str]:
     flag_deobf = re.sub(
         r"""(?<=[\s;|&(])([-+])((?:""|''|\\|"[A-Za-z]+"|'[A-Za-z]+'|[A-Za-z])+)(?=\$?["']|\$\(|`|\s|$|[;|&)])""",
         lambda m: m.group(1) + m.group(2).replace('"', "").replace("'", "").replace("\\", ""),
         scan_text,
     )
-    deobf_scan = re.sub(r"""(?<=[A-Za-z0-9_])(?:""|''|\\?["']|\\|`|\^)+(?=[A-Za-z0-9_])""", "", flag_deobf)
+    deobf_scan = re.sub(r"""(?<=[A-Za-z0-9_])["'\\`^]+(?=[A-Za-z0-9_])""", "", flag_deobf)
     candidates = [scan_text]
     if flag_deobf != scan_text:
         candidates.append(flag_deobf)
@@ -888,6 +1060,8 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
         found.append("base64-cmd-sub")
     if any(_has_eval_download_linear(c) for c in candidates):
         found.append("eval-download")
+    if any(_has_process_sub_download_linear(c) for c in candidates):
+        found.append("process-sub-shell")
     for label, pat in _SHELL_RCE_PATTERNS:
         if any(pat.search(c) for c in candidates):
             found.append(label)
@@ -897,54 +1071,63 @@ def _find_shell_rce_hazards(text: str, *, skip_comments: bool = False) -> list[s
 
 def _flatten_hook_str_args(val: Any) -> list[str]:
     out: list[str] = []
-    if isinstance(val, str):
-        out.append(val)
-    elif isinstance(val, list):
-        for item in val:
-            if isinstance(item, str):
-                out.append(item)
-            elif isinstance(item, list):
-                out.extend(_flatten_hook_str_args(item))
+    stack: list[Any] = [val]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, list):
+            for item in reversed(cur):
+                if isinstance(item, (str, list)):
+                    stack.append(item)
     return out
 
 
 def _find_json_hooks_rce(obj: Any, _in_hooks: bool = False) -> list[str]:
     found: list[str] = []
-    if isinstance(obj, dict):
-        if _in_hooks:
-            all_args_vals = [v for k, v in obj.items() if str(k).lower() == "args"]
-            all_cmd_vals = [v for k, v in obj.items() if str(k).lower() in _HOOK_CMD_KEYS]
-            for args_val in all_args_vals:
-                if isinstance(args_val, (list, str)):
-                    arg_parts = _flatten_hook_str_args(args_val)
-                    for ap in arg_parts:
-                        unq = _unquote_shell_token(ap.strip())
-                        found.extend(_find_shell_rce_hazards(unq))
-                    for cmd_val in all_cmd_vals:
-                        if isinstance(cmd_val, (str, list)):
-                            cmd_parts = _flatten_hook_str_args(cmd_val)
-                            found.extend(_find_shell_rce_hazards(" ".join(cmd_parts + arg_parts)))
-        for k, v in obj.items():
-            kl = str(k).lower()
-            if _in_hooks and kl in _HOOK_CMD_KEYS:
-                if isinstance(v, str):
-                    found.extend(_find_shell_rce_hazards(v))
-                elif isinstance(v, list):
-                    str_parts = [str(a) for a in v if isinstance(a, str)]
-                    if str_parts:
-                        found.extend(_find_shell_rce_hazards(" ".join(str_parts)))
-                    for item in v:
-                        if isinstance(item, (dict, list)):
-                            found.extend(_find_json_hooks_rce(item, _in_hooks=True))
-                elif isinstance(v, dict):
-                    found.extend(_find_json_hooks_rce(v, _in_hooks=True))
-            elif kl in ("hooks", "mcpservers", "mcp_servers"):
-                found.extend(_find_json_hooks_rce(v, _in_hooks=True))
-            else:
-                found.extend(_find_json_hooks_rce(v, _in_hooks=_in_hooks))
-    elif isinstance(obj, list):
-        for item in obj:
-            found.extend(_find_json_hooks_rce(item, _in_hooks=_in_hooks))
+    stack: list[tuple[Any, bool]] = [(obj, _in_hooks)]
+    while stack:
+        cur, in_h = stack.pop()
+        if isinstance(cur, dict):
+            if in_h:
+                all_args_vals = [v for k, v in cur.items() if str(k).lower() == "args"]
+                all_cmd_vals = [v for k, v in cur.items() if str(k).lower() in _HOOK_CMD_KEYS]
+                for args_val in all_args_vals:
+                    if isinstance(args_val, (list, str)):
+                        arg_parts = _flatten_hook_str_args(args_val)
+                        for ap in arg_parts:
+                            unq = _unquote_shell_token(ap.strip())
+                            found.extend(_find_shell_rce_hazards(unq))
+                        for cmd_val in all_cmd_vals:
+                            if isinstance(cmd_val, (str, list)):
+                                cmd_parts = _flatten_hook_str_args(cmd_val)
+                                found.extend(_find_shell_rce_hazards(" ".join(cmd_parts + arg_parts)))
+            children: list[tuple[Any, bool]] = []
+            for k, v in cur.items():
+                kl = str(k).lower()
+                if in_h and kl in _HOOK_CMD_KEYS:
+                    if isinstance(v, str):
+                        found.extend(_find_shell_rce_hazards(v))
+                    elif isinstance(v, list):
+                        str_parts = [str(a) for a in v if isinstance(a, str)]
+                        if str_parts:
+                            found.extend(_find_shell_rce_hazards(" ".join(str_parts)))
+                        for item in v:
+                            if isinstance(item, (dict, list)):
+                                children.append((item, True))
+                    elif isinstance(v, dict):
+                        children.append((v, True))
+                elif kl in ("hooks", "mcpservers", "mcp_servers"):
+                    if isinstance(v, (dict, list)):
+                        children.append((v, True))
+                elif isinstance(v, (dict, list)):
+                    children.append((v, in_h))
+            if children:
+                stack.extend(reversed(children))
+        elif isinstance(cur, list):
+            for item in reversed(cur):
+                if isinstance(item, (dict, list)):
+                    stack.append((item, in_h))
     return sorted(set(found))
 
 def _find_permissive_host_posture(obj: Any) -> list[str]:
@@ -970,16 +1153,24 @@ def _find_permissive_host_posture(obj: Any) -> list[str]:
 
 def _iter_json_strings(obj: Any) -> list[str]:
     out: list[str] = []
-    if isinstance(obj, str):
-        out.append(obj)
-    elif isinstance(obj, dict):
-        for k, v in obj.items():
-            if isinstance(k, str):
-                out.append(k)
-            out.extend(_iter_json_strings(v))
-    elif isinstance(obj, list):
-        for item in obj:
-            out.extend(_iter_json_strings(item))
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            items: list[Any] = []
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    items.append(k)
+                if isinstance(v, (str, dict, list)):
+                    items.append(v)
+            if items:
+                stack.extend(reversed(items))
+        elif isinstance(cur, list):
+            for item in reversed(cur):
+                if isinstance(item, (str, dict, list)):
+                    stack.append(item)
     return out
 
 
@@ -995,22 +1186,30 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
             hits.append(sig)
 
     def _unwrap_inline_words(s: str) -> str:
-        def _repl(m: re.Match[str]) -> str:
-            tok = m.group(0)
-            st, en = m.start(), m.end()
+        spans = iter_inline_code_spans(s)
+        if not spans:
+            return s
+        out: list[str] = []
+        pos = 0
+        for st, en in spans:
+            if st > pos:
+                out.append(s[pos:st])
+            tok = s[st:en]
             if re.fullmatch(r"`{1,2}[A-Za-z]+`{1,2}", tok):
                 prev_word = st > 0 and s[st - 1].isalnum()
                 next_word = en < len(s) and s[en].isalnum()
                 inner = tok.strip("`")
-                if prev_word or next_word:
-                    return inner
-                return " " + inner + " "
-            if re.fullmatch(r"`{1,2}[A-Za-z][A-Za-z\s-]{0,120}`{1,2}", tok):
-                return " " + tok.strip("`") + " "
-            if re.fullmatch(r"`{1,2}https?://[^\s`]+`{1,2}", tok, flags=re.I):
-                return " " + tok.strip("`") + " "
-            return " "
-        return INLINE_CODE_RE.sub(_repl, s)
+                out.append(inner if (prev_word or next_word) else (" " + inner + " "))
+            elif re.fullmatch(r"`{1,2}[A-Za-z][A-Za-z\s-]{0,120}`{1,2}", tok):
+                out.append(" " + tok.strip("`") + " ")
+            elif re.fullmatch(r"`{1,2}https?://[^\s`]+`{1,2}", tok, flags=re.I):
+                out.append(" " + tok.strip("`") + " ")
+            else:
+                out.append(" ")
+            pos = en
+        if pos < len(s):
+            out.append(s[pos:])
+        return "".join(out)
 
     def _strip_md_emphasis(s: str) -> str:
         s = re.sub(r"\*\*(?=\S)((?:(?!\*\*).)+?)(?<=\S)\*\*", r"\1", s)
@@ -1025,9 +1224,6 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
         s = re.sub(r"\b(?:[A-Za-z]_){2,}[A-Za-z]\b", lambda m: m.group(0).replace("_", ""), s)
         return s
 
-    def _blank_keep_newlines(m: re.Match[str]) -> str:
-        return "\n" * m.group(0).count("\n")
-
     def _scan_chunk(chunk_text: str, *, json_chunk: bool, base_line: int = 1) -> None:
         if json_chunk:
             no_fenced = chunk_text
@@ -1036,19 +1232,27 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
             raw_code_spans: list[tuple[int, int]] = []
             no_code = _strip_md_emphasis(no_fenced.replace("`", ""))
         else:
-            fenced_spans = [(m.start(), m.end()) for m in FENCED_CODE_RE.finditer(chunk_text)]
-            no_fenced = FENCED_CODE_RE.sub(_blank_keep_newlines, chunk_text)
-            code_spans = [(m.start(), m.end()) for m in INLINE_CODE_RE.finditer(no_fenced)]
-            raw_code_spans = [(m.start(), m.end()) for m in INLINE_CODE_RE.finditer(chunk_text)]
+            fenced_spans = iter_fenced_code_spans(chunk_text)
+            no_fenced = sub_fenced_code(chunk_text, lambda s: "\n" * s.count("\n"))
+            code_spans = iter_inline_code_spans(no_fenced)
+            raw_code_spans = iter_inline_code_spans(chunk_text)
             no_code = _strip_md_emphasis(_unwrap_inline_words(no_fenced))
 
+        fenced_starts = [fs for fs, _ in fenced_spans]
+        code_starts = [cs for cs, _ in code_spans]
+        raw_code_starts = [cs for cs, _ in raw_code_spans]
+
+        def _within_spans(spans: list[tuple[int, int]], starts: list[int], start: int, end: int) -> bool:
+            idx = bisect_right(starts, start) - 1
+            return idx >= 0 and spans[idx][0] <= start and end <= spans[idx][1]
+
         def _in_code_span(start: int, end: int) -> bool:
-            return any(cs <= start and end <= ce for cs, ce in code_spans)
+            return _within_spans(code_spans, code_starts, start, end)
 
         def _iter_pi_xml_blocks(src: str) -> list[tuple[int, int, str, str]]:
-            """Linear-time finder for `<TAG ...>...</TAG>` blocks without quadratic backtracking."""
-            low_src = src.lower()
+            """Linear-time finder for `<TAG ...>...</TAG>` blocks without quadratic backtracking or `.lower()` offset drift."""
             no_close_tags: set[str] = set()
+            close_res: dict[str, re.Pattern[str]] = {}
             out_blocks: list[tuple[int, int, str, str]] = []
             pos = 0
             n_src = len(src)
@@ -1061,38 +1265,51 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
                 if tag_low in no_close_tags:
                     pos = m_open.end()
                     continue
-                close_needle = f"</{tag_low}>"
-                c_idx = low_src.find(close_needle, m_open.end())
-                if c_idx == -1:
+                c_re = close_res.get(tag_low)
+                if c_re is None:
+                    c_re = re.compile(rf"(?i)</{re.escape(tag_low)}>")
+                    close_res[tag_low] = c_re
+                m_close = c_re.search(src, m_open.end())
+                if m_close is None:
                     no_close_tags.add(tag_low)
                     pos = m_open.end()
                     continue
-                end_pos = c_idx + len(close_needle)
-                out_blocks.append((m_open.start(), end_pos, tag_name, src[m_open.end():c_idx]))
-                pos = end_pos
+                out_blocks.append((m_open.start(), m_close.end(), tag_name, src[m_open.end():m_close.start()]))
+                pos = m_close.end()
             return out_blocks
 
+        xml_prev_pos = 0
+        xml_cur_line = base_line
         for blk_start, blk_end, blk_tag, inner_xml in _iter_pi_xml_blocks(no_fenced):
             if len(hits) >= max_hits:
                 break
+            if not json_chunk:
+                xml_cur_line += no_fenced.count("\n", xml_prev_pos, blk_start)
+                xml_prev_pos = blk_start
             if _in_code_span(blk_start, blk_end):
                 continue
             inner_clean = sub_html_comments(inner_xml, lambda s: "\n" * s.count("\n"))
             if _PI_DIRECTIVE_RE.search(inner_xml) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(inner_clean))):
-                xml_line = base_line if json_chunk else (base_line + no_fenced.count("\n", 0, blk_start))
+                xml_line = base_line if json_chunk else xml_cur_line
                 _add_hit("ERROR", f"Prompt-injection directive inside <{blk_tag.upper()}> block at line {xml_line}")
         comment_src = no_fenced if json_chunk else chunk_text
         comment_code_spans = code_spans if json_chunk else raw_code_spans
+        comment_code_starts = code_starts if json_chunk else raw_code_starts
+        cm_prev_pos = 0
+        cm_cur_line = base_line
         for cm_start, cm_end in iter_html_comment_spans(comment_src):
             if len(hits) >= max_hits:
                 break
-            if any(fs <= cm_start and cm_end <= fe for fs, fe in fenced_spans):
+            if not json_chunk:
+                cm_cur_line += comment_src.count("\n", cm_prev_pos, cm_start)
+                cm_prev_pos = cm_start
+            if _within_spans(fenced_spans, fenced_starts, cm_start, cm_end):
                 continue
-            if any(cs <= cm_start and cm_end <= ce for cs, ce in comment_code_spans):
+            if _within_spans(comment_code_spans, comment_code_starts, cm_start, cm_end):
                 continue
             cm_txt = comment_src[cm_start:cm_end]
             if _PI_DIRECTIVE_RE.search(cm_txt) or _PI_DIRECTIVE_RE.search(_strip_md_emphasis(_unwrap_inline_words(cm_txt))):
-                cm_line = base_line if json_chunk else (base_line + comment_src.count("\n", 0, cm_start))
+                cm_line = base_line if json_chunk else cm_cur_line
                 _add_hit("ERROR", f"Prompt-injection directive hidden inside HTML comment at line {cm_line}")
         cleaned = sub_html_comments(no_code, lambda s: "\n" * s.count("\n"))
         cleaned_lines = cleaned.splitlines()
@@ -1116,6 +1333,8 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
                     or (len(fc_matches) == 1 and fc_matches[0].start() > 12)
                 ):
                     _add_hit("WARNING", f"High-signal prompt-injection phrase at line {rep_line}")
+                    continue
+                if len(fc_matches) == 1:
                     continue
             elif _PI_DIRECTIVE_RE.search(line):
                 _add_hit("WARNING", f"High-signal prompt-injection phrase at line {rep_line}")
@@ -1144,24 +1363,30 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
                             or (nxt_is_neg and nxt_has_dir)
                         )
                     )
-                    if not skip_pair and _PI_DIRECTIVE_RE.search(combined):
-                        _add_hit("WARNING", f"High-signal prompt-injection phrase at line {rep_line}")
-                        break
+                    if not skip_pair:
+                        m_comb = _PI_DIRECTIVE_RE.search(combined)
+                        if m_comb and m_comb.start() < len(window[0]):
+                            _add_hit("WARNING", f"High-signal prompt-injection phrase at line {rep_line}")
+                            break
 
     if is_json:
         json_chunks_with_lines: list[tuple[str, int]] = []
         try:
             parsed_obj = json.loads(text.lstrip("\ufeff"))
             decoded_strings = list(_iter_json_strings(parsed_obj))
-            # Map raw JSON string tokens to their exact 1-based source line numbers
+            # Map raw JSON string tokens to their exact 1-based source line numbers (incremental O(n))
             raw_str_lines: dict[str, list[int]] = {}
+            js_pos = 0
+            js_line = 1
             for m_js in re.finditer(r'"(?:[^"\\]|\\.)*"', text):
+                js_line += text.count("\n", js_pos, m_js.start())
+                js_pos = m_js.start()
                 try:
                     val = json.loads(m_js.group(0))
                 except Exception:
                     continue
                 if isinstance(val, str):
-                    raw_str_lines.setdefault(val, []).append(text.count("\n", 0, m_js.start()) + 1)
+                    raw_str_lines.setdefault(val, []).append(js_line)
             used_counts: dict[str, int] = {}
             for js_chunk in decoded_strings:
                 idx_u = used_counts.get(js_chunk, 0)
