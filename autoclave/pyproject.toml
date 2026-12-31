@@ -8,6 +8,7 @@ version = "1.0.0"
 description = "Offline, zero-dependency static security and integrity linter for AI agent skills, plugins, rules, hooks, and MCP configs."
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []
 
@@ -25,7 +26,12 @@ include-package-data = true
 
 [tool.setuptools.package-data]
 "autoclave.skills" = [
+    "skill-plugin-audit/SKILL.md",
+    "skill-plugin-audit/references/*.md",
     "skill-plugin-audit/scripts/*.py",
     "skill-plugin-audit/scripts/*.mjs",
     "skill-plugin-audit/scripts/py_ast/*.py",
+    "skill-trigger-optimizer/SKILL.md",
+    "skill-trigger-optimizer/references/*.md",
+    "skill-trigger-optimizer/scripts/*.py",
 ]

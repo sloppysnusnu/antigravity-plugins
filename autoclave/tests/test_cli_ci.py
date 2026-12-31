@@ -180,6 +180,11 @@ class TestPyprojectPackaging(unittest.TestCase):
         self.assertTrue(any("scripts/*.py" in pat for pat in pkg_data), pkg_data)
         self.assertTrue(any("scripts/*.mjs" in pat for pat in pkg_data), pkg_data)
         self.assertTrue(any("py_ast/*.py" in pat for pat in pkg_data), pkg_data)
+        self.assertTrue(any("skill-trigger-optimizer/scripts/*.py" in pat for pat in pkg_data), pkg_data)
+        self.assertTrue(any("skill-plugin-audit/SKILL.md" in pat for pat in pkg_data), pkg_data)
+        self.assertTrue(any("skill-trigger-optimizer/SKILL.md" in pat for pat in pkg_data), pkg_data)
+        self.assertTrue(any("references/*.md" in pat for pat in pkg_data), pkg_data)
+        self.assertEqual(data["project"]["license-files"], ["LICENSE"])
         self.assertNotIn("data-files", st)
 
 
