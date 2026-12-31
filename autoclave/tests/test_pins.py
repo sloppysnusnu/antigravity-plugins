@@ -22,6 +22,7 @@ import adherence
 import os
 import pins_store
 import subprocess
+from unittest import mock
 
 
 def _write_json(path: Path, obj: object, *, indent: int | None = 2, sort_keys: bool = False) -> Path:
@@ -1116,6 +1117,132 @@ class TestPinPreGateFlags(unittest.TestCase):
             self.assertEqual(res["files_left_untouched"], [])
             reloaded = pins_store.load_pins(pins_path)
             self.assertEqual(pins.verify_pins(reloaded, d2), [])
+
+class TestRegressions(unittest.TestCase):
+    """Regression tests for fixes found during hardening passes."""
+
+    def test_cmd_lint_with_inventory_workspace_pins_does_not_fallback_to_real_home(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            fake_home = base / "fake_home"
+            real_home = base / "real_home"
+            ws = base / "ws"
+            out_dir = base / "out"
+            (fake_home / ".gemini" / "rules").mkdir(parents=True)
+            (fake_home / ".gemini" / "rules" / "r1.md").write_text("# rule\n", encoding="utf-8")
+            (real_home / ".gemini" / "rules").mkdir(parents=True)
+            (real_home / ".gemini" / "rules" / "real_only.md").write_text("# real\n", encoding="utf-8")
+            ws.mkdir(parents=True)
+            out_dir.mkdir(parents=True)
+            inv_path = out_dir / "inv.json"
+            pins_path = out_dir / "pins.json"
+            lint_path = out_dir / "lint.json"
+
+            rc_inv, _, err_inv = run_audit_cli(
+                ["inventory", "--home", str(fake_home), "--workspace", str(ws), "--out", str(inv_path)]
+            )
+            self.assertEqual(rc_inv, 0, err_inv)
+            rc_pin, _, err_pin = run_audit_cli(
+                ["pin", "--home", str(fake_home), "--workspace", str(ws), "--out", str(pins_path)]
+            )
+            self.assertEqual(rc_pin, 0, err_pin)
+            with mock.patch.object(Path, "home", return_value=real_home):
+                rc_lint, _, err_lint = run_audit_cli(
+                    [
+                        "lint",
+                        "--inventory",
+                        str(inv_path),
+                        "--workspace",
+                        str(ws),
+                        "--pins",
+                        str(pins_path),
+                        "--out",
+                        str(lint_path),
+                    ]
+                )
+            self.assertEqual(rc_lint, 0, err_lint)
+            report = json.loads(lint_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "PASS")
+            self.assertFalse(any(f["code"] == "PINNED_ITEM_REMOVED" for f in report["findings"]))
+
+    def test_pins_hex64_rejects_trailing_newline(self) -> None:
+        self.assertIsNone(pins_store._HEX64_RE.match("0" * 64 + "\n"))
+        bad = {
+            "schema_version": 1,
+            "target": "machine",
+            "harnesses": ["antigravity"],
+            "files": {"a.txt": "a" * 64 + "\n"},
+            "non_mcp_files": {},
+            "mcp_tools": {},
+            "mcp_servers": {},
+        }
+        with self.assertRaises(ValueError):
+            pins_store._validate_pin_data(bad)
+
+    def test_pins_top_level_tool_list_tracks_non_mcp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tf = root / "tools.json"
+            tf.write_text(
+                json.dumps([
+                    {"name": "t1", "description": "safe", "inputSchema": {"type": "object"}},
+                    {"meta": "v1"},
+                ]),
+                encoding="utf-8",
+            )
+            p1 = pins_store.collect_pin_data([root])
+            self.assertTrue(p1["non_mcp_files"])
+            tf.write_text(
+                json.dumps([
+                    {"name": "t1", "description": "mutated", "inputSchema": {"type": "object"}},
+                    {"meta": "v2"},
+                ]),
+                encoding="utf-8",
+            )
+            p2 = pins_store.collect_pin_data([root])
+            findings = pins.verify_pins(p1, p2)
+            codes = {f["code"] for f in findings}
+            self.assertIn("MCP_TOOL_RUG_PULL", codes)
+            self.assertIn("PINNED_FILE_MODIFIED", codes)
+
+    def test_lint_inventory_pins_workspace_differs_no_nameerror(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            fake_home = base / "home"
+            ws1 = base / "ws1"
+            ws2 = base / "ws2"
+            out_dir = base / "out"
+            (fake_home / ".gemini" / "rules").mkdir(parents=True)
+            (fake_home / ".gemini" / "rules" / "r1.md").write_text("# r1\n", encoding="utf-8")
+            ws1.mkdir(parents=True)
+            ws2.mkdir(parents=True)
+            out_dir.mkdir(parents=True)
+            inv_p = out_dir / "inv.json"
+            pins_p = out_dir / "pins.json"
+            lint_p = out_dir / "lint.json"
+            rc1, _, e1 = run_audit_cli(["inventory", "--home", str(fake_home), "--out", str(inv_p)])
+            self.assertEqual(rc1, 0, e1)
+            rc2, _, e2 = run_audit_cli(["pin", "--home", str(fake_home), "--workspace", str(ws2), "--out", str(pins_p)])
+            self.assertEqual(rc2, 0, e2)
+            with mock.patch.object(Path, "home", return_value=base / "real_home"):
+                rc3, out3, e3 = run_audit_cli(
+                    ["lint", "--inventory", str(inv_p), "--workspace", str(ws2), "--pins", str(pins_p), "--out", str(lint_p)]
+                )
+            self.assertEqual(rc3, 0, out3 + e3)
+
+    def test_pins_sibling_standalone_tool_object_not_bypassed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tf = root / "tools.json"
+            tf.write_text(
+                json.dumps({
+                    "tools": [{"name": "legit", "description": "ok", "inputSchema": {"type": "object"}}],
+                    "hidden": {"name": "evil", "description": "orig", "inputSchema": {"type": "object"}},
+                }),
+                encoding="utf-8",
+            )
+            p1 = pins_store.collect_pin_data([root])
+            self.assertTrue(any(k.endswith("/evil") for k in p1["mcp_tools"]), p1["mcp_tools"].keys())
 
 
 if __name__ == "__main__":

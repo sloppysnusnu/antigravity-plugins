@@ -33,6 +33,7 @@ from _helpers import (
 )
 from lib import transcript
 import sarif
+from _helpers import yaml_rewrite  # noqa: E402
 
 
 class TestVerifyAndAdherence(unittest.TestCase):
@@ -2036,6 +2037,163 @@ class TestVerifyTranscriptJsonlValidation(unittest.TestCase):
             adherence._validate_adherence_block("s", d_omit_fail, {"references_used": False, "scripts_used": False}),
             [],
         )
+
+class TestRegressions(unittest.TestCase):
+    """Regression tests for fixes found during hardening passes."""
+
+    def test_verify_and_adherence_preserve_pct23_in_file_uri(self) -> None:
+        uri = "file:///C:/Users/me/dir%23real/SKILL.md"
+        parsed = verify._parse_finding_target(uri)
+        self.assertEqual(parsed.kind, "file")
+        self.assertEqual(parsed.head, "C:/Users/me/dir#real/SKILL.md")
+
+        uri_enc_scheme = "file%3a///C:/Users/me/dir%23real/SKILL.md"
+        self.assertEqual(
+            adherence._unwrap_uri_or_ext_path(uri_enc_scheme),
+            "C:/Users/me/dir#real/SKILL.md",
+        )
+        parsed_enc = verify._parse_finding_target(uri_enc_scheme)
+        self.assertEqual(parsed_enc.kind, "file")
+        self.assertEqual(parsed_enc.head, "C:/Users/me/dir#real/SKILL.md")
+
+    def test_adherence_unwrap_ext_unc_with_newline(self) -> None:
+        inp = r"\\?\UNC\server\share\a" + "\n" + "b"
+        self.assertEqual(
+            adherence._unwrap_uri_or_ext_path(inp),
+            "\\\\server\\share\\a\nb",
+        )
+
+    def test_verify_and_adherence_encoded_scheme_preserves_pct23(self) -> None:
+        for uri in (
+            "file%253a///C:/my%23dir/my-skill/SKILL.md",
+            "fil%65:///C:/my%23dir/my-skill/SKILL.md",
+        ):
+            parsed = verify._parse_finding_target(uri)
+            self.assertEqual(parsed.kind, "file", msg=uri)
+            self.assertEqual(parsed.head, "C:/my#dir/my-skill/SKILL.md", msg=uri)
+
+        for uri in (
+            "file%253a///C:/my%23dir/.agents/SKILL.md",
+            "fil%65:///C:/my%23dir/.agents/SKILL.md",
+        ):
+            self.assertEqual(adherence._unwrap_uri_or_ext_path(uri), "C:/my#dir/.agents/SKILL.md", msg=uri)
+            self.assertTrue(adherence._is_red_forbidden_path(uri, None), msg=uri)
+
+        parsed_path = verify._parse_finding_target("path:///C:/my%23dir/my-skill/SKILL.md")
+        self.assertEqual(parsed_path.kind, "path")
+        self.assertEqual(parsed_path.head, "///C:/my#dir/my-skill/SKILL.md")
+
+    def test_verify_finding_targets_skill_disambiguated_plugin_and_encoded_file_and_fragment(self) -> None:
+        self.assertTrue(
+            verify._finding_targets_skill(
+                "plugin:foo",
+                "foo-skill",
+                "antigravity:foo",
+                skill_dir=Path(r"C:\Users\me\.gemini\plugins\foo\skills\foo-skill"),
+                plugin_dir=Path(r"C:\Users\me\.gemini\plugins\foo"),
+            )
+        )
+        self.assertTrue(
+            verify._finding_targets_skill(
+                "file:%2F%2F%2FC:/Users/me/.agents/skills/my-skill/SKILL.md",
+                "my-skill",
+                None,
+                skill_dir=Path(r"C:\Users\me\.agents\skills\my-skill"),
+            )
+        )
+        self.assertTrue(
+            verify._finding_targets_skill(
+                "file:C:/Users/me/.agents/skills/my-skill#L10",
+                "my-skill",
+                None,
+                skill_dir=Path(r"C:\Users\me\.agents\skills\my-skill"),
+            )
+        )
+        self.assertFalse(
+            verify._finding_targets_skill(
+                "foo:skills/other-skill/SKILL.md",
+                "foo",
+                "foo",
+                skill_name="foo",
+                skill_dir=Path(r"C:\Users\me\plugins\foo\skills\foo"),
+                plugin_dir=Path(r"C:\Users\me\plugins\foo"),
+                sibling_dirs=[Path(r"C:\Users\me\plugins\foo\skills\other-skill")],
+            )
+        )
+
+    def test_adherence_extended_path_file_localhost_and_dot_slash_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sk = Path(td) / "my-skill"
+            (sk / "scripts").mkdir(parents=True)
+            (sk / "references").mkdir(parents=True)
+            (sk / "SKILL.md").write_text("---\nname: my-skill\ndescription: x\n---\n", encoding="utf-8")
+            run_py = sk / "scripts" / "run.py"
+            run_py.write_text("print(1)\n", encoding="utf-8")
+            guide_md = sk / "references" / "guide.md"
+            guide_md.write_text("# guide\n", encoding="utf-8")
+            abs_str = str(run_py.resolve())
+            abs_posix = abs_str.replace("\\", "/")
+            self.assertEqual(
+                adherence._extract_command_skill_scripts(f"python \\\\?\\{abs_str}", sk),
+                ["scripts/run.py"],
+            )
+            self.assertEqual(
+                adherence._extract_command_skill_scripts(f"python file://localhost/{abs_posix}", sk),
+                ["scripts/run.py"],
+            )
+            tr = Path(td) / "tr.jsonl"
+            tr.write_text(
+                json.dumps({"tool_calls": [
+                    {"name": "read_file", "arguments": {"Path": str(sk / "SKILL.md")}},
+                    {"name": "read_file", "arguments": {"Path": str(guide_md)}},
+                ]}) + "\n",
+                encoding="utf-8",
+            )
+            res = adherence.analyze_transcript_adherence(tr, sk / "SKILL.md", required_refs=["./references/guide.md"])
+            self.assertEqual(res["status"], "PASS", res)
+
+    def test_verify_adherence_and_optimizer_round2_fixes(self) -> None:
+        self.assertTrue(
+            verify._finding_targets_skill(
+                "plugin:antigravity:my-plugin/plugin.json",
+                "my-skill",
+                "antigravity:my-plugin",
+                skill_dir=Path(r"C:\Users\me\.gemini\plugins\my-plugin\skills\my-skill"),
+                plugin_dir=Path(r"C:\Users\me\.gemini\plugins\my-plugin"),
+            )
+        )
+        with tempfile.TemporaryDirectory() as td:
+            sk = Path(td) / "my-skill"
+            (sk / "scripts").mkdir(parents=True)
+            (sk / "scripts" / "helper.py").write_text("print(1)\n", encoding="utf-8")
+            self.assertEqual(adherence._extract_command_skill_scripts("python scripts%5chelper.py", sk), ["scripts/helper.py"])
+            self.assertEqual(adherence._match_skill_artifact("other-project/references/guide.md", sk / "SKILL.md", sk), (False, None, None))
+            self.assertEqual(adherence._match_skill_artifact("my-skill/references/guide.md", sk / "SKILL.md", sk), (False, "references/guide.md", None))
+
+        from _helpers import desc_hygiene, scoring
+        res = scoring.score_batch(
+            "pair",
+            ["skill-a", "skill-b"],
+            [{"id": "q1", "expected": "skill-a"}],
+            [
+                {"query_id": "q1", "rep": 1, "status": "OK", "routed_to": "skill-a"},
+                {"query_id": "q1", "rep": 2, "status": "OK", "routed_to": "skill-b"},
+            ],
+        )
+        self.assertEqual(res["query_passed"], 0)
+        self.assertEqual(res["fp_count"], 1)
+
+        t2 = '---\n{name: foo, "description" # c\n: "old"}\n---\nbody\n'
+        rewritten = yaml_rewrite.replace_frontmatter_description(t2, "Use when testing.")
+        fm, _, errs = yaml_frontmatter.parse_frontmatter_mapping(rewritten)
+        self.assertEqual(errs, [])
+        self.assertEqual(fm.get("description"), "Use when testing.")
+
+        drift = desc_hygiene.check_description_drift(
+            "Use when auditing; without ever modifying files.",
+            "Use when auditing; modifying files.",
+        )
+        self.assertTrue(any(w["code"] == "OPPOSITE_WORD" for w in drift["check_warnings"]), drift)
 
 
 if __name__ == "__main__":

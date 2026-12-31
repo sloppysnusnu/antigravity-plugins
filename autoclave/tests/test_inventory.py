@@ -1163,6 +1163,136 @@ class TestCritiqueFixesInventoryAndLint(unittest.TestCase):
             rc = audit_tools.main(["lint", "--inventory", str(inv_path), "--harness", "claude-code"])
             self.assertEqual(rc, 2)
 
+class TestRegressions(unittest.TestCase):
+    """Regression tests for fixes found during hardening passes."""
+
+    def test_unwrap_file_uri_multi_encoded_ext_separator(self) -> None:
+        self.assertEqual(
+            constants._unwrap_file_uri("file://?%252fC:/Users/foo/SKILL.md"),
+            "C:/Users/foo/SKILL.md",
+        )
+        self.assertEqual(
+            constants._unwrap_file_uri("file://?%25252fC:/Users/foo/SKILL.md"),
+            "C:/Users/foo/SKILL.md",
+        )
+        self.assertEqual(
+            constants._unwrap_file_uri("file://?%255cC:/Users/foo/SKILL.md"),
+            "C:/Users/foo/SKILL.md",
+        )
+        self.assertTrue(
+            adherence._is_red_forbidden_path("file://?%252fC:/Users/foo/.agents/SKILL.md", None)
+        )
+        self.assertTrue(
+            adherence._is_red_forbidden_path("file://?%25252fC:/Users/foo/.agents/SKILL.md", None)
+        )
+        self.assertTrue(
+            adherence._is_red_forbidden_path("file://?%255cC:/Users/foo/.agents/SKILL.md", None)
+        )
+
+    def test_unwrap_file_uri_fully_encoded_ext_separator(self) -> None:
+        cases = [
+            ("file://?%25%32%35%32%66C:/Users/foo/.agents/SKILL.md", "C:/Users/foo/.agents/SKILL.md"),
+            ("file://?%25%32%35%25%33%32%25%36%36C:/Users/foo/.agents/SKILL.md", "C:/Users/foo/.agents/SKILL.md"),
+            ("file://localhost/?%25%32%35%32%66C:/Users/foo/.agents/SKILL.md", "/C:/Users/foo/.agents/SKILL.md"),
+        ]
+        for raw, expected_suffix in cases:
+            unwrapped = constants._unwrap_file_uri(raw)
+            self.assertTrue(
+                unwrapped.endswith("C:/Users/foo/.agents/SKILL.md"),
+                msg=f"{raw!r} -> {unwrapped!r} (expected suffix {expected_suffix!r})",
+            )
+            self.assertTrue(adherence._is_red_forbidden_path(raw, None), msg=f"Bypassed RED: {raw!r}")
+
+    def test_split_raw_scheme_multi_encoded_letters(self) -> None:
+        self.assertEqual(
+            constants._split_raw_scheme("%2566ile:///C:/audit/foo%252523bar/SKILL.md"),
+            ("file", "///C:/audit/foo%252523bar/SKILL.md"),
+        )
+        self.assertEqual(
+            constants._split_raw_scheme("f%2569le:///C:/skills/my-skill/dir%23/../../.agents/SKILL.md"),
+            ("file", "///C:/skills/my-skill/dir%23/../../.agents/SKILL.md"),
+        )
+        self.assertEqual(
+            adherence._unwrap_uri_or_ext_path("%2566ile:///C:/audit/foo%252523bar/SKILL.md"),
+            "C:/audit/foo#bar/SKILL.md",
+        )
+        parsed = verify._parse_finding_target("%2566ile:///C:/audit/foo%252523bar/SKILL.md")
+        self.assertEqual(parsed.kind, "file")
+        self.assertEqual(parsed.head, "C:/audit/foo#bar/SKILL.md")
+        parsed_path = verify._parse_finding_target("p%2561th:C:/skills/my-skill/foo%23bar.py")
+        self.assertEqual(parsed_path.kind, "path")
+        self.assertEqual(parsed_path.head, "C:/skills/my-skill/foo#bar.py")
+        self.assertTrue(
+            adherence._is_red_forbidden_path(
+                "f%2569le:///C:/skills/my-skill/dir%23/../../.agents/SKILL.md",
+                Path("C:/audit"),
+            )
+        )
+
+    def test_split_raw_scheme_no_redos_on_pct25aa(self) -> None:
+        t0 = time.perf_counter()
+        self.assertIsNone(constants._split_raw_scheme("%25aa" * 2000 + "!"))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 100.0, msg=f"_split_raw_scheme took {elapsed_ms:.2f}ms")
+
+    def test_path_within_strips_extended_length_prefix(self) -> None:
+        self.assertTrue(constants._path_within(Path(r"\\?\C:\foo\bar"), Path(r"C:\foo")))
+        self.assertTrue(constants._path_within(Path(r"C:\foo\bar"), Path(r"\\?\C:\foo")))
+        self.assertFalse(constants._path_within(Path(r"\\?\C:\other\bar"), Path(r"C:\foo")))
+
+    def test_diff_snapshots_strips_extended_length_prefix(self) -> None:
+        pre = {"os": "Windows", "files": {r"\\?\C:\foo\a.txt": "abc"}, "symlinks": {}, "skipped_dirs": []}
+        post = {"os": "Windows", "files": {r"C:\foo\a.txt": "abc"}, "symlinks": {}, "skipped_dirs": []}
+        diff = inventory._diff_snapshots(pre, post)
+        self.assertEqual(diff["status"], "PASS")
+        self.assertEqual(diff["added"], [])
+        self.assertEqual(diff["deleted"], [])
+
+    def test_top_level_plugin_skill_slug_sanitizes_slashes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            pdir = home / ".gemini" / "config" / "plugins" / "p1"
+            (pdir / "skills").mkdir(parents=True)
+            (pdir / "plugin.json").write_text(json.dumps({"name": "p1"}), encoding="utf-8")
+            (pdir / "skills" / "SKILL.md").write_text(
+                "---\nname: foo/bar\ndescription: Use when testing.\n---\nBody\n",
+                encoding="utf-8",
+            )
+            inv, _ = inventory.scan_inventory(home, [], harnesses=["antigravity"])
+            self.assertEqual(len(inv["skills"]), 1)
+            slug = inv["skills"][0]["slug"]
+            self.assertNotIn("/", slug)
+            self.assertNotIn("\\", slug)
+            resolved = inventory.resolve_target(inv, f"skill:{slug}")
+            self.assertEqual(resolved["kind"], "skill")
+
+    def test_plugin_json_disabled_string_false_is_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            pdir = home / ".gemini" / "config" / "plugins" / "p1"
+            pdir.mkdir(parents=True)
+            (pdir / "plugin.json").write_text(json.dumps({"name": "p1", "disabled": "false"}), encoding="utf-8")
+            inv, _ = inventory.scan_inventory(home, [], harnesses=["antigravity"])
+            self.assertEqual(len(inv["plugins"]), 1)
+            self.assertTrue(inv["plugins"][0]["enabled"])
+
+    def test_resolve_target_same_harness_duplicate_plugin_reports_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            ws = base / "ws"
+            p1 = home / ".gemini" / "config" / "plugins" / "dup"
+            p2 = ws / ".agents" / "plugins" / "dup"
+            p1.mkdir(parents=True)
+            p2.mkdir(parents=True)
+            (p1 / "plugin.json").write_text(json.dumps({"name": "dup"}), encoding="utf-8")
+            (p2 / "plugin.json").write_text(json.dumps({"name": "dup"}), encoding="utf-8")
+            inv, _ = inventory.scan_inventory(home, [], harnesses=["antigravity"], workspace=ws)
+            with self.assertRaises(LookupError) as ctx:
+                inventory.resolve_target(inv, "plugin:dup")
+            self.assertIn("duplicate installations within the same harness", str(ctx.exception))
+            self.assertNotIn("['plugin:antigravity:dup', 'plugin:antigravity:dup']", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

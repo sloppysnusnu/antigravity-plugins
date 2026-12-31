@@ -1,15 +1,15 @@
 # Autoclave
 
-Autoclave is a zero-dependency, stdlib-only Python plugin that audits installed AI agent skills, plugins, rules, hooks, and MCP configs and tunes owned skill trigger descriptions across Antigravity, Claude Code, Cursor, Codex, and Gemini CLI. Its `skill-plugin-audit` skill runs read-only inventory, token-budget, SHA-256 integrity snapshot, static lint, security/AST/MCP CVE-class, SARIF 2.1.0, and opt-in TOFU hash-pinning checks, alongside a verification gate for controlled `RED`/`GREEN` TDD evals and transcript adherence. Its `skill-trigger-optimizer` companion tunes `OWNED` skill YAML descriptions (single or pairwise) against the full host catalog using BM25 competitor ranking, blinded train-only rewriting, paired order shuffling, slop/drift hygiene checks, a 1-shot held-out gate, and atomic apply-with-rollback. Everything runs offline with no third-party packages, proxies, or API keys required.
+Autoclave is an offline, zero-dependency, stdlib-only Python plugin for auditing installed AI agent skills, plugins, rules, hooks, and MCP configs and optimizing owned skill trigger descriptions across Antigravity, Claude Code, Cursor, Codex, and Gemini CLI. Everything runs locally with no third-party packages, proxies, or API keys required.
 
 ## Bundled Skills
 
-- **`skill-plugin-audit`** (`skills/skill-plugin-audit/`): Read-only audit across all installed skills, plugins, global rules, hooks, and MCP configs, or targeted full/quick static checks on a single skill or plugin.
-- **`skill-trigger-optimizer`** (`skills/skill-trigger-optimizer/`): Remediates skill trigger collisions, under-triggering, or over-triggering by tuning owned skill YAML descriptions against the full host catalog.
+- **`skill-plugin-audit`** (`skills/skill-plugin-audit/`): Read-only inventory, token-budget, SHA-256 integrity snapshot, static lint, security/AST/MCP CVE-class, SARIF 2.1.0, and opt-in TOFU hash-pinning checks, plus a verification gate for controlled `RED`/`GREEN` TDD evals and transcript adherence.
+- **`skill-trigger-optimizer`** (`skills/skill-trigger-optimizer/`): Tunes `OWNED` skill YAML descriptions (single or pairwise) against the full host catalog using BM25 competitor ranking, blinded train-only rewriting, paired order shuffling, slop/drift hygiene checks, a 1-shot held-out gate, and atomic apply-with-rollback.
 
 ## Multi-Harness Support
 
-Both skills default to `--harness antigravity` (exact backwards compatibility). Pass `--harness <csv|all>` (`antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`, or `all`) and optional `--workspace <dir>` to `audit_tools.py` (`snapshot`, `pin`, `inventory`, `lint`, `verify`) and `optimizer_tools.py prepare` to scan or optimize across multiple harnesses with path deduplication and cross-harness collision checks.
+Both skills default to `--harness antigravity` (exact backwards compatibility). Pass `--harness <csv|all>` (`antigravity`, `claude-code`, `cursor`, `codex`, `gemini-cli`, or `all`) and optional `--workspace <dir>` to `audit_tools.py` (`snapshot`, `pin`, `inventory`, `lint`, `verify`) and `optimizer_tools.py` (`prepare`, `apply`) to scan or optimize across multiple harnesses with path deduplication and cross-harness collision checks.
 
 ## Opt-In TOFU Hash-Pinning
 
@@ -28,12 +28,22 @@ python -B skills/skill-plugin-audit/scripts/audit_tools.py pin --pins pins.json 
 
 ## Portability
 
-All scripts resolve sibling paths relative to the plugin layout and run with standard library Python only (no third-party dependencies required). Always invoke Python with `-B` to avoid writing `__pycache__` directories inside the plugin bundle.
+All scripts resolve sibling paths relative to the plugin layout and run with standard library Python only (no third-party dependencies required). Always invoke Python with `-B` to avoid writing `__pycache__` directories inside the plugin bundle. `audit_tools.py` optionally runs `node`, `bash`, or `pwsh` syntax checks when those binaries are on `PATH` (pass `--skip-external-syntax` to disable).
 
-## Running Tests
+## Scope & Complementary Tools
 
-From the plugin root directory:
+Autoclave focuses on local, offline auditing and trigger optimization. If you also need live MCP traffic proxying or Toxic Flow Analysis, pair it with `mcp-scan`; for remote MCP server scanning, use Cisco `mcp-scanner`; for Python dependency CVE scanning, use `pip-audit`.
+
+## Development
+
+Source and tests live in the dev folder (`C:\dev\autoclave`), not in the installed plugin. Run tests from the dev root:
 
 ```powershell
-python -B -m unittest discover -s tests -p test_*.py
+python -B -m unittest discover -s tests -p 'test_*.py'
+```
+
+Deploy runtime files only (runs tests, syncs `plugin.json`, `README.md`, `LICENSE`, `assets/`, `lib/`, `skills/`, then `agy plugin validate --strict`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```

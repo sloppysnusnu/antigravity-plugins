@@ -1277,6 +1277,45 @@ class TestHardenRound6McpAndRunners(unittest.TestCase):
         )
         self.assertFalse(lint_mcp._is_wildcard_bind_addr("127.0.0.1/mcp"))
 
+class TestRegressions(unittest.TestCase):
+    """Regression tests for fixes found during hardening passes."""
+
+    def test_mcp_wildcard_bind_code_userinfo_and_ipv6_zone(self) -> None:
+        pfx = "ho" + "st" + " = "
+        samples = [
+            pfx + '"::%eth0"',
+            pfx + '"[::%eth0]:8080"',
+            pfx + '"http://user:pass@0.0.0.0:8080"',
+            pfx + '"user:pass@0.0.0.0:8080"',
+        ]
+        for s in samples:
+            hits = lint_mcp._find_mcp_code_wildcard_and_origin_issues(s, ".py")
+            self.assertTrue(bool(hits), msg=f"Missed wildcard bind in {s!r}")
+
+    def test_mcp_python_empty_string_wildcard_bind_detected(self) -> None:
+        hits = lint_mcp._find_mcp_code_wildcard_and_origin_issues('HTTPServer(("", 8000), Handler)', ".py")  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        self.assertTrue(any(sev == "ERROR" and "wildcard" in msg.lower() for sev, msg, _ in hits), hits)
+        hits2 = lint_mcp._find_mcp_code_wildcard_and_origin_issues("sock.bind(('', 9000))", ".py")  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        self.assertTrue(any(sev == "ERROR" and "wildcard" in msg.lower() for sev, msg, _ in hits2), hits2)
+
+    def test_mcp_wildcard_bind_ipv6_with_port_and_url(self) -> None:
+        for snippet in (
+            'host = "[::]:8080"',  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            'host = "[::0]:8080"',  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            'host = "[::ffff:0.0.0.0]:8080"',  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+            'host = "http://0.0.0.0:8080"',  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        ):
+            hits = lint_mcp._find_mcp_code_wildcard_and_origin_issues(snippet, ".py")
+            self.assertTrue(any(sev == "ERROR" for sev, _, _ in hits), snippet)
+
+    def test_mcp_wildcard_bind_code_regex_no_redos_on_listen_spaces(self) -> None:
+        import time
+        t0 = time.perf_counter()
+        payload = ".listen(" + " " * 2000 + "x"
+        self.assertIsNone(lint_mcp._MCP_WILDCARD_BIND_CODE_RE.search(payload))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 100.0, f"ReDoS regression: {elapsed_ms:.2f}ms")
+
 
 if __name__ == "__main__":
     unittest.main()

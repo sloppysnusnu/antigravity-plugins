@@ -26,7 +26,7 @@ _MCP_SHELL_INTERP_RE = re.compile(
 )
 _MCP_SHELL_WILDCARD_RE = re.compile(r"(?:^|[\s=:/\\])\*|\*(?:$|[\s;\"'|&/\\.])")
 _MCP_WILDCARD_BIND_CODE_RE = re.compile(
-    r"""(?i)(?:["']?host(?:name)?["']?\s*[:=]\s*|\.(?:listen|bind)\s*\(\s*\(?\s*(?:[^;()]|\((?:[^;()]|\([^;()]*\))*\)){0,200}?|HTTPServer\s*\(\s*\(\s*|ThreadingHTTPServer\s*\(\s*\(\s*|(?:uvicorn|app|mcp)\.run\s*\((?:[^;()]|\((?:[^;()]|\([^;()]*\))*\)){0,200}?)["'`]((?:(?:https?|wss?|tcp)://)?(?:[^"'`\s/@]+@)?(?:0\.0\.0\.0(?::\d+)?|\[[0-9a-fA-F:.]+(?:%[A-Za-z0-9_.-]+)?\](?::\d+)?|[0-9a-fA-F:.]+(?:%[A-Za-z0-9_.-]+)?)(?:[/?#][^"'`\s]*)?)["'`]"""
+    r"""(?i)(?:["']?host(?:name)?["']?\s*[:=]\s*|\.(?:listen|bind)\s*\((?:\s*\()?(?:[^;()]|\((?:[^;()]|\([^;()]*\))*\)){0,200}?|HTTPServer\s*\(\s*\(\s*|ThreadingHTTPServer\s*\(\s*\(\s*|(?:uvicorn|app|mcp)\.run\s*\((?:[^;()]|\((?:[^;()]|\([^;()]*\))*\)){0,200}?)["'`]((?:(?:https?|wss?|tcp)://)?(?:[^"'`\s/@]+@)?(?:0\.0\.0\.0(?::\d+)?|\[[0-9a-fA-F:.]+(?:%[A-Za-z0-9_.-]+)?\](?::\d+)?|[0-9a-fA-F:.]+(?:%[A-Za-z0-9_.-]+)?)(?:[/?#][^"'`\s]*)?)["'`]"""
 )
 _MCP_PY_EMPTY_BIND_RE = re.compile(
     r"""(?i)(?:HTTPServer\s*\(\s*\(\s*|ThreadingHTTPServer\s*\(\s*\(\s*|\.bind\s*\(\s*\(\s*)(["'])\1\s*,"""

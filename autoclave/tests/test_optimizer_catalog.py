@@ -24,6 +24,7 @@ from _helpers import (
     scoring,
     yaml_rewrite,
 )
+import argparse
 
 
 class TestOptimizerCatalog(unittest.TestCase):
@@ -745,6 +746,76 @@ class TestOptimizerCatalog(unittest.TestCase):
         ):
             d = desc_hygiene.check_description_drift(b, c)
             self.assertTrue(any(w["code"] == "OPPOSITE_WORD" for w in d["check_warnings"]), (b, c, d))
+
+class TestRegressions(unittest.TestCase):
+    """Regression tests for fixes found during hardening passes."""
+
+    def test_load_catalog_does_not_swallow_internal_type_error(self) -> None:
+        def fake_scan(home, owners, harnesses=("antigravity",), workspace=None):
+            raise TypeError("internal boom")
+
+        with mock.patch.object(catalog._lib_inventory, "scan_inventory", side_effect=fake_scan) as m_scan:
+            with self.assertRaisesRegex(TypeError, "internal boom"):
+                catalog.load_catalog(home=Path("."), owners=[])
+            self.assertEqual(m_scan.call_count, 1)
+
+    def test_cmd_prepare_expands_tilde_home(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            args = argparse.Namespace(
+                home="~/custom-home",
+                workspace=None,
+                owner=[],
+                include_disabled=False,
+                inventory=None,
+                audit_tools=None,
+                harness="antigravity",
+                target="skill:demo",
+                top_k=5,
+                tdd_json=[],
+                out=str(Path(td) / "out.json"),
+                holdout_ratio=0.0,
+                seed=1,
+            )
+            seen: dict[str, Path] = {}
+
+            def fake_load_catalog(**kwargs):
+                seen["home"] = kwargs["home"]
+                raise RuntimeError("stop")
+
+            with mock.patch.object(optimizer_tools, "load_catalog", side_effect=fake_load_catalog):
+                with self.assertRaisesRegex(RuntimeError, "stop"):
+                    optimizer_tools.cmd_prepare(args)
+            self.assertEqual(seen["home"], Path("~/custom-home").expanduser())
+
+    def test_optimizer_bm25_deduplicates_multi_harness_competitors(self) -> None:
+        cat = [
+            {"slug": "a", "name": "Alpha", "description": "Use when building python widgets."},
+            {"slug": "b", "name": "Beta", "description": "Use when building python widgets in harness 1."},
+            {"slug": "b", "name": "Beta", "description": "Use when building python widgets in harness 2."},
+        ]
+        comps = catalog.rank_competitors_bm25({"a"}, cat, top_k=3)
+        self.assertEqual(len(comps), 1)
+        self.assertEqual(comps[0]["slug"], "b")
+
+    def test_optimizer_strip_negative_clauses_handles_abbreviations(self) -> None:
+        cleaned = catalog.strip_negative_clauses("Use when checking code, not for e.g. docs. Handles Python.")
+        self.assertNotIn("docs", cleaned.lower())
+        self.assertIn("handles python", cleaned.lower())
+
+    def test_optimizer_pair_rejects_identical_frontmatter_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "a1" / "SKILL.md"
+            p2 = Path(td) / "a2" / "SKILL.md"
+            p1.parent.mkdir()
+            p2.parent.mkdir()
+            p1.write_text("---\nname: Shared\ndescription: x\n---\n", encoding="utf-8")
+            p2.write_text("---\nname: Shared\ndescription: y\n---\n", encoding="utf-8")
+            cat = [
+                {"slug": "alpha-1", "name": "Shared", "path": str(p1), "ownership": "OWNED", "enabled": True},
+                {"slug": "alpha-2", "name": "Shared", "path": str(p2), "ownership": "OWNED", "enabled": True},
+            ]
+            with self.assertRaises(ValueError):
+                catalog.resolve_owned_targets("pair:alpha-1,alpha-2", {"skills": cat}, cat)
 
 
 if __name__ == "__main__":

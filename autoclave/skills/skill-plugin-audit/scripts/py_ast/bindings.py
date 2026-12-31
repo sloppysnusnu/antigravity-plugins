@@ -403,10 +403,15 @@ def _apply_dict_method_mutation(state: _ScopeState, node: ast.Call, fn: ast.AST)
                         pre_shadow = set(tgt_st.shadowed)
                         b_states: list[_ScopeState] = []
                         for alt in alts:
+                            if _budget_glob[0] <= 0:
+                                break
                             bs = tgt_st.copy()
                             _apply_dict_expr_to_glob_sm(bs, alt, _seen_d, next_vis, _depth + 1)
                             b_states.append(bs)
-                        _merge_branch_states(tgt_st, pre_shadow, b_states)
+                        if b_states:
+                            if len(b_states) < len(alts):
+                                b_states.append(tgt_st.copy())
+                            _merge_branch_states(tgt_st, pre_shadow, b_states)
 
             if node.args:
                 _apply_dict_expr_to_glob_sm(state, node.args[0])
@@ -417,6 +422,14 @@ def _apply_dict_method_mutation(state: _ScopeState, node: ast.Call, fn: ast.AST)
                     _apply_dict_expr_to_glob_sm(state, kw.value)
         elif fn.attr == "setdefault" and len(node.args) >= 2:
             for kc in _eval_str_exprs(state, node.args[0]):
+                if (
+                    kc in state.mods
+                    or kc in state.syms
+                    or kc in state.consts
+                    or kc in state.dicts
+                    or kc in state.shadowed
+                ):
+                    continue
                 _, _, r_sym, r_mod = _compute_name_binding(state, kc, node.args[1])
                 if r_mod is not None:
                     state.mods[kc] = r_mod

@@ -133,6 +133,8 @@ def _merge_branch_states(
     pre_shadowed: set[str],
     branch_states: list[_ScopeState],
 ) -> None:
+    if not branch_states:
+        return
     out_c: dict[str, list[Any]] = {}
     out_c_seen: dict[str, set[tuple[type, Any]]] = {}
     out_d: dict[str, list[ast.AST]] = {}

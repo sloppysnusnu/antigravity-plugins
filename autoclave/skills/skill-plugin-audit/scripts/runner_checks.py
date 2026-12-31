@@ -74,13 +74,20 @@ def _check_runner_shell_payload(payload: str, _depth: int) -> bool:
             for amp_p in _split_top_level_amps(op_p):
                 for pipe_p in _split_top_level_pipes(amp_p):
                     pp = pipe_p.strip()
-                    while pp.startswith(("{", "(")):
-                        cidx = _find_matching_group_end(pp)
-                        if cidx == -1:
-                            break
-                        if _check_runner_shell_payload(pp[1:cidx], _depth + 1):
-                            return True
-                        pp = pp[cidx + 1 :].strip()
+                    if pp.startswith(("{", "(")):
+                        last_dq = pp.rfind('"')
+                        pos = 0
+                        n_pp = len(pp)
+                        while pos < n_pp and pp[pos] in ("{", "("):
+                            cidx = _find_matching_group_end(pp, pos, last_dq=last_dq)
+                            if cidx == -1:
+                                break
+                            if _check_runner_shell_payload(pp[pos + 1 : cidx], _depth + 1):
+                                return True
+                            pos = cidx + 1
+                            while pos < n_pp and pp[pos].isspace():
+                                pos += 1
+                        pp = pp[pos:]
                     if not pp:
                         continue
                     ptoks = _split_shell_words_linear(pp)
@@ -271,13 +278,20 @@ def has_unpinned_runner(text: str, _depth: int = 0) -> bool:
             for amp_part in _split_top_level_amps(op_part):
                 for pipe_part in _split_top_level_pipes(amp_part):
                     pp = pipe_part.strip()
-                    while pp.startswith(("{", "(")):
-                        cidx = _find_matching_group_end(pp)
-                        if cidx == -1:
-                            break
-                        if has_unpinned_runner(pp[1:cidx], _depth + 1):
-                            return True
-                        pp = pp[cidx + 1 :].strip()
+                    if pp.startswith(("{", "(")):
+                        last_dq = pp.rfind('"')
+                        pos = 0
+                        n_pp = len(pp)
+                        while pos < n_pp and pp[pos] in ("{", "("):
+                            cidx = _find_matching_group_end(pp, pos, last_dq=last_dq)
+                            if cidx == -1:
+                                break
+                            if has_unpinned_runner(pp[pos + 1 : cidx], _depth + 1):
+                                return True
+                            pos = cidx + 1
+                            while pos < n_pp and pp[pos].isspace():
+                                pos += 1
+                        pp = pp[pos:]
                     if not pp:
                         continue
                     toks = _split_shell_words_linear(pp)
@@ -615,13 +629,20 @@ def _has_unpinned_shell_runner(text: str, _depth: int = 0, *, require_npx_yes: b
             for ap in amp_parts:
                 for pipe_part in _split_top_level_pipes(ap):
                     pp = pipe_part.strip()
-                    while pp.startswith(("{", "(")):
-                        cidx = _find_matching_group_end(pp)
-                        if cidx == -1:
-                            break
-                        if _has_unpinned_shell_runner(pp[1:cidx], _depth + 1, require_npx_yes=require_npx_yes):
-                            return True
-                        pp = pp[cidx + 1 :].strip()
+                    if pp.startswith(("{", "(")):
+                        last_dq = pp.rfind('"')
+                        pos = 0
+                        n_pp = len(pp)
+                        while pos < n_pp and pp[pos] in ("{", "("):
+                            cidx = _find_matching_group_end(pp, pos, last_dq=last_dq)
+                            if cidx == -1:
+                                break
+                            if _has_unpinned_shell_runner(pp[pos + 1 : cidx], _depth + 1, require_npx_yes=require_npx_yes):
+                                return True
+                            pos = cidx + 1
+                            while pos < n_pp and pp[pos].isspace():
+                                pos += 1
+                        pp = pp[pos:]
                     if not pp:
                         continue
                     toks = _split_shell_words_linear(pp)

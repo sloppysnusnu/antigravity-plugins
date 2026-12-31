@@ -1083,6 +1083,23 @@ def _flatten_hook_str_args(val: Any) -> list[str]:
     return out
 
 
+def _quote_hook_argv_parts(parts: list[str]) -> str:
+    out: list[str] = []
+    for p in parts:
+        if any(ch in p for ch in (";", "&", "|", "\n", "\r", " ", "\t")):
+            escaped = (
+                p.replace("\\", "\\\\")
+                .replace('"', '\\"')
+                .replace("\r\n", "; ")
+                .replace("\n", "; ")
+                .replace("\r", "; ")
+            )
+            out.append(f'"{escaped}"')
+        else:
+            out.append(p)
+    return " ".join(out)
+
+
 def _find_json_hooks_rce(obj: Any, _in_hooks: bool = False) -> list[str]:
     found: list[str] = []
     stack: list[tuple[Any, bool]] = [(obj, _in_hooks)]
@@ -1101,7 +1118,9 @@ def _find_json_hooks_rce(obj: Any, _in_hooks: bool = False) -> list[str]:
                         for cmd_val in all_cmd_vals:
                             if isinstance(cmd_val, (str, list)):
                                 cmd_parts = _flatten_hook_str_args(cmd_val)
-                                found.extend(_find_shell_rce_hazards(" ".join(cmd_parts + arg_parts)))
+                                combined_parts = cmd_parts + arg_parts
+                                found.extend(_find_shell_rce_hazards(" ".join(combined_parts)))
+                                found.extend(_find_shell_rce_hazards(_quote_hook_argv_parts(combined_parts)))
             children: list[tuple[Any, bool]] = []
             for k, v in cur.items():
                 kl = str(k).lower()
@@ -1112,6 +1131,7 @@ def _find_json_hooks_rce(obj: Any, _in_hooks: bool = False) -> list[str]:
                         str_parts = [str(a) for a in v if isinstance(a, str)]
                         if str_parts:
                             found.extend(_find_shell_rce_hazards(" ".join(str_parts)))
+                            found.extend(_find_shell_rce_hazards(_quote_hook_argv_parts(str_parts)))
                         for item in v:
                             if isinstance(item, (dict, list)):
                                 children.append((item, True))

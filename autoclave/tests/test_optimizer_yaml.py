@@ -655,6 +655,152 @@ class TestOptimizerYaml(unittest.TestCase):
         with self.assertRaises(ValueError):
             yaml_rewrite._unquote_yaml_key('"bad\\qescape"')
 
+class TestRegressions(unittest.TestCase):
+    """Regression tests for fixes found during hardening passes."""
+
+    def test_optimizer_rewriter_brief_rejects_dup_train_id_and_non_list_misses(self) -> None:
+        eval_dup = {
+            "mode": "single",
+            "targets": [{"slug": "s1", "name": "S1"}],
+            "queries": [
+                {"id": "q1", "split": "train", "prompt": "p1", "expected": "S1"},
+                {"id": "q1", "split": "train", "prompt": "p2", "expected": "NONE"},
+            ],
+        }
+        with self.assertRaises(ValueError):
+            optimizer_tools.build_rewriter_brief(eval_dup, [], [])
+
+        eval_ok = {
+            "mode": "single",
+            "targets": [{"slug": "s1", "name": "S1"}],
+            "queries": [{"id": "q1", "split": "train", "prompt": "p1", "expected": "S1"}],
+        }
+        with self.assertRaises(ValueError):
+            optimizer_tools.build_rewriter_brief(eval_ok, [{"id": "a1", "misses": "NOT_A_LIST"}], [])
+
+    def test_yaml_rewrite_unquote_key_rejects_lone_surrogate(self) -> None:
+        with self.assertRaises(ValueError):
+            yaml_rewrite._unquote_yaml_key('"\\uD800"')
+
+    def test_yaml_rewrite_next_line_block_scalar_and_tab_col0_seq(self) -> None:
+        doc_key = (
+            "---\n"
+            "name: my-skill\n"
+            "other:\n"
+            "  |\n"
+            '  key: "unclosed quote\n'
+            "description: old desc\n"
+            "---\n"
+        )
+        out_key = yaml_rewrite.replace_frontmatter_description(doc_key, "Use when testing edge cases.")
+        self.assertIn("description: Use when testing edge cases.", out_key)
+
+        doc_dash = (
+            "---\n"
+            "name: my-skill\n"
+            "items:\n"
+            "  -\n"
+            "    |\n"
+            '    key: "unclosed quote\n'
+            "description: old desc\n"
+            "---\n"
+        )
+        out_dash = yaml_rewrite.replace_frontmatter_description(doc_dash, "Use when testing edge cases.")
+        self.assertIn("description: Use when testing edge cases.", out_dash)
+
+        doc_tab = (
+            "---\n"
+            "name: my-skill\n"
+            "description:\n"
+            "-\titem1\n"
+            "extra: 1\n"
+            "---\n"
+        )
+        out_tab = yaml_rewrite.replace_frontmatter_description(doc_tab, "Use when testing edge cases.")
+        self.assertIn("description: Use when testing edge cases.", out_tab)
+        self.assertNotIn("-\titem1", out_tab)
+
+        # Malformed col-0 sequence after mapping key must not inherit stale sub_pending_indent.
+        doc_stale = (
+            "---\n"
+            "name: test-skill\n"
+            "other:\n"
+            "    subkey:\n"
+            "# separator\n"
+            "mid: 1\n"
+            "- a:\n"
+            "  |\n"
+            '    k: "unclosed\n'
+            "description: real desc\n"
+            "---\n"
+            "body\n"
+        )
+        # Round-trip parser rightly rejects top-level sequence, so verify error is NOT "No top-level 'description:'".
+        with self.assertRaisesRegex(ValueError, "YAML round-trip verification failed"):
+            yaml_rewrite.replace_frontmatter_description(doc_stale, "New description. Use when testing.")
+
+    def test_yaml_rewrite_nested_dash_col0_comment_and_quoted_nested_key(self) -> None:
+        doc_nested_dash = (
+            "---\n"
+            "name: test\n"
+            "notes:\n"
+            "  - -\n"
+            "      |\n"
+            "        hello\n"
+            '    - "quote spanning\n'
+            "description: not a real key\n"
+            '      end quote"\n'
+            "description: real desc\n"
+            "---\n"
+            "body\n"
+        )
+        out_nd = yaml_rewrite.replace_frontmatter_description(doc_nested_dash, "Use when testing nested sequences.")
+        self.assertIn("description: Use when testing nested sequences.", out_nd)
+        self.assertIn("description: not a real key", out_nd)
+
+        doc_plain_cmt = (
+            "---\n"
+            "name: test\n"
+            "description: line one\n"
+            "# comment at col 0\n"
+            "  line two\n"
+            "other: 1\n"
+            "---\n"
+            "body\n"
+        )
+        out_pc = yaml_rewrite.replace_frontmatter_description(doc_plain_cmt, "Use when testing.")
+        self.assertIn("description: Use when testing.", out_pc)
+        self.assertNotIn("line two", out_pc)
+
+        doc_blk_cmt = (
+            "---\n"
+            "name: test\n"
+            "description:\n"
+            "# comment at col 0\n"
+            "  |\n"
+            "    old desc\n"
+            "other: 1\n"
+            "---\n"
+            "body\n"
+        )
+        out_bc = yaml_rewrite.replace_frontmatter_description(doc_blk_cmt, "Use when testing.")
+        self.assertIn("description: Use when testing.", out_bc)
+        self.assertNotIn("old desc", out_bc)
+
+        doc_qkey = (
+            "---\n"
+            "name: test\n"
+            "description:\n"
+            '  "foo": bar\n'
+            "  baz: qux\n"
+            "other: 1\n"
+            "---\n"
+            "body\n"
+        )
+        out_qk = yaml_rewrite.replace_frontmatter_description(doc_qkey, "Use when testing.")
+        self.assertIn("description: Use when testing.", out_qk)
+        self.assertNotIn("baz: qux", out_qk)
+
 
 if __name__ == "__main__":
     unittest.main()

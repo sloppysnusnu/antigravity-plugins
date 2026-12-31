@@ -1482,7 +1482,10 @@ def _join_attached_shell_payload(raw_part: str, extra_tail: list[str]) -> str:
     if rp.startswith(("(", "{")):
         full_grp = " ".join([rp] + extra_tail) if extra_tail else rp
         close_idx = _find_matching_group_end(full_grp)
-        return full_grp[1:close_idx] if close_idx != -1 else full_grp[1:]
+        if close_idx != -1:
+            tail_after = full_grp[close_idx + 1 :].strip()
+            return f"{full_grp[1:close_idx]} {tail_after}" if tail_after else full_grp[1:close_idx]
+        return full_grp[1:]
     for qd in ('""', "''"):
         if rp.startswith(qd):
             tail_end = extra_tail[-1] if extra_tail else rp[len(qd) :]

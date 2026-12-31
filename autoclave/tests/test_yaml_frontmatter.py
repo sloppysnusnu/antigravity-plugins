@@ -584,6 +584,19 @@ class TestHardenRound5YamlAndCoreLib(unittest.TestCase):
         _, _, errs = yaml_frontmatter.parse_frontmatter_mapping("---\nitems: [\n  # just a comment\n]\n---\nbody\n")
         self.assertEqual(errs, [])
 
+class TestRegressions(unittest.TestCase):
+    """Regression tests for fixes found during hardening passes."""
+
+    def test_yaml_flow_sequence_leading_hash_not_treated_as_comment(self) -> None:
+        _, _, errs1 = yaml_frontmatter.parse_frontmatter_mapping("---\ntags: [#a,,b]\n---\n")
+        self.assertTrue(errs1, "Expected empty entry error for [#a,,b]")
+        _, _, errs2 = yaml_frontmatter.parse_frontmatter_mapping("---\ntags: [#a, x: y]\n---\n")
+        self.assertTrue(errs2, "Expected unquoted ':' error for [#a, x: y]")
+
+    def test_yaml_frontmatter_rejects_top_level_sequence_of_mappings(self) -> None:
+        _, _, errs = yaml_frontmatter.parse_frontmatter_mapping("---\n- a: 1\n- b: 2\n---\n")
+        self.assertTrue(errs)
+
 
 if __name__ == "__main__":
     unittest.main()

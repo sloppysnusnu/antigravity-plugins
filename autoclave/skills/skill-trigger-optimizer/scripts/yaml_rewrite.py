@@ -464,6 +464,9 @@ def _skip_description_value_lines(
             if p_strip.strip() == "" or p_strip.startswith("#"):
                 peek += 1
                 continue
+            p_noeol = p_strip.rstrip("\r\n")
+            if hasattr(audit_mod, "YAML_KEY_LINE_RE") and audit_mod.YAML_KEY_LINE_RE.match(p_noeol):
+                break
             if (len(p_line) - len(p_strip)) > 0 and p_strip.startswith(('"', "'")):
                 p_val = p_strip.rstrip("\r\n")
                 q_open = audit_mod.advance_yaml_quote_state(p_val, p_val[0], 1)
@@ -492,19 +495,19 @@ def _skip_description_value_lines(
     allow_col0_seq = val_rest == "" or val_rest.startswith("#")
     while i < len(fm_lines):
         nxt = fm_lines[i]
-        if nxt.strip() == "":
+        if nxt.strip() == "" or nxt.lstrip(" \t").startswith("#"):
             j = i + 1
-            while j < len(fm_lines) and fm_lines[j].strip() == "":
+            while j < len(fm_lines) and (fm_lines[j].strip() == "" or fm_lines[j].lstrip(" \t").startswith("#")):
                 j += 1
             if j < len(fm_lines) and (
                 fm_lines[j].startswith((" ", "\t"))
-                or (allow_col0_seq and (fm_lines[j].startswith("- ") or fm_lines[j].rstrip("\r\n") == "-"))
+                or (allow_col0_seq and (fm_lines[j].startswith(("- ", "-\t")) or fm_lines[j].rstrip("\r\n") == "-"))
             ):
                 i = j
                 continue
             break
         if nxt.startswith((" ", "\t")) or (
-            allow_col0_seq and (nxt.startswith("- ") or nxt.rstrip("\r\n") == "-")
+            allow_col0_seq and (nxt.startswith(("- ", "-\t")) or nxt.rstrip("\r\n") == "-")
         ):
             i += 1
             continue
@@ -605,6 +608,7 @@ def replace_frontmatter_description(
     sub_block_scalar = False
     sub_block_indent = 0
     sub_pending = False
+    sub_pending_indent = 0
     in_other_block = False
     while i < len(fm_lines):
         line = fm_lines[i]
@@ -637,7 +641,10 @@ def replace_frontmatter_description(
                 ls_n = stripped.rstrip("\r\n")
                 sub_v = ""
                 next_sub_pending = False
-                if ls_n.startswith(("- ", "-\t")) or ls_n == "-":
+                next_sub_pending_indent = indent
+                is_seq_line = ls_n.startswith(("- ", "-\t")) or ls_n == "-"
+                has_key_on_line = False
+                if is_seq_line:
                     seq_cur = ls_n
                     last_dash = indent
                     while seq_cur.startswith(("- ", "-\t")):
@@ -645,6 +652,9 @@ def replace_frontmatter_description(
                         seq_cur = seq_cur[1:].lstrip(" \t")
                     if seq_cur == "" or seq_cur == "-" or seq_cur.startswith("#"):
                         next_sub_pending = True
+                        next_sub_pending_indent = (
+                            (indent + (len(ls_n) - len(seq_cur))) if seq_cur == "-" else last_dash
+                        )
                     else:
                         sub_v = seq_cur
                         sub_blk_is_key = False
@@ -653,23 +663,32 @@ def replace_frontmatter_description(
                             if m_sn_seq:
                                 _, sub_v, _ = audit_mod.extract_yaml_key_and_val(m_sn_seq)
                                 sub_blk_is_key = True
+                                has_key_on_line = True
                         if sub_v == "" or sub_v.startswith("#"):
                             next_sub_pending = True
+                            next_sub_pending_indent = (indent + (len(ls_n) - len(seq_cur))) if sub_blk_is_key else last_dash
                 elif hasattr(audit_mod, "YAML_KEY_LINE_RE"):
                     m_sn = audit_mod.YAML_KEY_LINE_RE.match(ls_n)
                     if m_sn:
                         _, sub_v, _ = audit_mod.extract_yaml_key_and_val(m_sn)
+                        has_key_on_line = True
                         if sub_v == "" or sub_v.startswith("#"):
                             next_sub_pending = True
+                            next_sub_pending_indent = indent
                     elif sub_pending:
                         sub_v = ls_n
                 elif sub_pending:
                     sub_v = ls_n
+                prev_sub_pending = sub_pending
+                prev_sub_pending_indent = sub_pending_indent
                 sub_pending = next_sub_pending
+                sub_pending_indent = next_sub_pending_indent
                 if re.match(r"^[>|](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?[ \t]*$", sub_v):
                     sub_block_scalar = True
-                    if ls_n.startswith(("- ", "-\t")):
+                    if is_seq_line:
                         sub_block_indent = (indent + (len(ls_n) - len(seq_cur))) if sub_blk_is_key else last_dash
+                    elif (not has_key_on_line) and prev_sub_pending:
+                        sub_block_indent = prev_sub_pending_indent
                     else:
                         sub_block_indent = indent
                 elif hasattr(audit_mod, "advance_yaml_flow_and_quote_state"):
@@ -682,6 +701,7 @@ def replace_frontmatter_description(
                 continue
             in_other_block = False
             sub_pending = False
+            sub_pending_indent = 0
         if indent == 0 and (stripped.startswith(("- ", "-\t")) or stripped.rstrip("\r\n") == "-"):
             raw_s0 = stripped.rstrip("\r\n")
             seq_cur0 = raw_s0
@@ -699,6 +719,12 @@ def replace_frontmatter_description(
             if sub_v0 == "" or sub_v0 == "-" or sub_v0.startswith("#"):
                 in_other_block = True
                 sub_pending = True
+                sub_pending_indent = (
+                    (len(raw_s0) - len(seq_cur0))
+                    if (sub_blk0_is_key or sub_v0 == "-")
+                    else last_dash0
+                )
+                sub_block_scalar = False
             elif re.match(r"^[>|](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?[ \t]*$", sub_v0):
                 in_other_block = True
                 sub_block_scalar = True
@@ -730,6 +756,7 @@ def replace_frontmatter_description(
                 elif vr_other == "" or vr_other.startswith("#"):
                     in_other_block = True
                     sub_pending = True
+                    sub_pending_indent = 0
                     sub_block_scalar = False
         new_fm.append(line)
         i += 1
