@@ -56,6 +56,8 @@ from lib.yaml_frontmatter import (  # noqa: E402
 )
 from lint import cmd_lint  # noqa: E402
 from runner_checks import has_unpinned_runner  # noqa: E402
+from sarif import build_sarif_report  # noqa: E402
+from verify import cmd_verify  # noqa: E402
 
 
 def cmd_pin(args: argparse.Namespace) -> int:
@@ -63,8 +65,6 @@ def cmd_pin(args: argparse.Namespace) -> int:
     from pins import cmd_pin as _cmd_pin
 
     return _cmd_pin(args)
-from sarif import build_sarif_report  # noqa: E402
-from verify import cmd_verify  # noqa: E402
 
 __all__ = [
     "MAX_LINT_FILE_BYTES",
@@ -153,7 +153,13 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--out", help="Optional output JSON report path.")
     pl.add_argument("--stdout", action="store_true", help="Print full JSON report to stdout even when --out is set.")
     pl.add_argument("--sarif-out", help="Optional output SARIF 2.1.0 JSON path.")
-    pl.add_argument("--strict", action="store_true", help="Exit 1 on warnings as well as errors.")
+    pl.add_argument(
+        "--fail-on",
+        choices=("error", "warning", "none"),
+        default=None,
+        help="Exit 1 when findings meet threshold: 'error' (default), 'warning', or 'none' (always exit 0 on findings).",
+    )
+    pl.add_argument("--strict", action="store_true", help="Exit 1 on warnings as well as errors (cannot be combined with --fail-on).")
     pl.add_argument("--include-disabled", action="store_true", help="Include disabled plugins and their skills on machine scope.")
     pl.add_argument("--skip-external-syntax", action="store_true", help="Skip external runtime syntax checks for .js/.mjs/.sh/.ps1 scripts.")
     pl.add_argument("--skip-security-deep", action="store_true", help="Skip deep security checks (hooks RCE, MCP transport/posture, prompt-injection markers, Python AST sinks, JSON env secrets).")

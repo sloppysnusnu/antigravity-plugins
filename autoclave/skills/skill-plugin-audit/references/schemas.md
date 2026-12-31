@@ -154,6 +154,14 @@ Requires globally unique non-empty `conversation_ids`, `red.contaminated_count =
     "references_read": ["references/schemas.md"],
     "scripts_invoked": []
   },
+  "efficiency": {
+    "red": {"turns": 2, "tool_calls": 1, "est_tokens": 800},
+    "green": {"turns": 3, "tool_calls": 3, "est_tokens": 1300},
+    "delta_turns": 1,
+    "delta_tool_calls": 2,
+    "delta_est_tokens": 500,
+    "pass_gain_per_1k_tokens": 2.0
+  },
   "verdict": "PASS_STRONG|PASS_REDUNDANT|PARTIAL_NOISY|FAIL_INEFFECTIVE",
   "pristine": true,
   "disposition": "KEEP|TIGHTEN|SPLIT|MERGE|DEMOTE_TO_RULE|RETIRE"
@@ -161,6 +169,7 @@ Requires globally unique non-empty `conversation_ids`, `red.contaminated_count =
 ```
 Note: `contaminated` (boolean) and `contaminated_paths` (list of non-empty strings) must stay consistent — `contaminated: false` cannot have non-empty `contaminated_paths`, and `contaminated: true` requires non-empty `contaminated_paths` and `violations` (and is incompatible with `pristine: true`).
 (`adherence` is optional for backwards compatibility and populated from `audit_tools.py check-adherence`. When present and `--no-adherence` is not set, `verify` validates optional boolean `skill_inline` (when `true`, `SKILL_NOT_READ` is omitted and `pristine: true` exempts `skill_md_read: false` and 0-check runs), and enforces that `bool(adherence.references_read) == green.references_used`, `bool(adherence.scripts_invoked) == green.scripts_used`, and `adherence.violations == []` when `pristine: true`.)
+(`efficiency` is optional and advisory—never blocks `PRISTINE`. Per-transcript `audit_tools.py check-adherence` emits `"efficiency": {"turns": int, "tool_calls": int, "est_tokens": int, "token_source": "native"|"estimated"}`; `adherence.compute_tdd_efficiency` aggregates RED/GREEN medians, deltas, and `pass_gain_per_1k_tokens`, which is `null` when `delta_est_tokens <= 0`.)
 
 ## 5. `<AUDIT_DIR>/checkpoints/<lead-slug>.json` (`standard` + `machine` only)
 ```json

@@ -26,6 +26,26 @@ python -B skills/skill-plugin-audit/scripts/audit_tools.py lint --pins pins.json
 python -B skills/skill-plugin-audit/scripts/audit_tools.py pin --pins pins.json --update <selector>
 ```
 
+## Standalone CLI & Repo CI
+
+Run Autoclave directly as a zero-dependency standalone CLI (PEP 621 `pyproject.toml`, Python >=3.11) or in GitHub Actions via the composite `action.yml`:
+
+```bash
+# Standalone CLI (uvx / pipx)
+uvx --from . autoclave lint --workspace . --harness all --fail-on error --sarif-out autoclave.sarif
+```
+
+```yaml
+# .github/workflows/autoclave.yml
+- uses: ./ # or owner/autoclave@v1
+  with:
+    workspace: "."
+    harness: "all"
+    fail-on: "error" # error | warning | none
+    sarif-out: "autoclave.sarif"
+    upload-sarif: "true"
+```
+
 ## Portability
 
 All scripts resolve sibling paths relative to the plugin layout and run with standard library Python only (no third-party dependencies required). Always invoke Python with `-B` to avoid writing `__pycache__` directories inside the plugin bundle. `audit_tools.py` optionally runs `node`, `bash`, or `pwsh` syntax checks when those binaries are on `PATH` (pass `--skip-external-syntax` to disable).

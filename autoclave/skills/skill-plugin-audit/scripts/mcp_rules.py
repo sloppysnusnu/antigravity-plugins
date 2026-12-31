@@ -47,7 +47,7 @@ _CLOSING_SCRIPT_TAG = "<" + "/script"
 _MCP_CLOSING_SCRIPT_RE = re.compile(r"(?i)" + re.escape(_CLOSING_SCRIPT_TAG))
 _MCP_UNSAFE_INLINE_RE = re.compile(r"(?i)unsafe-inline")
 _MCP_ORIGIN_DISABLED_RE = re.compile(
-    r"""(?i)(?:allowed_?(?:hosts|origins)\s*[:=]\s*(?:["']\*["']|[\[\(\{][^\[\(\{\]\)\}\n]{0,500}["']\*["'][^\[\(\{\]\)\}\n]{0,500}[\]\)\}])|enableDnsRebindingProtection\s*[:=]\s*false\b)"""
+    r"""(?i)(?:allowed_?(?:hosts|origins)\s*[:=]\s*(?:["']\*["']|[\[\(\{][^\[\(\{\]\)\}]{0,500}["']\*["'][^\[\(\{\]\)\}]{0,500}[\]\)\}])|enable_?dns_?rebinding_?protection\s*[:=]\s*false\b)"""
 )
 _MCP_UNESCAPED_CLOSING_SCRIPT_IN_QUOTE_RE = re.compile(
     r"""(?i)(?<!\\)(["'`])(?:\\(?!""" + _CLOSING_SCRIPT_TAG + r""")[^\n]|(?!\1|\\|""" + _CLOSING_SCRIPT_TAG + r""")[^\n])*?(?:\\)?"""
@@ -63,7 +63,10 @@ _MCP_MULTILINE_LITERAL_CLOSING_SCRIPT_RE = re.compile(
     + _CLOSING_SCRIPT_TAG
     + r"""(?:\\(?=""" + _CLOSING_SCRIPT_TAG + r""")|\\(?!""" + _CLOSING_SCRIPT_TAG + r""").|(?!\1|\\).){0,8000}?\1"""
 )
-_MCP_SCRIPT_ESCAPE_RE = re.compile(r"""(?i)(?:\\u003c|\\x3c|<\\/script|\.replace\s*\(\s*/</g)""")
+_MCP_REPLACE_ESCAPE_RE = re.compile(
+    r"""\.replace\s*\(\s*/</g[ims]*\s*,\s*(?P<q>["'])(?:(?:\\\\)+(?:u003c|x3c)|&lt;)(?P=q)\s*\)""",
+    re.IGNORECASE,
+)
 _MCP_JS_STDIO_RE = re.compile(r"""\bStdioServerTransport\b""")
 _MCP_JS_STDIN_RE = re.compile(r"""\bprocess\.stdin\b""")
 _MCP_JS_SDK_RE = re.compile(r"""\b(?:McpServer|@modelcontextprotocol/sdk)\b""")
@@ -78,9 +81,20 @@ _MCP_PY_HTTP_LISTEN_RE = re.compile(
     r"""\b(?:ThreadingHTTPServer|HTTPServer)\s*\(|uvicorn\.run\s*\(|\.\s*serve_forever\s*\("""
 )
 _MCP_PY_SHUTDOWN_GUARD_RE = re.compile(
-    r"""\batexit\.register\b|signal\.signal\s*\(\s*signal\.SIGTERM\b|\bfinally\s*:[\s\S]{0,200}\.(?:shutdown|close)\s*\(|stdin[\s\S]{0,80}(?:close|end|eof)"""
+    r"""\batexit\.register\b|signal\.signal\s*\(\s*signal\.SIGTERM\b|\bfinally\s*:[\s\S]{0,200}\.(?:shutdown|close)\s*\(|stdin[\s\S]{0,80}\b(?:close|end|eof)\b"""
     ,
     flags=re.I,
+)
+
+
+_MCP_JS_AST_EXTS = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts"})
+_MCP_JS_AST_TIMEOUT_SECONDS = 5.0
+_MCP_JS_AST_VALID_CODES = frozenset(
+    {
+        "MCP_SHELL_EXEC_FROM_ARGS",
+        "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN",
+        "MCP_STDIO_NO_CLEAN_SHUTDOWN",
+    }
 )
 
 
@@ -89,6 +103,9 @@ __all__ = [
     "_MCP_CLOSING_SCRIPT_RE",
     "_MCP_CSP_CONNECT_WILDCARD_RE",
     "_MCP_DYNAMIC_INTERP_RE",
+    "_MCP_JS_AST_EXTS",
+    "_MCP_JS_AST_TIMEOUT_SECONDS",
+    "_MCP_JS_AST_VALID_CODES",
     "_MCP_JS_HTTP_LISTEN_RE",
     "_MCP_JS_HTTP_SERVER_RE",
     "_MCP_JS_SDK_RE",
@@ -106,7 +123,7 @@ __all__ = [
     "_MCP_PY_SHUTDOWN_GUARD_RE",
     "_MCP_PY_STDIN_RE",
     "_MCP_PY_STDIO_RE",
-    "_MCP_SCRIPT_ESCAPE_RE",
+    "_MCP_REPLACE_ESCAPE_RE",
     "_MCP_SCRIPT_OPEN_RE",
     "_MCP_SHELL_INTERP_RE",
     "_MCP_SHELL_WILDCARD_RE",

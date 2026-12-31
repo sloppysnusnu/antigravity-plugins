@@ -35,6 +35,18 @@ _PIPE_WRAPPER_VALUE_FLAGS_BY_CMD: dict[str, set[str]] = {
 }
 
 
+def _is_ansi_c_quote_open(s: str, idx: int) -> bool:
+    """Return True iff `s[idx]` is `'` preceded by an unescaped `$` (even backslash count)."""
+    if idx <= 0 or s[idx - 1] != "$":
+        return False
+    bs = 0
+    k = idx - 2
+    while k >= 0 and s[k] == "\\":
+        bs += 1
+        k -= 1
+    return (bs % 2) == 0
+
+
 def _is_win_closing_bs_quote(
     s: str,
     bs_idx: int,
@@ -106,7 +118,7 @@ def _split_shell_words_linear(segment: str) -> list[str]:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = "$'" if (ch == "'" and i > 0 and segment[i - 1] == "$") else ch
+                in_q = "$'" if (ch == "'" and _is_ansi_c_quote_open(segment, i)) else ch
                 q_start = i
                 buf.append(ch)
             elif ch in (" ", "\t"):
@@ -119,6 +131,24 @@ def _split_shell_words_linear(segment: str) -> list[str]:
     if buf:
         tokens.append("".join(buf))
     return tokens
+
+
+_BRACE_PREV_KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "time", "!", "-c", "eval"})
+
+
+def _is_brace_group_open(src: str, idx: int, n: int, last_cb: int) -> bool:
+    """Return True only when `{` at `idx` opens a POSIX brace group in command position."""
+    if last_cb <= idx or not (idx + 1 >= n or src[idx + 1].isspace() or src[idx + 1] in (";", "\n")):
+        return False
+    p = idx - 1
+    while p >= 0 and src[p] in (" ", "\t"):
+        p -= 1
+    if p < 0 or src[p] in (";", "|", "&", "(", "{", "\n", "\r"):
+        return True
+    w_end = p + 1
+    while p >= 0 and (src[p].isalnum() or src[p] in ("_", "!", "-")):
+        p -= 1
+    return src[p + 1 : w_end] in _BRACE_PREV_KEYWORDS
 
 
 def _split_top_level_ops(text: str) -> list[str]:
@@ -134,6 +164,7 @@ def _split_top_level_ops(text: str) -> list[str]:
     i = 0
     n = len(text)
     last_dq = text.rfind('"')
+    last_cb = text.rfind("}")
     while i < n:
         ch = text[i]
         if in_q == '"':
@@ -172,10 +203,10 @@ def _split_top_level_ops(text: str) -> list[str]:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = "$'" if (ch == "'" and i > 0 and text[i - 1] == "$") else ch
+                in_q = "$'" if (ch == "'" and _is_ansi_c_quote_open(text, i)) else ch
                 q_start = i
                 buf.append(ch)
-            elif ch in ("(", "{"):
+            elif ch == "(" or (ch == "{" and _is_brace_group_open(text, i, n, last_cb)):
                 depth += 1
                 buf.append(ch)
             elif ch in (")", "}"):
@@ -209,6 +240,7 @@ def _split_top_level_pipes(pipeline: str) -> list[str]:
     i = 0
     n = len(pipeline)
     last_dq = pipeline.rfind('"')
+    last_cb = pipeline.rfind("}")
     while i < n:
         ch = pipeline[i]
         if in_q == '"':
@@ -247,10 +279,10 @@ def _split_top_level_pipes(pipeline: str) -> list[str]:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = "$'" if (ch == "'" and i > 0 and pipeline[i - 1] == "$") else ch
+                in_q = "$'" if (ch == "'" and _is_ansi_c_quote_open(pipeline, i)) else ch
                 q_start = i
                 buf.append(ch)
-            elif ch in ("(", "{"):
+            elif ch == "(" or (ch == "{" and _is_brace_group_open(pipeline, i, n, last_cb)):
                 depth += 1
                 buf.append(ch)
             elif ch in (")", "}"):
@@ -308,7 +340,7 @@ def _strip_attached_redir(tok: str) -> str:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = "$'" if (ch == "'" and i > 0 and tok[i - 1] == "$") else ch
+                in_q = "$'" if (ch == "'" and _is_ansi_c_quote_open(tok, i)) else ch
             elif ch in (">", "<") or (ch == "&" and i + 1 < n and tok[i + 1] == ">"):
                 return tok[:i]
         i += 1
@@ -579,8 +611,11 @@ def _extract_quoted_literals_linear(line: str) -> list[str]:
     i = 0
     while i < n:
         ch = line[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
         if ch in ('"', "'"):
-            is_ansi = ch == "'" and i > 0 and line[i - 1] == "$"
+            is_ansi = ch == "'" and _is_ansi_c_quote_open(line, i)
             q = ch
             buf: list[str] = []
             i += 1
@@ -659,7 +694,7 @@ def _find_matching_group_end(s: str, start: int = 0, *, last_dq: int | None = No
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = "$'" if (ch == "'" and i > 0 and s[i - 1] == "$") else ch
+                in_q = "$'" if (ch == "'" and _is_ansi_c_quote_open(s, i)) else ch
                 q_start = i
             elif ch == open_ch:
                 depth += 1
@@ -699,24 +734,38 @@ def _case_word_step(blob: str, idx: int, limit: int, case_depth: int) -> tuple[i
 def _iter_subshell_spans_linear(
     text_blob: str, start_idx: int, end_idx: int | None = None, *, first_only: bool = False
 ) -> list[str]:
-    """Extract `$(...)`, `` `...` ``, and `<(...)` spans linearly while respecting quotes and nested `case ... esac`."""
+    """Extract `$(...)`, `` `...` ``, `<(...)`, and `>(...)` spans linearly while respecting quotes and nested `case ... esac`."""
     spans: list[str] = []
     n_t = len(text_blob) if end_idx is None else min(len(text_blob), end_idx)
     i_t = start_idx
     while i_t < n_t:
         ch = text_blob[i_t]
-        if (ch == "$" or ch == "<") and i_t + 1 < n_t and text_blob[i_t + 1] == "(":
+        if ch in ("$", "<", ">") and i_t + 1 < n_t and text_blob[i_t + 1] == "(":
             j_t = i_t + 2
             depth = 1
             case_stack: list[int] = [0]
+            q_stack: list[str | None] = []
             in_q: str | None = None
             while j_t < n_t and depth > 0:
                 cj = text_blob[j_t]
                 if in_q == "'":
                     if cj == "'":
                         in_q = None
+                elif in_q == "$'":
+                    if cj == "\\" and j_t + 1 < n_t:
+                        j_t += 2
+                        continue
+                    if cj == "'":
+                        in_q = None
                 elif in_q == '"':
                     if cj == "\\" and j_t + 1 < n_t:
+                        j_t += 2
+                        continue
+                    if cj == "$" and j_t + 1 < n_t and text_blob[j_t + 1] == "(":
+                        q_stack.append(in_q)
+                        in_q = None
+                        case_stack.append(0)
+                        depth += 1
                         j_t += 2
                         continue
                     if cj == '"':
@@ -725,12 +774,15 @@ def _iter_subshell_spans_linear(
                     if cj == "\\" and j_t + 1 < n_t:
                         j_t += 2
                         continue
-                    if cj in ("'", '"'):
+                    if cj == "'" and _is_ansi_c_quote_open(text_blob, j_t):
+                        in_q = "$'"
+                    elif cj in ("'", '"'):
                         in_q = cj
                     elif (cj.isalpha() or cj == "_") and (j_t == 0 or not (text_blob[j_t - 1].isalnum() or text_blob[j_t - 1] == "_")):
                         j_t, case_stack[-1] = _case_word_step(text_blob, j_t, n_t, case_stack[-1])
                         continue
                     elif cj == "(":
+                        q_stack.append(None)
                         case_stack.append(0)
                         depth += 1
                     elif cj == ")":
@@ -740,6 +792,8 @@ def _iter_subshell_spans_linear(
                         if len(case_stack) > 1:
                             case_stack.pop()
                         depth -= 1
+                        if q_stack:
+                            in_q = q_stack.pop()
                 j_t += 1
             end_span = j_t - 1 if depth == 0 else j_t
             spans.append(text_blob[i_t + 2 : end_span])
@@ -773,13 +827,27 @@ def _command_segment_end(line: str, start_idx: int) -> int:
     in_bt = False
     depth = 0
     case_stack: list[int] = [0]
+    q_stack: list[str | None] = []
     while i_l < n_l:
         ch = line[i_l]
         if in_q == "'":
             if ch == "'":
                 in_q = None
+        elif in_q == "$'":
+            if ch == "\\" and i_l + 1 < n_l:
+                i_l += 2
+                continue
+            if ch == "'":
+                in_q = None
         elif in_q == '"':
             if ch == "\\" and i_l + 1 < n_l:
+                i_l += 2
+                continue
+            if ch == "$" and i_l + 1 < n_l and line[i_l + 1] == "(":
+                q_stack.append(in_q)
+                in_q = None
+                case_stack.append(0)
+                depth += 1
                 i_l += 2
                 continue
             if ch == '"':
@@ -794,7 +862,9 @@ def _command_segment_end(line: str, start_idx: int) -> int:
             if ch == "\\" and i_l + 1 < n_l:
                 i_l += 2
                 continue
-            if ch in ("'", '"'):
+            if ch == "'" and _is_ansi_c_quote_open(line, i_l):
+                in_q = "$'"
+            elif ch in ("'", '"'):
                 in_q = ch
             elif ch == "`":
                 in_bt = True
@@ -802,6 +872,7 @@ def _command_segment_end(line: str, start_idx: int) -> int:
                 i_l, case_stack[-1] = _case_word_step(line, i_l, n_l, case_stack[-1])
                 continue
             elif ch == "(":
+                q_stack.append(None)
                 case_stack.append(0)
                 depth += 1
             elif ch == ")" and depth > 0:
@@ -811,6 +882,8 @@ def _command_segment_end(line: str, start_idx: int) -> int:
                 if len(case_stack) > 1:
                     case_stack.pop()
                 depth -= 1
+                if q_stack:
+                    in_q = q_stack.pop()
             elif depth == 0 and ch in (";", "|", "&"):
                 if ch == "|" and i_l > 0 and line[i_l - 1] == ">":
                     i_l += 1
@@ -858,7 +931,7 @@ def _extract_embedded_subshells(text: str, _depth: int = 0, *, top_level_only: b
                 in_ansi_single = False
             elif in_single:
                 in_single = False
-            elif i > 0 and text[i - 1] == "$":
+            elif _is_ansi_c_quote_open(text, i):
                 in_ansi_single = True
             else:
                 in_single = True
@@ -868,7 +941,7 @@ def _extract_embedded_subshells(text: str, _depth: int = 0, *, top_level_only: b
             if not in_double and (ch.isalpha() or ch == "_") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
                 i, case_stack[-1] = _case_word_step(text, i, n, case_stack[-1])
                 continue
-            if ch in ("$", "<", ">") and i + 1 < n and text[i + 1] == "(":
+            if (ch == "$" or (not in_double and ch in ("<", ">"))) and i + 1 < n and text[i + 1] == "(":
                 stack.append((True, i + 2, in_single, in_ansi_single, in_double, case_stack[-1] > 0))
                 sub_depth += 1
                 case_stack.append(0)
@@ -983,7 +1056,7 @@ def _strip_inline_shell_comment(line: str) -> str:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = "$'" if (ch == "'" and i > 0 and line[i - 1] == "$") else ch
+                in_q = "$'" if (ch == "'" and _is_ansi_c_quote_open(line, i)) else ch
                 q_start = i
             elif ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
                 return line[:i]
@@ -1005,6 +1078,7 @@ def _split_top_level_amps(text: str) -> list[str]:
     i = 0
     n = len(text)
     last_dq = text.rfind('"')
+    last_cb = text.rfind("}")
     while i < n:
         ch = text[i]
         if in_q == '"':
@@ -1043,10 +1117,10 @@ def _split_top_level_amps(text: str) -> list[str]:
                 i += 2
                 continue
             if ch in ('"', "'"):
-                in_q = "$'" if (ch == "'" and i > 0 and text[i - 1] == "$") else ch
+                in_q = "$'" if (ch == "'" and _is_ansi_c_quote_open(text, i)) else ch
                 q_start = i
                 buf.append(ch)
-            elif ch in ("(", "{"):
+            elif ch == "(" or (ch == "{" and _is_brace_group_open(text, i, n, last_cb)):
                 depth += 1
                 buf.append(ch)
             elif ch in (")", "}"):
@@ -1296,7 +1370,7 @@ def _unwrap_wsl_prefix(tokens: list[str], start: int = 0) -> int:
 _PS_CMD_FLAG_PAT = r"[-/](?:c(?:o(?:m(?:m(?:a(?:n(?:d(?:w(?:i(?:t(?:h(?:a(?:r(?:g(?:s)?)?)?)?)?)?)?)?)?)?)?)?)?)?|cwa)"
 _PS_CMD_FLAG_RE = re.compile(rf"^{_PS_CMD_FLAG_PAT}[:=]?$", flags=re.I)
 _PS_CMD_FLAG_ATT_RE = re.compile(
-    rf"""^{_PS_CMD_FLAG_PAT}(?:\s+|[:=]|(?=\$?["']|[({{]))(.+)$""",
+    rf"""^{_PS_CMD_FLAG_PAT}(?:\s+|[:=]|(?=\$?["'`(]|[({{]))(.+)$""",
     flags=re.I | re.S,
 )
 _COMPLETE_EXEC_FLAG_RE = re.compile(
@@ -1306,16 +1380,64 @@ _COMPLETE_EXEC_FLAG_RE = re.compile(
 _FLAG_INNER_CHARS_RE = re.compile(r"^[A-Za-z-+/:=\\^]+$")
 
 
+def _ps_flag_can_extend(cur_pref: str, clean_cand: str, s: str, after_idx: int) -> bool:
+    """Return True if appending `clean_cand` extends `cur_pref` toward a PS -Command/-cwa flag."""
+    if not clean_cand:
+        return False
+    combined = cur_pref + clean_cand
+    if _PS_CMD_FLAG_RE.fullmatch(combined):
+        return True
+    if combined.lower() in ("-cw", "/cw"):
+        p = after_idx
+        n_s = len(s)
+        while p < n_s:
+            c = s[p]
+            if c in ("`", "\\", "^"):
+                p += 1
+                continue
+            if c in ('"', "'") and p + 1 < n_s and s[p + 1] == c:
+                p += 2
+                continue
+            break
+        if p < n_s:
+            if s[p] in ("a", "A"):
+                nxt = p + 1
+                return nxt >= n_s or not (s[nxt].isascii() and s[nxt].isalpha())
+            if s[p] in ('"', "'"):
+                q = s[p]
+                q_end = s.find(q, p + 1)
+                if q_end != -1:
+                    inner = s[p + 1 : q_end].replace("\\", "").replace("^", "")
+                    if inner.lower() == "a":
+                        nxt = q_end + 1
+                        return nxt >= n_s or not (s[nxt].isascii() and s[nxt].isalpha())
+    return False
+
+
+def _ps_bt_can_extend(s: str, i: int, cur_pref: str) -> bool:
+    """Return True if the backtick at `i` sits inside an obfuscated PS -Command/-cwa flag."""
+    n_s = len(s)
+    end_bt = i + 1
+    while end_bt < n_s and s[end_bt] not in ("`", ":", "=", '"', "'", "(", "{", "$"):
+        end_bt += 1
+    if end_bt == i + 1:
+        return False
+    seg_clean = s[i + 1 : end_bt].replace("\\", "").replace("^", "")
+    if not (seg_clean.isascii() and seg_clean.isalpha()):
+        return False
+    return _ps_flag_can_extend(cur_pref, seg_clean, s, end_bt)
+
+
 def _deobf_shell_flag_token(raw: str) -> str:
     """Deobfuscate inline quotes/backslashes/carets in a leading shell flag prefix without touching attached payloads."""
     s = raw.strip()
     if not s:
         return s
-    if s[0] not in ("-", "+", "/", '"', "'", "\\", "^"):
+    if s[0] not in ("-", "+", "/", '"', "'", "\\", "^", "`"):
         return s
     if len(s) >= 2 and s[0] in ('"', "'") and _is_single_quoted_span(s, 0, s[0], allow_backslash=(s[0] == '"')):
         s = _unquote_shell_token(s)
-        if not s or s[0] not in ("-", "+", "/", '"', "'", "\\", "^"):
+        if not s or s[0] not in ("-", "+", "/", '"', "'", "\\", "^", "`"):
             return s
     prefix: list[str] = []
     pref_len = 0
@@ -1354,8 +1476,31 @@ def _deobf_shell_flag_token(raw: str) -> str:
             if i + 1 < n and s[i + 1] == ch:
                 if pref_len > 0:
                     if pref_len <= 16:
-                        if _COMPLETE_EXEC_FLAG_RE.fullmatch("".join(prefix)):
-                            break
+                        cur_pref = "".join(prefix)
+                        if _COMPLETE_EXEC_FLAG_RE.fullmatch(cur_pref):
+                            # Allow empty quotes inside PowerShell -Command/-CommandWithArgs prefixes
+                            # (e.g. -Co""mmand, -Command""WithArgs) while still breaking sh -c""npx".
+                            can_extend_ps = False
+                            p_next = i + 2
+                            while p_next + 1 < n and s[p_next] in ('"', "'") and s[p_next + 1] == s[p_next]:
+                                p_next += 2
+                            if p_next < n:
+                                q_next = s[p_next]
+                                if q_next in ('"', "'"):
+                                    p_end = s.find(q_next, p_next + 1)
+                                    cand = s[p_next + 1 : p_end] if p_end != -1 else ""
+                                else:
+                                    p_end = p_next
+                                    while p_end < n and s[p_end].isascii() and (s[p_end].isalpha() or s[p_end] in ("\\", "^")):
+                                        p_end += 1
+                                    cand = s[p_next:p_end]
+                                clean_cand = cand.replace("\\", "").replace("^", "")
+                                if _ps_flag_can_extend(cur_pref, clean_cand, s, p_end + (1 if q_next in ('"', "'") and p_end != -1 else 0)):
+                                    can_extend_ps = True
+                            if not can_extend_ps:
+                                break
+                            i = p_next
+                            continue
                     elif first_ch in ("-", "+") and all_alpha_tail and has_c:
                         break
                 i += 2
@@ -1377,7 +1522,7 @@ def _deobf_shell_flag_token(raw: str) -> str:
                             cand_inner = s[i + 1 : j]
                             if cand_inner and _FLAG_INNER_CHARS_RE.fullmatch(cand_inner):
                                 clean_cand = cand_inner.replace("\\", "").replace("^", "")
-                                can_extend_ps = bool(_PS_CMD_FLAG_RE.fullmatch(cur_pref + clean_cand))
+                                can_extend_ps = _ps_flag_can_extend(cur_pref, clean_cand, s, j + 1)
                         if not can_extend_ps:
                             break
                 elif first_ch in ("-", "+") and all_alpha_tail and has_c:
@@ -1392,8 +1537,30 @@ def _deobf_shell_flag_token(raw: str) -> str:
                         break
                     continue
             break
-        if ch in ("\\", "^") and (
-            i + 1 == n or s[i + 1].isalpha() or s[i + 1] in ("-", "+", "/", ":", "=")
+        if (
+            (
+                ch in ("\\", "^")
+                or (
+                    ch == "`"
+                    and not (
+                        pref_len > 0
+                        and (
+                            (
+                                pref_len <= 16
+                                and _COMPLETE_EXEC_FLAG_RE.fullmatch(cur_bt_pref := "".join(prefix))
+                                and not _ps_bt_can_extend(s, i, cur_bt_pref)
+                            )
+                            or (
+                                pref_len > 16
+                                and first_ch in ("-", "+")
+                                and all_alpha_tail
+                                and has_c
+                            )
+                        )
+                    )
+                )
+            )
+            and (i + 1 == n or s[i + 1].isalpha() or s[i + 1] in ("-", "+", "/", ":", "="))
         ):
             i += 1
             continue
@@ -1588,13 +1755,13 @@ def _scan_shell_exec_flag(
                 return i, None, skip_opt
             if allow_attached:
                 m_att_delim = re.match(
-                    r"""^[-+][a-bd-z]*c(?:[a-z]*(?=\$?["']|[({])|[:=])(.+)$""",
+                    r"""^[-+][a-bd-zA-Z]*c[a-zA-Z]?(?:(?=\$?["'`(]|[({])|[:=])(.+)$""",
                     au,
                     flags=re.S,
                 )
                 if m_att_delim:
                     return i, _join_attached_shell_payload(m_att_delim.group(1), str_args[i + 1 :]), False
-                m_att = re.match(r"^-[a-bd-z]*c(.+)$", au, flags=re.S)
+                m_att = re.match(r"^-[a-bd-zA-Z]*c(.+)$", au, flags=re.S)
                 if m_att:
                     return i, _join_attached_shell_payload(m_att.group(1), str_args[i + 1 :]), False
             if not au.startswith(("-", "+")):
@@ -1606,15 +1773,15 @@ def _scan_shell_exec_flag(
         al = au.lower()
         if (
             al in ("/c", "/k", "/command")
-            or bool(re.fullmatch(r"[-+][a-bd-z]*c[a-z]*[:=]?", al))
+            or bool(re.fullmatch(r"[-+][a-bd-zA-Z]*c[a-zA-Z]*[:=]?", au))
             or bool(_PS_CMD_FLAG_RE.fullmatch(al))
         ):
             return 0, None, False
         if allow_attached:
             m_any = re.match(
-                rf"""^(?:/[ck]|/command|[-+][a-bd-z]*c[a-z]*|{_PS_CMD_FLAG_PAT})(?:[:=]|(?=\$?["']|[({{]))(.+)$""",
+                rf"""^(?:(?i:/[ck]|/command|{_PS_CMD_FLAG_PAT})|[-+][a-bd-zA-Z]*c[a-zA-Z]?)(?:[:=]|(?=\$?["'`(]|[({{]))(.+)$""",
                 au,
-                flags=re.I | re.S,
+                flags=re.S,
             )
             if m_any:
                 return 0, _join_attached_shell_payload(m_any.group(1), str_args[1:]), False
@@ -1694,6 +1861,7 @@ __all__ = [
     "_is_win_closing_bs_quote",
     "_is_wrapper_positional_arg",
     "_is_wrapper_value_flag",
+    "_iter_subshell_spans_linear",
     "_norm_wrapper_cmd_base",
     "_scan_shell_exec_flag",
     "_split_shell_words_linear",

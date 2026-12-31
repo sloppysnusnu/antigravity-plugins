@@ -70,6 +70,14 @@ def _read_autoclave_version() -> str:
             return ver.strip()
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
         pass
+    try:
+        from importlib import metadata as importlib_metadata
+
+        ver = importlib_metadata.version("autoclave")
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except Exception:
+        pass
     return "0.0.0"
 
 

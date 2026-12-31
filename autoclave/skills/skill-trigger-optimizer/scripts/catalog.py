@@ -272,6 +272,8 @@ def rank_competitors_bm25(
     top_k: int = 3,
     k1: float = 1.2,
     b: float = 0.75,
+    target_harness: str | None = None,
+    target_keys: set[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Rank top-K catalog competitors using BM25 with Lucene IDF on negative-stripped descriptions."""
     if top_k < 0:
@@ -281,16 +283,36 @@ def rank_competitors_bm25(
     docs: list[tuple[dict[str, Any], list[str]]] = []
     seen_comp_keys: set[tuple[str, str]] = set()
     query_tokens: list[str] = []
+    target_slugs_l = {str(s).strip().lower() for s in target_slugs}
+    target_harness_l = target_harness.strip().lower() if isinstance(target_harness, str) and target_harness.strip() else None
+    target_keys_l = (
+        {(str(s).strip().lower(), str(h).strip().lower()) for s, h in target_keys}
+        if target_keys is not None
+        else None
+    )
+    seen_target_slugs: set[str] = set()
     for item in catalog:
         toks = _tokenize(f"{item.get('name', '')} {item.get('description', '')}")
-        if item["slug"] in target_slugs:
-            query_tokens.extend(toks)
-        else:
-            comp_key = (str(item.get("slug", "")).strip().lower(), str(item.get("name", "")).strip().lower())
-            if comp_key in seen_comp_keys:
-                continue
-            seen_comp_keys.add(comp_key)
-            docs.append((item, toks))
+        slug = item["slug"]
+        slug_l = str(slug).strip().lower()
+        item_harness = str(item.get("harness", "")).strip().lower()
+        if slug_l in target_slugs_l:
+            if target_keys_l is not None:
+                is_target = (slug_l, item_harness) in target_keys_l
+            else:
+                is_target = (
+                    (target_harness_l is None and slug_l not in seen_target_slugs)
+                    or (target_harness_l is not None and item_harness == target_harness_l)
+                )
+            if is_target:
+                seen_target_slugs.add(slug_l)
+                query_tokens.extend(toks)
+            continue
+        comp_key = (slug_l, str(item.get("name", "")).strip().lower())
+        if comp_key in seen_comp_keys:
+            continue
+        seen_comp_keys.add(comp_key)
+        docs.append((item, toks))
 
     if not docs or not query_tokens:
         return []

@@ -15,14 +15,24 @@ from .rules import (
     _DANGER_MODS,
     _KNOWN_MOD_NAMES,
     _PY_SAFE_YAML_LOADERS,
+    _SHADOWABLE_BUILTINS,
     _STAR_EXPORTS,
-    _TRY_STAR_CLS,
 )
+
+
+def _is_danger_mod_or_container(mod: str) -> bool:
+    ml = mod.lower()
+    return ml in _DANGER_MODS or ml in ("__globals__", "__sys_modules__")
+
+
+def _is_danger_sym(sym: tuple[str, str]) -> bool:
+    return sym[0].lower() in _DANGER_MODS and sym[1] in _DANGER_ATTRS
 
 
 @dataclass
 class _ScopeState:
     mods: dict[str, str] = field(default_factory=dict)
+    sys_modules: dict[str, str] = field(default_factory=dict)
     syms: dict[str, tuple[str, str]] = field(default_factory=dict)
     consts: dict[str, list[Any]] = field(default_factory=dict)
     dicts: dict[str, list[ast.AST]] = field(default_factory=dict)
@@ -32,6 +42,7 @@ class _ScopeState:
     def copy(self) -> "_ScopeState":
         return _ScopeState(
             mods=dict(self.mods),
+            sys_modules=dict(self.sys_modules),
             syms=dict(self.syms),
             consts={k: list(v) for k, v in self.consts.items()},
             dicts={k: list(v) for k, v in self.dicts.items()},
@@ -42,6 +53,8 @@ class _ScopeState:
     def restore(self, snap: "_ScopeState") -> None:
         self.mods.clear()
         self.mods.update(snap.mods)
+        self.sys_modules.clear()
+        self.sys_modules.update(snap.sys_modules)
         self.syms.clear()
         self.syms.update(snap.syms)
         self.consts.clear()
@@ -70,7 +83,10 @@ class _ScopeState:
         for k, m in final_state.mods.items():
             if k in merged.shadowed:
                 continue
-            if k not in merged.mods or m.lower() in _DANGER_MODS:
+            if k not in merged.mods or (
+                _is_danger_mod_or_container(m)
+                and not _is_danger_mod_or_container(merged.mods[k])
+            ):
                 merged.mods[k] = m
         merged.ambiguous_mods.update(k for k in final_state.ambiguous_mods if k not in merged.shadowed)
         for k, sym in final_state.syms.items():
@@ -80,7 +96,11 @@ class _ScopeState:
             # Never promote a safe YAML loader from final_state if k was unbound at def-time
             if is_safe_y and k not in self.syms:
                 continue
-            if k not in merged.syms or (sym[0].lower() in _DANGER_MODS and not is_safe_y):
+            if k not in merged.syms or (
+                sym[0].lower() in _DANGER_MODS
+                and not is_safe_y
+                and not _is_danger_sym(merged.syms[k])
+            ):
                 merged.syms[k] = sym
         # Mirror _merge_branch_states: drop a safe YAML loader captured at def-time
         # if the enclosing scope later drops or rebinds it to a non-safe symbol.
@@ -115,6 +135,9 @@ class _ScopeState:
                     dst_d.append(dn)
             if len(dst_d) > 64:
                 merged.dicts[k] = dst_d[-64:]
+        for k, m in final_state.sys_modules.items():
+            if k not in merged.sys_modules or m.lower() in _DANGER_MODS:
+                merged.sys_modules[k] = m
         return merged
 
 
@@ -141,6 +164,7 @@ def _merge_branch_states(
     out_d_seen: dict[str, set[int]] = {}
     out_s: dict[str, tuple[str, str]] = {}
     out_m: dict[str, str] = {}
+    out_sm: dict[str, str] = {}
     for b_state in branch_states:
         for k, vals in b_state.consts.items():
             seen = out_c_seen.setdefault(k, set())
@@ -167,11 +191,17 @@ def _merge_branch_states(
                 out_s[k] = sym
             elif out_s[k][0] == "yaml" and out_s[k][1] in _PY_SAFE_YAML_LOADERS and not is_safe_y:
                 out_s[k] = sym
-            elif sym[0].lower() in _DANGER_MODS and not is_safe_y:
+            elif sym[0].lower() in _DANGER_MODS and not is_safe_y and not _is_danger_sym(out_s[k]):
                 out_s[k] = sym
         for k, mod in b_state.mods.items():
-            if k not in out_m or mod.lower() in _DANGER_MODS:
+            if k not in out_m or (
+                _is_danger_mod_or_container(mod)
+                and not _is_danger_mod_or_container(out_m[k])
+            ):
                 out_m[k] = mod
+        for k, mod in b_state.sys_modules.items():
+            if k not in out_sm or mod.lower() in _DANGER_MODS:
+                out_sm[k] = mod
     # Only retain a safe YAML loader if EVERY branch binds it to a safe YAML loader
     for k in list(out_s.keys()):
         sym = out_s[k]
@@ -195,6 +225,8 @@ def _merge_branch_states(
     target.syms.update(out_s)
     target.mods.clear()
     target.mods.update(out_m)
+    target.sys_modules.clear()
+    target.sys_modules.update(out_sm)
     target.ambiguous_mods.clear()
     target.ambiguous_mods.update(out_ambig)
     target.shadowed.clear()
@@ -243,7 +275,8 @@ def _apply_import_stmt(
                 state.syms.pop(local, None)
                 state.shadowed.discard(local)
                 state.ambiguous_mods.discard(local)
-                state.mods[local] = mod_root
+                state.mods[local] = state.sys_modules.get(mod_root, mod_root)
+                state.sys_modules.setdefault(mod_root, mod_root)
                 continue
             if (conditional or local in state.shadowed) and mod_root.lower() == "yaml":
                 state.ambiguous_mods.add(local)
@@ -259,15 +292,18 @@ def _apply_import_stmt(
                 state.mods[local] = mod_root
     elif isinstance(st, ast.ImportFrom) and st.level == 0 and st.module:
         root_mod = st.module.split(".", 1)[0]
+        eff_mod = state.sys_modules.get(root_mod, root_mod) if sequential else root_mod
+        if sequential:
+            state.sys_modules.setdefault(root_mod, root_mod)
         for alias in st.names:
             if alias.name == "*":
-                for exp in _STAR_EXPORTS.get(root_mod, ()):
+                for exp in _STAR_EXPORTS.get(eff_mod, ()):
                     if sequential:
                         state.consts.pop(exp, None)
                         state.dicts.pop(exp, None)
                         state.mods.pop(exp, None)
                         state.shadowed.discard(exp)
-                        state.syms[exp] = (root_mod, exp)
+                        state.syms[exp] = (eff_mod, exp)
                         continue
                     if (
                         exp not in state.syms
@@ -284,14 +320,14 @@ def _apply_import_stmt(
                     state.ambiguous_mods.discard(local)
                     if local in _KNOWN_MOD_NAMES:
                         state.shadowed.add(local)
-                    elif local in ("eval", "exec"):
-                        if (root_mod, alias.name) == ("builtins", local):
+                    elif local in _SHADOWABLE_BUILTINS:
+                        if (eff_mod, alias.name) == ("builtins", local):
                             state.shadowed.discard(local)
                         else:
                             state.shadowed.add(local)
                     else:
                         state.shadowed.discard(local)
-                    state.syms[local] = (root_mod, alias.name)
+                    state.syms[local] = (eff_mod, alias.name)
                     continue
                 if conditional and local.lower() == "yaml":
                     state.ambiguous_mods.add(local)
@@ -309,8 +345,13 @@ def _apply_import_stmt(
                     not is_safe_yaml_loader
                     and (
                         existing_is_safe_yaml
-                        or state.syms[local][0].lower() not in _DANGER_MODS
-                        or root_mod.lower() in _DANGER_MODS
+                        or (
+                            not _is_danger_sym(state.syms[local])
+                            and (
+                                state.syms[local][0].lower() not in _DANGER_MODS
+                                or root_mod.lower() in _DANGER_MODS
+                            )
+                        )
                     )
                 ):
                     state.syms[local] = (root_mod, alias.name)
@@ -355,6 +396,8 @@ def _eval_bool_const(state: _ScopeState, val_node: ast.AST, _depth: int = 0) -> 
             if any(False in s for s in sets):
                 out_b.add(False)
             return out_b
+    if isinstance(val_node, ast.IfExp):
+        return _eval_bool_const(state, val_node.body, _depth + 1) | _eval_bool_const(state, val_node.orelse, _depth + 1)
     if (
         isinstance(val_node, ast.Call)
         and isinstance(val_node.func, ast.Name)
@@ -382,7 +425,9 @@ def _is_falsy_verify(state: _ScopeState, val_node: ast.AST) -> bool:
         if isinstance(val_node.op, ast.And):
             return any(_is_falsy_verify(state, v) for v in val_node.values)
         if isinstance(val_node.op, ast.Or):
-            return all(_is_falsy_verify(state, v) for v in val_node.values)
+            return any(_is_falsy_verify(state, v) for v in val_node.values)
+    if isinstance(val_node, ast.IfExp):
+        return _is_falsy_verify(state, val_node.body) or _is_falsy_verify(state, val_node.orelse)
     if (
         isinstance(val_node, ast.Call)
         and isinstance(val_node.func, ast.Name)
@@ -394,21 +439,27 @@ def _is_falsy_verify(state: _ScopeState, val_node: ast.AST) -> bool:
 
 
 def _is_ssl_cert_none(state: _ScopeState, val_node: ast.AST) -> bool:
-    if isinstance(val_node, ast.Attribute):
-        if isinstance(val_node.value, ast.Name):
-            name = val_node.value.id
-            if name in state.mods:
-                return state.mods[name] == "ssl" and val_node.attr == "CERT_NONE"
-            if name in state.shadowed:
-                return False
-            return name == "ssl" and val_node.attr == "CERT_NONE"
-        return False
-    if isinstance(val_node, ast.Name):
-        return state.syms.get(val_node.id) == ("ssl", "CERT_NONE")
-    return False
+    if isinstance(val_node, ast.NamedExpr):
+        return _is_ssl_cert_none(state, val_node.value)
+    if isinstance(val_node, ast.Attribute) and isinstance(val_node.value, ast.Name):
+        name = val_node.value.id
+        if name in state.mods:
+            if state.mods[name] == "ssl" and val_node.attr == "CERT_NONE":
+                return True
+        elif name not in state.shadowed and name == "ssl" and val_node.attr == "CERT_NONE":
+            return True
+    if isinstance(val_node, ast.Name) and state.syms.get(val_node.id) == ("ssl", "CERT_NONE"):
+        return True
+    from .resolver import _resolve_expr
+    res = _resolve_expr(state, val_node)
+    return res.sym == ("ssl", "CERT_NONE")
 
 
 def _loader_is_safe(state: _ScopeState, lv: ast.AST) -> bool:
+    while isinstance(lv, ast.NamedExpr):
+        lv = lv.value
+    if isinstance(lv, _BoundSym):
+        return lv.sym[0] == "yaml" and lv.sym[1] in _PY_SAFE_YAML_LOADERS
     if isinstance(lv, ast.Attribute):
         if isinstance(lv.value, ast.Name):
             name = lv.value.id
@@ -432,6 +483,15 @@ _MAX_CONST_STR_LEN = 256
 def _eval_str_exprs(state: _ScopeState, expr: ast.AST, _depth: int = 0) -> list[str]:
     if _depth > 8:
         return []
+    if isinstance(expr, ast.BoolOp):
+        out_bo: list[str] = []
+        for v in expr.values:
+            for sv in _eval_str_exprs(state, v, _depth + 1):
+                if sv not in out_bo:
+                    out_bo.append(sv)
+        return out_bo[:16]
+    if isinstance(expr, ast.IfExp):
+        return _eval_str_exprs(state, expr.body, _depth + 1) + _eval_str_exprs(state, expr.orelse, _depth + 1)
     if isinstance(expr, ast.NamedExpr):
         return _eval_str_exprs(state, expr.value, _depth + 1)
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):

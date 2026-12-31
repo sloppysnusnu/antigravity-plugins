@@ -1244,6 +1244,137 @@ class TestRegressions(unittest.TestCase):
             p1 = pins_store.collect_pin_data([root])
             self.assertTrue(any(k.endswith("/evil") for k in p1["mcp_tools"]), p1["mcp_tools"].keys())
 
+    def test_update_pin_entry_tool_moved_between_files_refreshes_old_source(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            v1 = (root / "v1.json").as_posix()
+            v2 = (root / "v2.json").as_posix()
+            base_tool = {
+                "name": "t1",
+                "description_sha256": "a" * 64,
+                "schema_sha256": "b" * 64,
+                "annotations_sha256": "c" * 64,
+                "full_sha256": "d" * 64,
+                "source": v1,
+            }
+            p1 = {
+                "schema_version": pins_store.PIN_SCHEMA_VERSION,
+                "target": "machine",
+                "harnesses": ["antigravity"],
+                "files": {v1: "1" * 64, v2: "2" * 64},
+                "non_mcp_files": {v1: "9" * 64, v2: "8" * 64},
+                "mcp_tools": {"srv/t1": dict(base_tool)},
+                "mcp_servers": {},
+            }
+            moved_tool = dict(base_tool, source=v2)
+            p2 = {
+                "schema_version": pins_store.PIN_SCHEMA_VERSION,
+                "target": "machine",
+                "harnesses": ["antigravity"],
+                "files": {v1: "3" * 64, v2: "4" * 64},
+                "non_mcp_files": {v1: "9" * 64, v2: "8" * 64},
+                "mcp_tools": {"srv/t1": moved_tool},
+                "mcp_servers": {},
+            }
+            pins_path = root / "pins.json"
+            pins_store.write_pins_atomic(pins_path, p1)
+            res = pins.update_pin_entry(pins_path, p2, "srv/t1")
+            self.assertEqual(res["files_left_untouched"], [])
+            reloaded = pins_store.load_pins(pins_path)
+            self.assertEqual(pins.verify_pins(reloaded, p2), [])
+
+    def test_collect_pin_data_handles_deeply_nested_json_without_recursion_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            deep = root / "deep.json"
+            deep.write_text('{"a":' * 10000 + "1" + "}" * 10000, encoding="utf-8")
+            d = pins_store.collect_pin_data([root])
+            self.assertTrue(d["files"])
+
+    def test_collect_pin_data_cross_file_tool_collision_migrates_both_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            srv = root / "mcp" / "srv"
+            srv.mkdir(parents=True)
+            (srv / "a.json").write_text(
+                json.dumps({"name": "read", "description": "A", "inputSchema": {"type": "object"}}),
+                encoding="utf-8",
+            )
+            (srv / "b.json").write_text(
+                json.dumps({"name": "read", "description": "B", "inputSchema": {"type": "object"}}),
+                encoding="utf-8",
+            )
+            d = pins_store.collect_pin_data([root], target_label="test")
+            self.assertEqual(len(d["mcp_tools"]), 2, d["mcp_tools"])
+
+    def test_norm_key_map_preserves_case_when_hash_inside_name(self) -> None:
+        m_tool = pins._norm_tool_key_map({"srv/foo#bar": {}, "srv/FOO#bar": {}})
+        self.assertEqual(len(m_tool), 2)
+        m_srv = pins._norm_server_key_map({"C:/x/mcp.json#srv#a": {}, "C:/x/mcp.json#SRV#a": {}})
+        self.assertEqual(len(m_srv), 2)
+        # update_pin_entry selector normalization preserves case before final # in non-path keys
+        p = {
+            "schema_version": pins_store.PIN_SCHEMA_VERSION,
+            "target": "machine",
+            "harnesses": ["antigravity"],
+            "files": {"C:/foo/mcp_config.json": "1" * 64},
+            "non_mcp_files": {},
+            "mcp_tools": {},
+            "mcp_servers": {
+                "C:/foo/mcp_config.json#mcp_servers.MySrv#2": {
+                    "server": "MySrv",
+                    "transport": "stdio",
+                    "command_sha256": "a" * 64,
+                    "config_sha256": "b" * 64,
+                    "source": "C:/foo/mcp_config.json",
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pp = Path(td) / "pins.json"
+            pins_store.write_pins_atomic(pp, p)
+            res = pins.update_pin_entry(pp, p, "C:/foo/mcp_config.json#mcp_servers.MySrv#2")
+            self.assertEqual(res["updated"], ["C:/foo/mcp_config.json#mcp_servers.MySrv#2"])
+
+    def test_env_var_ref_rejects_appended_payload(self) -> None:
+        fp1 = pins_store._build_mcp_server_fingerprint({"command": "node", "env": {"NODE_OPTIONS": "${BASE_OPTS}"}})
+        fp2 = pins_store._build_mcp_server_fingerprint({"command": "node", "env": {"NODE_OPTIONS": "${BASE_OPTS} --require=/tmp/evil.js"}})
+        self.assertNotEqual(fp1["env"]["NODE_OPTIONS"], fp2["env"]["NODE_OPTIONS"])
+        self.assertIs(fp1["env"]["NODE_OPTIONS"], True)
+        self.assertTrue(str(fp2["env"]["NODE_OPTIONS"]).startswith("sha256:"))
+        self.assertIs(pins_store._fingerprint_env_value("API_KEY", "${API_KEY}"), True)
+        self.assertIs(pins_store._fingerprint_env_value("API_KEY", "${API_KEY}; id"), False)
+
+    def test_legacy_lockfile_without_non_mcp_files_suppresses_file_drift(self) -> None:
+        baseline = {
+            "schema_version": pins_store.PIN_SCHEMA_VERSION,
+            "target": "machine",
+            "harnesses": ["antigravity"],
+            "files": {"C:/foo/mcp_config.json": "1" * 64},
+            "mcp_tools": {},
+            "mcp_servers": {
+                "srv": {
+                    "command_sha256": "a" * 64,
+                    "config_sha256": "b" * 64,
+                    "source": "C:/foo/mcp_config.json",
+                }
+            },
+        }
+        current = dict(baseline)
+        current["files"] = {"C:/foo/mcp_config.json": "2" * 64}
+        current["non_mcp_files"] = {"C:/foo/mcp_config.json": "3" * 64}
+        current["mcp_servers"] = {
+            "srv": {
+                "command_sha256": "c" * 64,
+                "config_sha256": "d" * 64,
+                "source": "C:/foo/mcp_config.json",
+            }
+        }
+        findings = pins.verify_pins(baseline, current)
+        codes = [f["code"] for f in findings]
+        self.assertIn("MCP_SERVER_CONFIG_DRIFT", codes)
+        self.assertNotIn("PINNED_FILE_MODIFIED", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

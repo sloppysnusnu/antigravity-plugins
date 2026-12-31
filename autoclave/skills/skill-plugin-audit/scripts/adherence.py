@@ -9,6 +9,7 @@ import math
 import os
 import posixpath
 import re
+import statistics
 import sys
 import urllib.parse
 from pathlib import Path
@@ -21,6 +22,7 @@ if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
 from lib.constants import _path_within, _split_raw_scheme, _strip_ext_path_prefix, _unwrap_file_uri, is_int
+from lib.inventory import estimate_tokens
 from lib.transcript import (
     TOOL_CALL_EVENT_TYPES as _TOOL_CALL_EVENT_TYPES,
     TOOL_CALL_LIST_KEYS as _TOOL_CALL_LIST_KEYS,
@@ -72,6 +74,101 @@ def _record_is_model_turn(obj: dict[str, Any], calls: list[tuple[str, dict[str, 
     if str(obj.get("source", "")).strip().upper() == "MODEL" and str(obj.get("type", "")).strip().upper() == "PLANNER_RESPONSE":
         return True
     return False
+
+
+def _extract_usage_tokens(usage: Any) -> int | None:
+    """Extract non-negative total token count from a native API usage dict."""
+    if not isinstance(usage, dict):
+        return None
+    total_val = usage.get("total_tokens")
+    if is_int(total_val) and total_val >= 0:
+        return total_val
+    in_tok = usage.get("input_tokens")
+    out_tok = usage.get("output_tokens")
+    if (is_int(in_tok) and in_tok >= 0) or (is_int(out_tok) and out_tok >= 0):
+        total = (in_tok if is_int(in_tok) and in_tok >= 0 else 0) + (
+            out_tok if is_int(out_tok) and out_tok >= 0 else 0
+        )
+        for ck in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+            cv = usage.get(ck)
+            if is_int(cv) and cv >= 0:
+                total += cv
+        return total
+    p_tok = usage.get("prompt_tokens")
+    c_tok = usage.get("completion_tokens")
+    if (is_int(p_tok) and p_tok >= 0) or (is_int(c_tok) and c_tok >= 0):
+        return (p_tok if is_int(p_tok) and p_tok >= 0 else 0) + (
+            c_tok if is_int(c_tok) and c_tok >= 0 else 0
+        )
+    return None
+
+
+def _extract_record_native_tokens(obj: dict[str, Any]) -> int | None:
+    """Extract native token usage from a single transcript JSONL record, if present."""
+    for key in ("usage", "token_usage"):
+        tok = _extract_usage_tokens(obj.get(key))
+        if tok is not None:
+            return tok
+    msg = obj.get("message")
+    if isinstance(msg, dict):
+        tok = _extract_usage_tokens(msg.get("usage"))
+        if tok is not None:
+            return tok
+    return None
+
+
+def compute_tdd_efficiency(
+    red_metrics: list[dict[str, Any]],
+    green_metrics: list[dict[str, Any]],
+    red_pass_rate: float,
+    green_pass_rate: float,
+) -> dict[str, Any]:
+    """Compute median A/B efficiency metrics and pass gain per 1k tokens."""
+    if not red_metrics:
+        raise ValueError("red_metrics must be a non-empty list")
+    if not green_metrics:
+        raise ValueError("green_metrics must be a non-empty list")
+
+    def _unwrap_eff(entry: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Expected efficiency metric dict, got {type(entry).__name__}")
+        inner = entry.get("efficiency")
+        if isinstance(inner, dict):
+            return inner
+        return entry
+
+    def _median_counts(items: list[dict[str, Any]]) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for field in ("turns", "tool_calls", "est_tokens"):
+            vals: list[int] = []
+            for item in items:
+                eff = _unwrap_eff(item)
+                v = eff.get(field)
+                if not is_int(v) or v < 0:
+                    raise ValueError(f"Efficiency metric {field!r} must be non-negative int (got {v!r})")
+                vals.append(v)
+            out[field] = int(round(statistics.median(vals)))
+        return out
+
+    red_med = _median_counts(red_metrics)
+    green_med = _median_counts(green_metrics)
+    delta_turns = green_med["turns"] - red_med["turns"]
+    delta_tool_calls = green_med["tool_calls"] - red_med["tool_calls"]
+    delta_est_tokens = green_med["est_tokens"] - red_med["est_tokens"]
+    pass_gain = float(green_pass_rate) - float(red_pass_rate)
+    if delta_est_tokens <= 0:
+        pass_gain_per_1k: float | None = None
+    else:
+        pass_gain_per_1k = round((pass_gain / delta_est_tokens) * 1000.0, 6)
+
+    return {
+        "red": red_med,
+        "green": green_med,
+        "delta_turns": delta_turns,
+        "delta_tool_calls": delta_tool_calls,
+        "delta_est_tokens": delta_est_tokens,
+        "pass_gain_per_1k_tokens": pass_gain_per_1k,
+    }
 
 
 def _norm_slash_path(raw: str) -> str:
@@ -214,49 +311,105 @@ def _match_skill_artifact(
     return is_skill_md, ref_rel, script_rel
 
 
-def _extract_command_skill_scripts(cmd_text: str, skill_dir: Path) -> list[str]:
+def _extract_command_skill_scripts(
+    cmd_text: str,
+    skill_dir: Path,
+    script_patterns: list[tuple[str, re.Pattern[str], re.Pattern[str]]] | None = None,
+) -> list[str]:
     """Detect references to files under skill_dir/scripts/ inside a shell command string."""
-    scripts_dir = skill_dir / "scripts"
-    if not scripts_dir.is_dir():
+    if script_patterns is None:
+        script_patterns = _compile_skill_script_patterns(skill_dir)
+    if not script_patterns:
         return []
     cmd_norm = cmd_text.replace("\\", "/").lower()
     cmd_dec = cmd_norm
     for _ in range(3):
-        nxt_d = urllib.parse.unquote(cmd_dec).replace("\\", "/")
+        nxt_d = urllib.parse.unquote(cmd_dec).replace("\\", "/").lower()
         if nxt_d == cmd_dec:
             break
         cmd_dec = nxt_d
     hits: list[str] = []
+    for rel_posix, abs_re, rel_re in script_patterns:
+        if abs_re.search(cmd_norm) or rel_re.search(cmd_norm) or (
+            cmd_dec != cmd_norm and (abs_re.search(cmd_dec) or rel_re.search(cmd_dec))
+        ):
+            hits.append(rel_posix)
+    return hits
+
+
+def _compile_skill_script_patterns(skill_dir: Path) -> list[tuple[str, re.Pattern[str], re.Pattern[str]]]:
+    scripts_dir = skill_dir / "scripts"
+    if not scripts_dir.is_dir():
+        return []
+    out: list[tuple[str, re.Pattern[str], re.Pattern[str]]] = []
     for sf in sorted(scripts_dir.rglob("*")):
         if not sf.is_file():
             continue
         rel_posix = sf.relative_to(skill_dir).as_posix()
         rel_low = rel_posix.lower()
         abs_low = _norm_slash_path(str(sf.resolve())).lower()
-        abs_pat = rf"(?:(?<=file:///)|(?<=file://localhost/)|(?<=//\?/)|(?<![a-z0-9_./:-])){re.escape(abs_low)}(?![a-z0-9_.-])"
-        rel_pat = rf"(?:^|(?<=[\s\"'`=;|&(])|(?<=\./)){re.escape(rel_low)}(?![a-z0-9_.-])"
-        if re.search(abs_pat, cmd_norm) or re.search(rel_pat, cmd_norm) or (
-            cmd_dec != cmd_norm and (re.search(abs_pat, cmd_dec) or re.search(rel_pat, cmd_dec))
-        ):
-            hits.append(rel_posix)
-    return hits
+        abs_re = re.compile(
+            rf"(?:(?<=file:///)|(?<=file://localhost/)|(?<=//\?/)|(?<![a-z0-9_./-])){re.escape(abs_low)}(?![a-z0-9_.-])"
+        )
+        rel_re = re.compile(
+            rf"(?:^|(?<=[\s\"'`=;|&(:])|(?<=\./)){re.escape(rel_low)}(?![a-z0-9_.-])"
+        )
+        out.append((rel_posix, abs_re, rel_re))
+    return out
 
 
 def _extract_command_red_contamination(cmd_text: str, audit_dir: Path | None) -> list[str]:
     """Detect forbidden SKILL.md / .agents / .gemini path accesses in a shell command on RED runs."""
     hits: list[str] = []
-    for tok in re.findall(r"""(?:"[^"]+"|'[^']+'|\S+)""", cmd_text):
-        cleaned = tok.strip().strip('"').strip("'").rstrip(";,)")
+    for tok in re.findall(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""", cmd_text):
+        cleaned = tok.strip().rstrip(";,)")
         if not cleaned:
             continue
-        check_tok = cleaned.split("=", 1)[1] if (cleaned.startswith("-") and "=" in cleaned) else cleaned
-        inner_lits = [m.group(1) if m.group(1) is not None else m.group(2) for m in re.finditer(r"'([^']+)'|\"([^\"]+)\"", check_tok)]
+        if cleaned.startswith("-"):
+            eq_i = cleaned.find("=")
+            col_i = cleaned.find(":")
+            if eq_i != -1 and (col_i == -1 or eq_i < col_i):
+                check_tok = cleaned[eq_i + 1 :]
+            elif col_i != -1:
+                check_tok = cleaned[col_i + 1 :]
+            elif len(cleaned) > 2 and cleaned[1].isalpha() and cleaned[2] in (".", "/", "\\", '"', "'"):
+                check_tok = cleaned[2:]
+            elif re.match(r"^-[A-Za-z](?:skill\.md|\.agents|\.gemini)", cleaned, flags=re.I):
+                check_tok = cleaned[2:]
+            else:
+                check_tok = cleaned
+        else:
+            check_tok = cleaned
+        check_tok = check_tok.strip()
+        if not check_tok:
+            continue
+        # Strip quotes and scan every sub-token so assignments, wrappers, and nested quote-splices are all caught
+        collapsed_q = re.sub(r'["\']', "", check_tok)
+        if _is_red_forbidden_path(collapsed_q, audit_dir):
+            hits.append(collapsed_q)
+            continue
+        found_collapsed_sub = False
+        for sub in re.findall(r"""[^\s`(),;|><&=]+""", collapsed_q):
+            if _is_red_forbidden_path(sub, audit_dir):
+                hits.append(sub)
+                found_collapsed_sub = True
+                break
+        if found_collapsed_sub:
+            continue
+        inner_lits = [m.group(1) if m.group(1) is not None else m.group(2) for m in re.finditer(r"'([^']*)'|\"([^\"]*)\"", check_tok)]
         if inner_lits:
             found_inner = False
             for lit in inner_lits:
                 if _is_red_forbidden_path(lit, audit_dir):
                     hits.append(lit)
                     found_inner = True
+                    break
+                for sub in re.findall(r"""[^\s"'`(),;|><&=]+""", lit):
+                    if _is_red_forbidden_path(sub, audit_dir):
+                        hits.append(sub)
+                        found_inner = True
+                        break
+                if found_inner:
                     break
             if found_inner:
                 continue
@@ -323,8 +476,15 @@ def analyze_transcript_adherence(
     contaminated_paths: list[str] = []
     seen_contam: set[str] = set()
 
+    script_patterns = _compile_skill_script_patterns(skill_dir)
     turn_num = 0
+    native_tokens_total = 0
+    has_native_tokens = False
     for rec in records:
+        rec_tokens = _extract_record_native_tokens(rec)
+        if rec_tokens is not None:
+            has_native_tokens = True
+            native_tokens_total += rec_tokens
         calls = _extract_tool_calls_from_record(rec)
         if _record_is_model_turn(rec, calls):
             turn_num += 1
@@ -365,7 +525,7 @@ def analyze_transcript_adherence(
                     if not isinstance(av, str) or not av.strip():
                         continue
                     if ak.lower() in _CMD_ARG_KEYS or ak == "_raw":
-                        for hit_scr in _extract_command_skill_scripts(av, skill_dir):
+                        for hit_scr in _extract_command_skill_scripts(av, skill_dir, script_patterns=script_patterns):
                             scripts_invoked.add(hit_scr)
                             relevant_here = True
                         if arm_norm == "red":
@@ -427,6 +587,13 @@ def analyze_transcript_adherence(
 
     scripts_sorted = sorted(scripts_invoked)
     adherence_score = round(passed_checks / required_checks, 6) if required_checks > 0 else 1.0
+    if has_native_tokens:
+        est_tokens = native_tokens_total
+        token_source = "native"
+    else:
+        raw_text = tpath.read_bytes().decode("utf-8-sig")
+        est_tokens = estimate_tokens(raw_text)
+        token_source = "estimated"
     return {
         "status": "PASS" if not violations else "FAIL",
         "arm": arm_norm,
@@ -447,6 +614,12 @@ def analyze_transcript_adherence(
         "passed_checks": passed_checks,
         "adherence_score": adherence_score,
         "violations": violations,
+        "efficiency": {
+            "turns": turn_num,
+            "tool_calls": len(tool_sequence),
+            "est_tokens": est_tokens,
+            "token_source": token_source,
+        },
     }
 
 
@@ -486,6 +659,8 @@ def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any
     pass_c = adh.get("passed_checks")
     if not is_int(req_c) or req_c < 0:
         errs.append(f"{slug}: adherence.required_checks must be non-negative int (got {req_c!r})")
+    elif req_c == 0 and adh.get("skill_inline") is not True:
+        errs.append(f"{slug}: adherence.required_checks must be >= 1 when skill_inline is not true (got 0)")
     if not is_int(pass_c) or pass_c < 0 or (is_int(req_c) and pass_c > req_c):
         errs.append(f"{slug}: adherence.passed_checks must be int in 0..required_checks (got {pass_c!r})")
 
@@ -569,7 +744,7 @@ def _validate_adherence_block(slug: str, d: dict[str, Any], green: dict[str, Any
                 or (adh.get("contaminated") is True)
                 or (isinstance(adh.get("contaminated_paths"), list) and len(adh["contaminated_paths"]) > 0)
                 or (arm_low != "red" and adh.get("skill_md_read") is False and not skill_inline)
-                or (arm_low == "red" and adh.get("skill_md_read") is True)
+                or (arm_low == "red" and adh.get("skill_md_read") is True and adh.get("contaminated") is not False)
             )
             if st_val == "PASS" and has_fail_signal:
                 errs.append(f"{slug}: adherence.status='PASS' contradicts violations/failed checks/contamination")

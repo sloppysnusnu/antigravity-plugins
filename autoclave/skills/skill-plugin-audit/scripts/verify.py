@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import urllib.parse
@@ -296,15 +297,26 @@ def _skill_has_lint_findings(
     plugin_dir_map: dict[str, Path],
     plugin_skill_dirs: dict[str, list[Path]],
 ) -> bool:
+    if not lint_finding_paths:
+        return False
     sdir = skill_dir_map.get(slug)
     pname = skill_plugin_map.get(slug)
     pdir = plugin_dir_map.get(pname) if pname else None
     sibling_dirs = [d for d in plugin_skill_dirs.get(pname, []) if d != sdir] if pname else []
     is_top_level_dir = bool(pdir and sdir and sdir == (pdir / "skills"))
+    def _norm_dir_key(p: Path) -> str:
+        s = os.path.normcase(os.path.normpath(_strip_ext_path_prefix(str(p)))).rstrip("\\/")
+        return s
+
+    sdir_key = _norm_dir_key(sdir) if sdir else None
+    pdir_key = _norm_dir_key(pdir) if pdir else None
+    sib_keys = [_norm_dir_key(sib) for sib in sibling_dirs]
     for lp in lint_finding_paths:
-        if sdir and _path_within(lp, sdir) and not (is_top_level_dir and any(_path_within(lp, sib) for sib in sibling_dirs)):
+        lp_key = _norm_dir_key(lp)
+        in_sib = bool(sib_keys) and any(lp_key == sk or lp_key.startswith(sk + os.sep) for sk in sib_keys)
+        if sdir_key and (lp_key == sdir_key or lp_key.startswith(sdir_key + os.sep)) and not (is_top_level_dir and in_sib):
             return True
-        if pdir and _path_within(lp, pdir) and not any(_path_within(lp, sib) for sib in sibling_dirs):
+        if pdir_key and (lp_key == pdir_key or lp_key.startswith(pdir_key + os.sep)) and not in_sib:
             return True
     return False
 
@@ -385,7 +397,7 @@ def _parse_finding_target(target: str) -> _ParsedFindingTarget:
         kind_l = raw_kind.strip().lower()
         ident_s = raw_ident.strip()
         if kind_l == "skill":
-            head, sep, sub = _split_head_and_subpath(ident_s)
+            head, sep, sub = _split_head_and_subpath(ident_s, allow_colon_subpath=True)
             return _ParsedFindingTarget(kind="skill", head=head, subpath=sub, sep=sep, raw_ident=ident_s)
         if kind_l == "plugin":
             head, sep, sub = _split_head_and_subpath(ident_s, allow_harness_prefix=True, allow_colon_subpath=True)
@@ -522,9 +534,9 @@ def _finding_targets_skill(
         if parsed.subpath is None:
             return head_l in skill_matches
         if head_l in skill_matches:
-            if skill_dir is None:
-                return True
-            return _resolved_path_matches(str(skill_dir / parsed.subpath), skill_dir, plugin_dir, sibs, is_top_level_dir)
+            if skill_dir is not None and (parsed.sep in ("/", "\\") or _looks_like_path_sub(parsed.subpath)):
+                return _resolved_path_matches(str(skill_dir / parsed.subpath), skill_dir, plugin_dir, sibs, is_top_level_dir)
+            return True
         if head_l == "skills" and not is_top_level_dir and plugin_dir is not None and skill_dir is not None:
             plug_sub = plugin_dir / "skills" / parsed.subpath
             try:
@@ -574,7 +586,12 @@ def _finding_targets_skill(
                 return _resolved_path_matches(str(plugin_dir / parsed.subpath), skill_dir, plugin_dir, sibs, is_top_level_dir)
             return True
         if head_l in skill_matches:
+            if skill_dir is not None and (parsed.sep in ("/", "\\") or _looks_like_path_sub(parsed.subpath)):
+                return _resolved_path_matches(str(skill_dir / parsed.subpath), skill_dir, plugin_dir, sibs, is_top_level_dir)
             return True
+        if skill_dir is not None and ".." in parsed.subpath:
+            base_parent = (plugin_dir / "skills") if (is_top_level_dir and plugin_dir is not None) else skill_dir.parent
+            return _resolved_path_matches(str(base_parent / parsed.head / parsed.subpath), skill_dir, plugin_dir, sibs, is_top_level_dir)
         return False
     return head_l in skill_matches or head_l in pname_matches
 
@@ -1256,6 +1273,48 @@ def _validate_tdd_pristine(
     return errors
 
 
+def _is_finite_number(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
+
+
+def _validate_efficiency_block(slug: str, d: dict[str, Any]) -> list[str]:
+    """Validate optional tdd/<slug>.json efficiency block (advisory, never blocks PRISTINE)."""
+    if "efficiency" not in d or d["efficiency"] is None:
+        return []
+    eff = d["efficiency"]
+    if not isinstance(eff, dict):
+        return [f"{slug}: efficiency must be an object (got {type(eff).__name__})"]
+    errs: list[str] = []
+    for arm_key in ("red", "green"):
+        if arm_key not in eff or eff[arm_key] is None:
+            continue
+        arm_obj = eff[arm_key]
+        if not isinstance(arm_obj, dict):
+            errs.append(f"{slug}: efficiency.{arm_key} must be an object (got {type(arm_obj).__name__})")
+            continue
+        for ckey in ("turns", "tool_calls", "est_tokens"):
+            if ckey in arm_obj:
+                val = arm_obj[ckey]
+                if not is_int(val) or val < 0:
+                    errs.append(f"{slug}: efficiency.{arm_key}.{ckey} must be non-negative int (got {val!r})")
+    for ckey in ("turns", "tool_calls", "est_tokens"):
+        if ckey in eff:
+            val = eff[ckey]
+            if not is_int(val) or val < 0:
+                errs.append(f"{slug}: efficiency.{ckey} must be non-negative int (got {val!r})")
+    if "token_source" in eff and eff["token_source"] not in ("native", "estimated"):
+        errs.append(f"{slug}: efficiency.token_source must be 'native' or 'estimated' (got {eff['token_source']!r})")
+    for dkey in ("delta_turns", "delta_tool_calls", "delta_est_tokens", "pass_gain_per_1k_tokens"):
+        if dkey in eff and eff[dkey] is not None and not _is_finite_number(eff[dkey]):
+            errs.append(f"{slug}: efficiency.{dkey} must be a finite number or null (got {eff[dkey]!r})")
+    return errs
+
+
 def _validate_tdd_checkpoint(
     slug: str,
     tdd_dir: Path,
@@ -1265,7 +1324,7 @@ def _validate_tdd_checkpoint(
     inv_maps: tuple[dict[str, Path], dict[str, str | None], dict[str, Path], dict[str, list[Path]]],
     check_adherence: bool,
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    if not slug or "/" in slug or "\\" in slug or slug in (".", ".."):
+    if not slug or "/" in slug or "\\" in slug or ":" in slug or slug in (".", ".."):
         return None, [f"INVALID skill slug for TDD checkpoint path: {slug!r}"]
     fp = tdd_dir / f"{slug}.json"
     if not _path_within(fp, tdd_dir):
@@ -1326,6 +1385,8 @@ def _validate_tdd_checkpoint(
 
     if check_adherence:
         errors.extend(_validate_adherence_block(slug, d, green))
+
+    errors.extend(_validate_efficiency_block(slug, d))
 
     # Exact per-conversation_id transcript presence check
     tr_dir = tdd_dir / slug

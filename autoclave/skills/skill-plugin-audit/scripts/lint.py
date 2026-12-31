@@ -23,21 +23,16 @@ if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
 from lib.constants import (
-    INLINE_CODE_RE,
     INVISIBLE_CHARS_RE,
     MAX_LINT_FILE_BYTES,
-    MD_LINK_RE,
     SKIP_DIRS,
     _FENCE_LINE_RE,
     _path_within,
     get_candidate_roots,
     is_link_or_junction,
-    iter_fenced_code_spans,
-    iter_inline_code_spans,
     parse_harnesses,
     read_json_object,
     strip_jsonc,
-    sub_html_comments,
 )
 from lib.inventory import (
     resolve_target,
@@ -46,6 +41,7 @@ from lib.inventory import (
 from lint_mcp import (
     _find_mcp_app_unsafe_html,
     _find_mcp_code_wildcard_and_origin_issues,
+    _find_mcp_js_ast_issues,
     _find_mcp_json_wildcard_bind,
     _find_mcp_shell_exec_from_args,
     _find_mcp_stdio_no_clean_shutdown,
@@ -402,6 +398,43 @@ def _extract_raw_json_string_literals_linear(text: str) -> set[str]:
     return out
 
 
+def _collect_json_unicode_escape_cps(text: str) -> set[str]:
+    """Single-pass parity-aware extractor for JSON \\uXXXX escapes (including UTF-16 surrogate pairs)."""
+    out: set[str] = set()
+    i = 0
+    n = len(text)
+    while i < n:
+        bs = text.find("\\", i)
+        if bs == -1 or bs + 1 >= n:
+            break
+        nxt = text[bs + 1]
+        if nxt == "u" and bs + 6 <= n:
+            hex_hi = text[bs + 2 : bs + 6]
+            try:
+                hi = int(hex_hi, 16)
+            except ValueError:
+                i = bs + 2
+                continue
+            if 0xD800 <= hi <= 0xDBFF and bs + 12 <= n and text[bs + 6 : bs + 8] == "\\u":
+                hex_lo = text[bs + 8 : bs + 12]
+                try:
+                    lo = int(hex_lo, 16)
+                except ValueError:
+                    out.add(f"{hi:x}")
+                    i = bs + 6
+                    continue
+                if 0xDC00 <= lo <= 0xDFFF:
+                    cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                    out.add(f"{cp:x}")
+                    i = bs + 12
+                    continue
+            out.add(f"{hi:x}")
+            i = bs + 6
+        else:
+            i = bs + 2
+    return out
+
+
 def _lint_json_decoded_strings(
     fp: Path,
     parsed: Any,
@@ -415,19 +448,24 @@ def _lint_json_decoded_strings(
     # Precompute raw invisible chars and raw JSON string tokens once in O(N) so
     # per-decoded-string dedup never performs O(|text|) substring scans in a loop.
     raw_invis_chars: set[str] | None = None
+    raw_esc_cps: set[str] | None = None
     seen_dec_uni: set[tuple[str, str]] = set()
     dec_uni_count = 0
-    for js in _iter_json_strings(parsed):
+    decoded_strings = _iter_json_strings(parsed)
+    for js in decoded_strings:
         for _, d_msg in _find_invisible_unicode_all(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
             if d_msg.split(" detected at line ", 1)[0] in raw_uni_msgs:
                 if raw_invis_chars is None:
                     raw_invis_chars = set(INVISIBLE_CHARS_RE.findall(text))
                     if "\u200d" in text:
                         raw_invis_chars.add("\u200d")
-                m_cp = re.search(r"U\+([0-9A-F]{4,6})", d_msg)
-                if m_cp and chr(int(m_cp.group(1), 16)) in raw_invis_chars:
-                    continue
-                if not m_cp and raw_invis_chars:
+                    raw_esc_cps = _collect_json_unicode_escape_cps(text)
+                m_cp = re.search(r"(?:U\+|0x)([0-9A-F]{2,6})", d_msg)
+                if m_cp:
+                    cp_hex = f"{int(m_cp.group(1), 16):x}"
+                    if chr(int(cp_hex, 16)) in raw_invis_chars and cp_hex not in (raw_esc_cps or set()):
+                        continue
+                elif raw_invis_chars and not any(0xE0000 <= int(c, 16) <= 0xE007F for c in (raw_esc_cps or set())):
                     continue
             sig = (js[:80], d_msg)
             if sig in seen_dec_uni:
@@ -445,7 +483,7 @@ def _lint_json_decoded_strings(
     has_unicode_escape: bool | None = None
     seen_dec_sec: set[tuple[str, str]] = set()
     dec_sec_count = 0
-    for js in _iter_json_strings(parsed):
+    for js in decoded_strings:
         for d_line, snippet in _find_inline_secrets(js, max_hits=_MAX_MULTI_HITS_PER_FILE):
             if snippet in raw_sec_snips:
                 if raw_str_lits is None:
@@ -516,13 +554,13 @@ def _lint_json_file(
         return
     if not in_test_dir:
         _lint_json_decoded_strings(fp, parsed, json_text, uni_hits, secret_hits, findings)
+    is_mcp = _is_mcp_json_context(parsed, fp)
     if not eff_skip_security:
         for sk, snip in _find_json_env_secrets(parsed)[:5]:
             findings.append({"severity": "ERROR", "code": "INLINE_SECRET", "path": str(fp), "message": f"Hardcoded secret in JSON container key {sk!r} ({snip})"})
         rce_hits = _find_json_hooks_rce(parsed, _in_hooks=(fp.name.lower() == "hooks.json"))
         if rce_hits:
             findings.append({"severity": "ERROR", "code": "HOOK_OR_SCRIPT_RCE", "path": str(fp), "message": f"Dangerous hook command pattern(s): {', '.join(rce_hits)}"})
-        is_mcp = _is_mcp_json_context(parsed, fp)
         if is_mcp:
             for sev, msg in _find_mcp_transport_issues(parsed):
                 findings.append({"severity": sev, "code": "INSECURE_MCP_TRANSPORT", "path": str(fp), "message": msg})
@@ -531,13 +569,13 @@ def _lint_json_file(
             if posture_flags:
                 findings.append({"severity": "WARNING", "code": "PERMISSIVE_HOST_POSTURE", "path": str(fp), "message": f"Permissive userSettings combination: {', '.join(posture_flags)}"})
         if is_mcp:
-            pi_json_text = strip_jsonc(text) if fp.name.lower() == "plugin.json" else text
+            pi_json_text = json_text if fp.name.lower() == "plugin.json" else text
             for sev, msg in _find_prompt_injection_markers(pi_json_text, is_json=True, max_hits=_MAX_MULTI_HITS_PER_FILE):
                 findings.append(_make_finding(sev, "PROMPT_INJECTION_MARKER", str(fp), msg, _extract_line_from_message(msg)))
     if not eff_skip_mcp:
         for sev, code, msg, line_no in _find_mcp_tool_schema_issues(parsed, fp, text):
             findings.append(_make_finding(sev, code, str(fp), msg, line_no))
-        if _is_mcp_json_context(parsed, fp):
+        if is_mcp:
             for sev, msg, line_no in _find_mcp_json_wildcard_bind(parsed, text):
                 findings.append(_make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no))
             for sev, msg, line_no in _find_mcp_shell_exec_from_args(parsed, text):
@@ -593,12 +631,21 @@ def _lint_code_syntax_and_mcp(
         _check_external_script_syntax(fp, ext, findings, skipped_syntax)
 
     if not eff_skip_mcp:
-        if ext in (".py", ".js", ".mjs", ".cjs", ".ts"):
-            for sev, msg, line_no in _find_mcp_code_wildcard_and_origin_issues(text, ext):
+        if ext == ".py":
+            for sev, msg, line_no in _find_mcp_code_wildcard_and_origin_issues(
+                text, ext, skip_external_syntax=skip_external_syntax
+            ):
                 findings.append(_make_finding(sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", str(fp), msg, line_no))
-            for sev, msg, line_no in _find_mcp_stdio_no_clean_shutdown(text, ext):
+            for sev, msg, line_no in _find_mcp_stdio_no_clean_shutdown(
+                text, ext, skip_external_syntax=skip_external_syntax
+            ):
                 findings.append(_make_finding(sev, "MCP_STDIO_NO_CLEAN_SHUTDOWN", str(fp), msg, line_no))
-        if ext in (".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".py"):
+        elif ext in (".js", ".mjs", ".cjs", ".ts", ".mts"):
+            for sev, code, msg, line_no in _find_mcp_js_ast_issues(
+                text, ext, skip_external_syntax=skip_external_syntax
+            ):
+                findings.append(_make_finding(sev, code, str(fp), msg, line_no))
+        if ext in (".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".mts", ".py"):
             for sev, msg, line_no in _find_mcp_app_unsafe_html(text, ext):
                 findings.append(_make_finding(sev, "MCP_APP_UNSAFE_HTML", str(fp), msg, line_no))
 
@@ -629,7 +676,7 @@ def _lint_file(
     seen_files.add(resolved)
     ext = fp.suffix.lower()
     text_exts = {
-        ".md", ".mdc", ".py", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".json", ".html", ".htm",
+        ".md", ".mdc", ".py", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".mts", ".json", ".html", ".htm",
         ".sh", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".env", ".xml", ".bat", ".cmd", ".txt",
     }
     if ext not in text_exts and fp.name.lower() not in (".env", ".cursorrules"):
@@ -872,14 +919,22 @@ def _check_md_links(
         scan_pos = 0
         ln_len = len(line)
         last_gt = line.rfind(">")
-        # Single-pass bracket stack so unmatched `](` floods never scan backward quadratically.
+        # Single-pass bracket & paren stacks + failed-angle/quote cursors so all branches are O(n).
         open_stack: list[int] = []
         match_open: dict[int, int] = {}
+        paren_stack: list[int] = []
+        match_paren: dict[int, int] = {}
         for bi, bch in enumerate(line):
             if bch == "[":
                 open_stack.append(bi)
             elif bch == "]" and open_stack:
                 match_open[bi] = open_stack.pop()
+            elif bch == "(":
+                paren_stack.append(bi)
+            elif bch == ")" and paren_stack:
+                match_paren[paren_stack.pop()] = bi
+        # Memoize failed end_ang scans when no valid terminator exists in tail
+        ang_fail_from = ln_len + 1
         while scan_pos < ln_len:
             sep = line.find("](", scan_pos)
             if sep == -1:
@@ -893,42 +948,52 @@ def _check_md_links(
                 break
             href = ""
             if line[dst_start] == "<":
-                if dst_start + 1 > last_gt:
+                if dst_start + 1 > last_gt or dst_start + 1 >= ang_fail_from:
                     scan_pos = dst_start + 1
                     continue
                 end_ang = line.find(">", dst_start + 1)
                 if end_ang == -1:
+                    ang_fail_from = dst_start + 1
                     scan_pos = dst_start + 1
                     continue
-                close_p = line.find(")", end_ang + 1)
+                next_sep = line.find("](", end_ang + 1)
+                close_p = line.find(")", end_ang + 1, next_sep if next_sep != -1 else ln_len)
                 if close_p == -1:
-                    break
+                    # Do not swallow a subsequent link; skip only this angle-bracketed destination.
+                    if next_sep == -1:
+                        ang_fail_from = end_ang + 1
+                    scan_pos = end_ang + 1
+                    continue
                 href = line[dst_start + 1 : end_ang].strip()
                 scan_pos = close_p + 1
             else:
-                # Parse destination with balanced parens until whitespace or unmatched ')'
-                p = dst_start
-                pdepth = 0
-                close_p = -1
-                dst_end = -1
-                while p < ln_len:
-                    ch = line[p]
-                    if ch == "(":
-                        pdepth += 1
-                    elif ch == ")":
-                        if pdepth == 0:
-                            close_p = p
-                            if dst_end == -1:
-                                dst_end = p
-                            break
-                        pdepth -= 1
-                    elif ch in (" ", "\t") and dst_end == -1:
-                        dst_end = p
-                    p += 1
+                close_p = match_paren.get(sep + 1, -1)
                 if close_p == -1:
-                    break
-                href = line[dst_start:dst_end].strip() if dst_end > dst_start else ""
-                scan_pos = close_p + 1
+                    # Handle unclosed '(' inside a quoted link title (e.g. [a](missing.md "title (open"))
+                    next_sep_dst = line.find("](", dst_start)
+                    seg_end = next_sep_dst if next_sep_dst != -1 else ln_len
+                    q_pos = line.find('"', dst_start, seg_end)
+                    ws_end = -1
+                    if q_pos != -1:
+                        cand_close = line.find(")", q_pos + 1, seg_end)
+                        if cand_close != -1:
+                            inner_before_q = line[dst_start:q_pos].rstrip(" \t")
+                            if inner_before_q and " " not in inner_before_q and "\t" not in inner_before_q:
+                                href = inner_before_q
+                                scan_pos = cand_close + 1
+                                ws_end = 1
+                    if ws_end == -1:
+                        scan_pos = dst_start
+                        continue
+                else:
+                    inner = line[dst_start:close_p]
+                    ws_idx = len(inner)
+                    for ii, ich in enumerate(inner):
+                        if ich in (" ", "\t"):
+                            ws_idx = ii
+                            break
+                    href = inner[:ws_idx].strip()
+                    scan_pos = close_p + 1
             if (
                 not href
                 or href.startswith("#")
@@ -1230,6 +1295,21 @@ def _check_cross_harness_collisions(
 
 
 def cmd_lint(args: argparse.Namespace) -> int:
+    raw_fail_on = getattr(args, "fail_on", None)
+    strict_flag = bool(getattr(args, "strict", False))
+    if strict_flag and raw_fail_on is not None:
+        print("ERROR: --strict cannot be combined with --fail-on", file=sys.stderr)
+        return 2
+    if raw_fail_on is not None:
+        if raw_fail_on not in ("error", "warning", "none"):
+            print(f"ERROR: invalid --fail-on value: {raw_fail_on!r} (expected error, warning, or none)", file=sys.stderr)
+            return 2
+        fail_on = raw_fail_on
+    elif strict_flag:
+        fail_on = "warning"
+    else:
+        fail_on = "error"
+
     raw_harness_arg = getattr(args, "harness", None)
     req_harnesses: tuple[str, ...] | None = None
     if raw_harness_arg is not None:
@@ -1429,7 +1509,12 @@ def cmd_lint(args: argparse.Namespace) -> int:
 
     err_count = sum(1 for f in findings if f["severity"] == "ERROR")
     warn_count = sum(1 for f in findings if f["severity"] == "WARNING")
-    failed = err_count > 0 or (args.strict and warn_count > 0)
+    if fail_on == "none":
+        failed = False
+    elif fail_on == "warning":
+        failed = err_count > 0 or warn_count > 0
+    else:
+        failed = err_count > 0
     report = {
         "status": "FAIL" if failed else "PASS",
         "target": target_spec,
@@ -1444,18 +1529,43 @@ def cmd_lint(args: argparse.Namespace) -> int:
         "skipped_syntax_checks": skipped_syntax,
         "findings": findings,
     }
+    def _write_text_atomic(dest: Path, content: str) -> None:
+        if dest.is_dir():
+            raise ValueError(f"Output path is a directory: {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        import tempfile
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, dest)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
     if args.out:
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        _write_text_atomic(Path(args.out), json.dumps(report, indent=2))
 
     sarif_out = getattr(args, "sarif_out", None)
     if sarif_out:
-        sarif_path = Path(sarif_out)
-        sarif_path.parent.mkdir(parents=True, exist_ok=True)
-        sarif_base_dir = workspace if workspace is not None else resolved_root_path
+        inv_ws_raw = inv.get("workspace") if args.inventory else None
+        inv_ws = (
+            Path(inv_ws_raw).expanduser()
+            if isinstance(inv_ws_raw, str) and inv_ws_raw.strip()
+            else None
+        )
+        sarif_base_dir = (
+            workspace
+            if workspace is not None
+            else (resolved_root_path if resolved_root_path is not None else inv_ws)
+        )
         sarif_doc = build_sarif_report(findings, base_dir=sarif_base_dir)
-        sarif_path.write_text(json.dumps(sarif_doc, indent=2), encoding="utf-8")
+        _write_text_atomic(Path(sarif_out), json.dumps(sarif_doc, indent=2))
 
     if args.out and not getattr(args, "stdout", False):
         print(

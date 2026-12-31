@@ -73,10 +73,22 @@ def _derive_mcp_server_name(fp: Path) -> str:
     return fp.parent.name or fp.stem
 
 
+_FULL_ANGLE_PLACEHOLDER_RE = re.compile(r"^<[A-Za-z_][A-Za-z0-9_.: -]*>$")
+
+
 def _is_secret_placeholder_or_ref(val: Any) -> bool:
     if not isinstance(val, str):
         return False
+    v = val.strip()
+    if v.startswith(("${", "{{")):
+        return _is_env_var_ref(v)
+    if v.startswith("<"):
+        return bool(_FULL_ANGLE_PLACEHOLDER_RE.match(v))
     return _is_placeholder_value(val, min_len=0)
+
+
+_FULL_TEMPLATE_DOLLAR_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_.:-]*\}$")
+_FULL_TEMPLATE_DOUBLE_BRACE_RE = re.compile(r"^\{\{[A-Za-z_][A-Za-z0-9_.:-]*\}\}$")
 
 
 def _is_env_var_ref(val: Any) -> bool:
@@ -84,7 +96,8 @@ def _is_env_var_ref(val: Any) -> bool:
         return False
     v = val.strip()
     return bool(
-        v.startswith(("${", "{{"))
+        _FULL_TEMPLATE_DOLLAR_RE.match(v)
+        or _FULL_TEMPLATE_DOUBLE_BRACE_RE.match(v)
         or _SINGLE_BRACE_TEMPLATE_RE.match(v)
         or _ENV_VAR_REF_RE.match(v)
         or _WIN_ENV_VAR_REF_RE.match(v)
@@ -94,12 +107,12 @@ def _is_env_var_ref(val: Any) -> bool:
 def _fingerprint_env_value(key: str, val: Any) -> bool | str:
     """Build secret-safe fingerprint for one env/headers entry.
 
-    Secret-named keys, env-var references (`${VAR}`, `$VAR`, `%VAR%`), and
+    Secret-named keys, exact env-var references (`${VAR}`, `$VAR`, `%VAR%`), and
     values matching inline secret or auth-scheme patterns stay boolean
     (placeholder/ref vs concrete). Non-secret concrete values (even words like
-    'true'/'false'/'example' or whitespace) are SHA-256 hashed so drift
-    (e.g. NODE_OPTIONS, LD_PRELOAD, PATH) is detected without storing raw
-    values in pins.json.
+    'true'/'false'/'example' or whitespace) and templates with appended text
+    are SHA-256 hashed so drift (e.g. NODE_OPTIONS, LD_PRELOAD, PATH) is
+    detected without storing raw values in pins.json.
     """
     if _is_env_var_ref(val):
         return True
@@ -356,20 +369,26 @@ def collect_pin_data(
         raw_fp = Path(raw_path)
         fp = Path(_strip_ext_path_prefix(raw_path))
         if fp.suffix.lower() == ".json":
+            tmp_servers: dict[str, dict[str, Any]] = {}
             try:
                 raw_json_text = raw_fp.read_text(encoding="utf-8-sig")
                 if fp.name.lower() == "plugin.json":
                     raw_json_text = strip_jsonc(raw_json_text)
                 parsed = json.loads(raw_json_text)
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                canon_hash = sha256_canonical(parsed)
+                _extract_mcp_servers(parsed, norm_path, tmp_servers)
+                in_mcp_dir = _is_mcp_tool_dir_file(fp)
+                non_mcp_hash: str | None = None
+                if (isinstance(parsed, dict) and not _is_standalone_tool_obj(parsed, is_root=True, in_mcp_dir=in_mcp_dir)) or isinstance(parsed, list):
+                    non_mcp_hash = sha256_canonical(_strip_mcp_sections(parsed, in_mcp_dir=in_mcp_dir))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
                 files_out[norm_path] = raw_hash
             else:
-                files_out[norm_path] = sha256_canonical(parsed)
-                _extract_mcp_servers(parsed, norm_path, mcp_servers)
+                files_out[norm_path] = canon_hash
+                mcp_servers.update(tmp_servers)
                 _extract_mcp_tools(parsed, fp, norm_path, mcp_tools, collided_keys=collided_tool_keys)
-                in_mcp_dir = _is_mcp_tool_dir_file(fp)
-                if (isinstance(parsed, dict) and not _is_standalone_tool_obj(parsed, is_root=True, in_mcp_dir=in_mcp_dir)) or isinstance(parsed, list):
-                    non_mcp_files[norm_path] = sha256_canonical(_strip_mcp_sections(parsed, in_mcp_dir=in_mcp_dir))
+                if non_mcp_hash is not None:
+                    non_mcp_files[norm_path] = non_mcp_hash
         else:
             files_out[norm_path] = raw_hash
 

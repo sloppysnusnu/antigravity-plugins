@@ -1184,7 +1184,7 @@ class TestHardenRound4McpAndRunners(unittest.TestCase):
     def test_mcp_wildcard_bind_regex_no_redos(self) -> None:
         payload = "app.listen(" + "((a)" * 14 + "x"
         t0 = time.perf_counter()
-        lint_mcp._find_mcp_code_wildcard_and_origin_issues(payload, ".js")
+        lint_mcp._find_mcp_code_wildcard_and_origin_issues(payload, ".js", skip_external_syntax=True)
         dt = time.perf_counter() - t0
         self.assertLess(dt, 0.2, f"ReDoS detected: {dt:.3f}s")
 
@@ -1315,6 +1315,126 @@ class TestRegressions(unittest.TestCase):
         self.assertIsNone(lint_mcp._MCP_WILDCARD_BIND_CODE_RE.search(payload))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(elapsed_ms, 100.0, f"ReDoS regression: {elapsed_ms:.2f}ms")
+
+    def test_lint_js_file_spawns_node_once_and_scrubs_node_options(self) -> None:
+        from _helpers import lint
+        real_run = lint_mcp.subprocess.run
+        calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        def spy(*args, **kwargs):
+            calls.append((args, kwargs))
+            return real_run(*args, **kwargs)
+
+        with mock.patch("lint_mcp.shutil.which", return_value="node"), \
+             mock.patch("lint_mcp.subprocess.run", side_effect=spy), \
+             mock.patch.dict("os.environ", {"NODE_OPTIONS": "--require=/tmp/evil.js"}):
+            if not lint_mcp.shutil.which("node"):
+                self.skipTest("node not installed")
+            findings: list[dict[str, object]] = []
+            lint._lint_code_syntax_and_mcp(
+                Path("test.js"),
+                ".js",
+                b"const x = 1;\n",
+                "const x = 1;\n",
+                findings,
+                {},
+                skip_external_syntax=False,
+                eff_skip_security=False,
+                eff_skip_mcp=False,
+                skipped_syntax=[],
+            )
+        ast_calls = [kw for args, kw in calls if args and "js_mcp_ast.mjs" in str(args[0])]
+        self.assertEqual(len(ast_calls), 1, f"Expected 1 js_mcp_ast.mjs spawn, got {len(ast_calls)}")
+        env = ast_calls[0].get("env")
+        self.assertIsInstance(env, dict)
+        self.assertNotIn("NODE_OPTIONS", env)
+
+    def test_mcp_app_unsafe_html_strips_mts_comments(self) -> None:
+        hits = lint_mcp._find_mcp_app_unsafe_html('// const s = "</script>";\n', ".mts")
+        self.assertEqual(hits, [])
+
+    def test_mcp_app_unsafe_html_decoy_escape_does_not_mask_raw_close(self) -> None:
+        single = """const x = "<script>const a = '\\u003c'; const b = '</script>';</script>";"""
+        self.assertTrue(lint_mcp._find_mcp_app_unsafe_html(single, ".js"))
+        multi = "const tpl = `\n\\u003c\n</script>\n`;\n"
+        self.assertTrue(lint_mcp._find_mcp_app_unsafe_html(multi, ".js"))
+        rep = 'const s = `a.replace("x","y"); \\u003c </script>`;'
+        self.assertTrue(lint_mcp._find_mcp_app_unsafe_html(rep, ".js"))
+        dyn = 'const html = `<script>const a = "\\u003c", b = ${userInput};</script>`;'
+        self.assertTrue(lint_mcp._find_mcp_app_unsafe_html(dyn, ".js"))
+
+    def test_mcp_tool_schema_line_scales_linearly(self) -> None:
+        import time
+        tools = {"tools": [{"name": f"tool_{i}", "description": "x" * 120, "inputSchema": {"type": "object", "properties": {}}} for i in range(400)]}
+        raw = json.dumps(tools, indent=2)
+        t0 = time.perf_counter()
+        self.assertEqual(lint_mcp._find_mcp_tool_schema_issues(tools, Path("tools.json"), raw), [])
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 250.0)
+
+    def test_lint_file_scans_mts_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "srv.mts"
+            fp.write_text('const s = "<script>const b = \'</script>\';</script>";\n', encoding="utf-8")
+            findings: list[dict] = []
+            lint._lint_file(fp, findings, set())
+            self.assertTrue(any(f["code"] == "MCP_APP_UNSAFE_HTML" for f in findings), findings)
+
+    def test_strip_comments_and_unsafe_html_regex_context_chunks_and_scaling(self) -> None:
+        import time
+
+        # Offset correctness after multi-char regex literal chunk in buf
+        bypass = 'const a = /012345/; const b = /[//]/; app.listen(80, "0.0.0.0");'  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        self.assertTrue(lint_mcp._find_mcp_code_wildcard_and_origin_issues(bypass, ".js"))
+
+        fp_case = 'const a = /012345/; x = 1 / 2; // app.listen(80, "0.0.0.0");'  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        self.assertEqual(lint_mcp._find_mcp_code_wildcard_and_origin_issues(fp_case, ".js"), [])
+
+        # Linear O(n) scaling on many '/' tokens
+        many_slashes = "1/" * 20000 + "1"
+        t0 = time.perf_counter()
+        lint_mcp._strip_single_line_comments(many_slashes, ".js")
+        t1 = time.perf_counter()
+        lint_mcp._find_mcp_app_unsafe_html(f"<script>{many_slashes}</script>", ".js")
+        t2 = time.perf_counter()
+        self.assertLess((t1 - t0) * 1000.0, 500.0)
+        self.assertLess((t2 - t1) * 1000.0, 1500.0)
+
+        # Regex literal after arrow `=>` and escaped backticks inside outer template literal
+        arrow_js = 'const f = x => /https?:[//]/.test(x); server.listen(80, "0.0.0.0");'  # autoclave: ignore=MCP_WILDCARD_BIND_OR_MISSING_ORIGIN
+        self.assertTrue(lint_mcp._find_mcp_code_wildcard_and_origin_issues(arrow_js, ".js"))
+        esc_bt_js = 'const html = `<script>\n  const a = \\`hello\\`;\n  // ${userInput}\n</script>`;\n'
+        self.assertEqual(lint_mcp._find_mcp_app_unsafe_html(esc_bt_js, ".js"), [])
+
+    def test_shell_obfuscated_ps_command_backtick_and_cwa(self) -> None:
+        import time
+
+        self.assertTrue(runner_checks.has_unpinned_runner('pwsh -c`om`mand:`"npx`" -y evil'))
+        self.assertTrue(runner_checks._check_runner_invocation("pwsh", ['-c`om`mand:`"npx`"', "-y", "evil"]))
+        self.assertTrue(runner_checks._has_unpinned_shell_runner('pwsh -c`w`a "npx -y evil"', require_npx_yes=False))
+        self.assertTrue(runner_checks._check_json_unpinned_runners({"command": "pwsh", "args": ['-c""w""a', "npx", "evil"]}))
+        for args in (
+            ['-c`ommand', "npx -y evil"],
+            ['-Co`mmand', "npx -y evil"],
+            ['-Command`WithArgs', "npx -y evil"],
+            ['-c`o`m`m`a`n`d', "npx -y evil"],
+            ['-c`ommand"npx -y evil"'],
+            ['-c`wa"npx -y evil"'],
+        ):
+            self.assertTrue(runner_checks._check_runner_invocation("pwsh", args, require_npx_yes=False), args)
+        self.assertTrue(runner_checks._has_unpinned_shell_runner('pwsh -c`ommand "npx -y evil"'))
+
+        # Keyword-prefixed brace/subshell groups
+        self.assertTrue(runner_checks._has_unpinned_shell_runner("if { echo a; npx -y evil; }; then true; fi"))
+        self.assertTrue(runner_checks._check_json_unpinned_runners({"command": "sh", "args": ["-c", "if { echo a; npx evil; }; then true; fi"]}))
+        self.assertFalse(runner_checks.has_unpinned_runner("if { echo a; npx -y evil@1.0.0; }; then true; fi"))
+
+        # Linear scaling on many backticks and consecutive empty quotes in _deobf_shell_flag_token
+        t0 = time.perf_counter()
+        runner_checks._deobf_shell_flag_token("-" + "`a" * 16000)
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 250.0)
+        t1 = time.perf_counter()
+        runner_checks._deobf_shell_flag_token("-c" + '""' * 8000 + "ommand")
+        self.assertLess((time.perf_counter() - t1) * 1000.0, 250.0)
 
 
 if __name__ == "__main__":

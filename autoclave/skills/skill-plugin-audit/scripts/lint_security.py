@@ -26,7 +26,7 @@ from lib.constants import (
     sub_fenced_code,
     sub_html_comments,
 )
-from runner_checks import _check_runner_tokens
+from runner_checks import _check_runner_tokens  # re-exported for callers/tests
 from security_rules import (
     INLINE_SECRET_RE,
     _AUTH_SCHEME_PREFIX_RE,
@@ -672,6 +672,9 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int, _visited: set[str] | No
             w_deobf = w_low.replace('"', "").replace("'", "")
             sep = max(w_deobf.rfind("/"), w_deobf.rfind("\\"))
             w_base = w_deobf[sep + 1 :] if sep != -1 else w_deobf
+        if skip_wrapper_val:
+            skip_wrapper_val = False
+            continue
         if w_base == "env":
             saw_env = True
             skip_env_val = False
@@ -722,8 +725,12 @@ def _scan_pipeline_segment_nested(seg: str, _depth: int, _visited: set[str] | No
                     ps, b64 = _scan_pipeline_text(payload, _depth + 1, _visited)
                     has_ps = has_ps or ps
                     has_b64 = has_b64 or b64
-            # Tail was already handed to _extract_shell_exec_payload; do not re-scan remaining tokens.
-            break
+            # Only stop iterating if _extract_shell_exec_payload actually found an exec flag
+            # and consumed the remaining tail (otherwise e.g. `xargs -I sh bash -c ...` continues).
+            if found_exec:
+                break
+            seen_cmd_token = False
+            continue
         elif _extract_eval_attached(w) is not None:
             seen_cmd_token = True
             allow_any_exec_flag = False
@@ -1023,25 +1030,62 @@ def _has_process_sub_download_linear(text_blob: str) -> bool:
     return False
 
 
-def _build_rce_deobf_candidates(scan_text: str, scan_text_extra: str) -> list[str]:
+def _deobf_flags_and_tokens(raw: str) -> tuple[str, str]:
+    # 1. Strip empty-quote prefixes before flags (e.g. ""-c, ''-"c", """-c)
     flag_deobf = re.sub(
-        r"""(?<=[\s;|&(])([-+])((?:""|''|\\|"[A-Za-z]+"|'[A-Za-z]+'|[A-Za-z])+)(?=\$?["']|\$\(|`|\s|$|[;|&)])""",
-        lambda m: m.group(1) + m.group(2).replace('"', "").replace("'", "").replace("\\", ""),
-        scan_text,
+        r"""(?<=[\s;|&(`])(?:""|'')+((?:["']?[-+/]{1,2}))""",
+        r"\1",
+        raw,
+    )
+    # 2. Unwrap full-quoted flags (e.g. '-d', "-c", "/ec", "-ec":...)
+    flag_deobf = re.sub(
+        r"""(?<=[\s;|&(`])(["'])([-+/]{1,2}[A-Za-z][A-Za-z0-9_-]*)\1(?=\$?["']|\$\(|`|<|[:=]|\s|$|[;|&)])""",
+        r"\2",
+        flag_deobf,
+    )
+    # 3. Unwrap chained quoted/backslash flag segments (e.g. '--d'ecode, "-e"\c, ""-""c)
+    flag_deobf = re.sub(
+        r"""(?<=[\s;|&(`])(["'])([-+/]{1,2}[A-Za-z0-9_-]*)\1((?:\\|\^|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z0-9_-])+)""",
+        lambda m: m.group(2) + m.group(3).replace('"', "").replace("'", "").replace("\\", "").replace("^", ""),
+        flag_deobf,
+    )
+    # 4. Unwrap leading backslash/caret or inline quote/backslash/caret inside flags (e.g. \-c, ^-ec, -^ec, -ec^, -'e'c:)
+    flag_deobf = re.sub(
+        r"""(?<=[\s;|&(`])[\\^]?([-+/])((?:""|''|\\|\^|"[A-Za-z-]+"|'[A-Za-z-]+'|[A-Za-z-])+)(?=\$?["']|\$\(|`|<|[:=]|\s|$|[;|&)])""",
+        lambda m: m.group(1) + m.group(2).replace('"', "").replace("'", "").replace("\\", "").replace("^", ""),
+        flag_deobf,
     )
     deobf_scan = re.sub(r"""(?<=[A-Za-z0-9_])["'\\`^]+(?=[A-Za-z0-9_])""", "", flag_deobf)
-    candidates = [scan_text]
-    if flag_deobf != scan_text:
-        candidates.append(flag_deobf)
-    if deobf_scan != scan_text and deobf_scan not in candidates:
-        candidates.append(deobf_scan)
-    for base_cand in list(candidates):
+    return flag_deobf, deobf_scan
+
+
+def _deobf_rce_text(raw: str) -> list[str]:
+    flag_deobf, deobf_scan = _deobf_flags_and_tokens(raw)
+    out = [raw]
+    if flag_deobf != raw:
+        out.append(flag_deobf)
+    if deobf_scan != raw and deobf_scan not in out:
+        out.append(deobf_scan)
+    for base_cand in list(out):
         if "\\ " in base_cand or "\\\t" in base_cand:
             bs_space_scan = re.sub(r"\\+([ \t])", r"\1", base_cand)
-            if bs_space_scan != base_cand and bs_space_scan not in candidates:
-                candidates.append(bs_space_scan)
+            if bs_space_scan != base_cand and bs_space_scan not in out:
+                out.append(bs_space_scan)
+                # Re-run flag deobfuscation after unescaping backslash-spaces (e.g. bash\ "-c"\ ...)
+                bs_flag, bs_deobf = _deobf_flags_and_tokens(bs_space_scan)
+                if bs_flag != bs_space_scan and bs_flag not in out:
+                    out.append(bs_flag)
+                if bs_deobf != bs_space_scan and bs_deobf not in out:
+                    out.append(bs_deobf)
+    return out
+
+
+def _build_rce_deobf_candidates(scan_text: str, scan_text_extra: str) -> list[str]:
+    candidates = _deobf_rce_text(scan_text)
     if scan_text_extra:
-        candidates.append(scan_text_extra)
+        for c in _deobf_rce_text(scan_text_extra):
+            if c not in candidates:
+                candidates.append(c)
     return candidates
 
 
@@ -1287,7 +1331,7 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
                     continue
                 c_re = close_res.get(tag_low)
                 if c_re is None:
-                    c_re = re.compile(rf"(?i)</{re.escape(tag_low)}>")
+                    c_re = re.compile(rf"(?i)</{re.escape(tag_low)}\s*>")
                     close_res[tag_low] = c_re
                 m_close = c_re.search(src, m_open.end())
                 if m_close is None:
@@ -1403,7 +1447,7 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
                 js_pos = m_js.start()
                 try:
                     val = json.loads(m_js.group(0))
-                except Exception:
+                except (json.JSONDecodeError, ValueError):
                     continue
                 if isinstance(val, str):
                     raw_str_lines.setdefault(val, []).append(js_line)
@@ -1414,7 +1458,7 @@ def _find_prompt_injection_markers(text: str, *, is_json: bool = False, max_hits
                 ln_list = raw_str_lines.get(js_chunk)
                 bl = ln_list[idx_u] if (ln_list and idx_u < len(ln_list)) else (ln_list[0] if ln_list else 1)
                 json_chunks_with_lines.append((js_chunk, bl))
-        except Exception:
+        except (json.JSONDecodeError, ValueError):
             json_chunks_with_lines = [(text, 1)]
         for js_chunk, bl in json_chunks_with_lines:
             if len(hits) >= max_hits:

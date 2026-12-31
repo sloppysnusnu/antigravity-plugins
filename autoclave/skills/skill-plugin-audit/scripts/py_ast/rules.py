@@ -49,7 +49,8 @@ _PY_SAFE_YAML_LOADERS = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader"})
 _PY_HTTP_CALL_HINTS = frozenset(
     {"requests", "httpx", "urllib", "session", "client", "get", "post", "put", "delete", "patch", "head", "request"}
 )
-_BUILTIN_SINK_NAMES = frozenset({"eval", "exec", "getattr", "__import__"})
+_BUILTIN_SINK_NAMES = frozenset({"eval", "exec", "getattr", "setattr", "__import__"})
+_SHADOWABLE_BUILTINS = _BUILTIN_SINK_NAMES | frozenset({"globals", "vars", "locals", "dict"})
 _KNOWN_MOD_NAMES = frozenset(
     {
         "os", "subprocess", "builtins", "__builtins__", "yaml",
@@ -80,8 +81,10 @@ _DANGER_ATTRS = frozenset(
         "__import__",
         "import_module",
         "getattr",
+        "setattr",
         "create_subprocess_shell",
         "_create_unverified_context",
+        "CERT_NONE",
     } | frozenset(_OS_EXEC_SPAWN_FUNCS)
 )
 _STAR_EXPORTS: dict[str, tuple[str, ...]] = {
@@ -95,7 +98,7 @@ _STAR_EXPORTS: dict[str, tuple[str, ...]] = {
     "cPickle": ("load", "loads", "Unpickler"),
     "marshal": ("load", "loads"),
     "shelve": ("open",),
-    "builtins": ("eval", "exec", "getattr"),
+    "builtins": ("eval", "exec", "getattr", "setattr"),
     "importlib": ("import_module", "__import__"),
 }
 _SUBPROCESS_SHELL_POSITIONAL_FUNCS = frozenset({"Popen", "call", "check_call", "check_output", "run"})

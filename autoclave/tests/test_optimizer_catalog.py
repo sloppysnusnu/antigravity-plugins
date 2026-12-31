@@ -817,6 +817,25 @@ class TestRegressions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 catalog.resolve_owned_targets("pair:alpha-1,alpha-2", {"skills": cat}, cat)
 
+    def test_rank_competitors_bm25_scopes_target_by_harness(self) -> None:
+        cat = [
+            {"slug": "my-skill", "name": "My Skill", "description": "Use when building React apps.", "harness": "antigravity"},
+            {"slug": "my-skill", "name": "My Skill Copy", "description": "Use when cooking pasta recipes.", "harness": "claude-code"},
+            {"slug": "vue-skill", "name": "Vue Skill", "description": "Use when building Vue web apps.", "harness": "antigravity"},
+            {"slug": "food-skill", "name": "Food Skill", "description": "Use when cooking Italian pasta.", "harness": "antigravity"},
+        ]
+        ranked = catalog.rank_competitors_bm25({"my-skill"}, cat, top_k=2, target_harness="antigravity")
+        self.assertEqual(ranked[0]["slug"], "vue-skill", ranked)
+
+    def test_rank_competitors_bm25_excludes_duplicate_slug_self(self) -> None:
+        cat = [
+            {"slug": "alpha", "name": "alpha", "description": "Audits YAML skills and plugins", "harness": "antigravity"},
+            {"slug": "alpha", "name": "alpha", "description": "Audits YAML skills and plugins", "harness": "claude-code"},
+            {"slug": "beta", "name": "beta", "description": "Builds plugins and skills", "harness": "antigravity"},
+        ]
+        self.assertEqual([c["slug"] for c in catalog.rank_competitors_bm25({"alpha"}, cat, top_k=3)], ["beta"])
+        self.assertEqual([c["slug"] for c in catalog.rank_competitors_bm25({"alpha"}, cat, top_k=3, target_harness="antigravity")], ["beta"])
+
 
 if __name__ == "__main__":
     unittest.main()

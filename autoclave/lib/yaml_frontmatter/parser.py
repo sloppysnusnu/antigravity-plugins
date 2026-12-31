@@ -17,7 +17,6 @@ from .scalars import (
     _advance_yaml_quote_state,
     _assemble_block_scalar,
     _extract_yaml_key_and_val,
-    _is_flow_quote_start,
     _next_yaml_eol,
     _parse_yaml_double_quoted,
     _parse_yaml_single_quoted,
@@ -94,8 +93,6 @@ def _split_frontmatter_block(text: str) -> tuple[str | None, int, bool]:
             next_pending = False
             sub_blk_ind = pending_key_indent
             if ls.startswith(("- ", "-\t")) or ls == "-":
-                seq_cur = ls
-                last_dash_pos = len(line) - len(ls)
                 seq_pos = len(line) - len(ls)
                 n_line = len(line)
                 last_dash_pos = seq_pos

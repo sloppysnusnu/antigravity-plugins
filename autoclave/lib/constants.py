@@ -43,10 +43,6 @@ _UNICODE_TAG_RUN_RE = re.compile(r"[\U000e0000-\U000e007f]{2,}")
 MD_LINK_RE = re.compile(
     r"(?<!!)\[(?:[^\[\]]|\[[^\[\]]*\])+\]\((<[^<>\r\n]+>(?:\s[^)\r\n]*)?|(?:[^()\s]|\((?:[^()\s]|\([^()\s]*\))*\))+(?:\s[^)\r\n]*)?)\)"
 )
-FENCED_CODE_RE = re.compile(
-    r"(?m)^[ \t]{0,3}(?:(`{3,})[^\n]*\r?\n(?:.*?\r?\n)??[ \t]{0,3}\1`*|(~{3,})[^\n]*\r?\n(?:.*?\r?\n)??[ \t]{0,3}\2~*)[ \t]*(?:\r?\n|\Z)",
-    flags=re.S,
-)
 _FENCE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 
 
@@ -58,17 +54,26 @@ def iter_fenced_code_spans(text: str, pos: int = 0) -> list[tuple[int, int]]:
         pos = 0
     # Align to start of current line if pos > 0
     if pos > 0:
-        nl_prev = text.rfind("\n", 0, pos)
-        cur = 0 if nl_prev == -1 else nl_prev + 1
+        align_end = pos - 1 if (pos < n and text[pos] == "\n" and text[pos - 1] == "\r") else pos
+        prev_nl = max(text.rfind("\n", 0, align_end), text.rfind("\r", 0, align_end))
+        cur = 0 if prev_nl == -1 else prev_nl + 1
     else:
         cur = 0
+    has_cr = "\r" in text
+    has_nl = "\n" in text
     in_fence = False
     fence_ch = ""
     fence_len = 0
     fence_start = 0
     while cur < n:
-        nl = text.find("\n", cur)
-        line_end = n if nl == -1 else nl + 1
+        nl = text.find("\n", cur) if has_nl else -1
+        cr = text.find("\r", cur, nl if nl != -1 else n) if has_cr else -1
+        if cr != -1:
+            line_end = cr + 2 if (cr + 1 < n and text[cr + 1] == "\n") else cr + 1
+        elif nl != -1:
+            line_end = nl + 1
+        else:
+            line_end = n
         line_raw = text[cur:line_end]
         line = line_raw.rstrip("\r\n")
         m = _FENCE_LINE_RE.match(line)
@@ -113,23 +118,28 @@ def sub_fenced_code(text: str, repl) -> str:
     if pos < len(text):
         out.append(text[pos:])
     return "".join(out)
-INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\1)[^\r\n])*?\1(?!`)")
-HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.S)
-
-
 def iter_inline_code_spans(text: str) -> list[tuple[int, int]]:
     """Linear-time inline code span `(start, end)` finder (immune to O(n^2) unmatched backtick runs)."""
     if "`" not in text:
         return []
     spans: list[tuple[int, int]] = []
     n = len(text)
+    has_cr = "\r" in text
+    has_nl = "\n" in text
     pos = 0
     while pos < n:
-        nl = text.find("\n", pos)
-        line_end = n if nl == -1 else nl
-        line_next = n if nl == -1 else nl + 1
-        # Exclude trailing \r on CRLF lines so spans stay within a single line
-        scan_end = line_end - 1 if (line_end > pos and text[line_end - 1] == "\r") else line_end
+        nl = text.find("\n", pos) if has_nl else -1
+        cr = text.find("\r", pos, nl if nl != -1 else n) if has_cr else -1
+        if cr != -1:
+            line_end = cr
+            line_next = cr + 2 if (cr + 1 < n and text[cr + 1] == "\n") else cr + 1
+        elif nl != -1:
+            line_end = nl
+            line_next = nl + 1
+        else:
+            line_end = n
+            line_next = n
+        scan_end = line_end
         if "`" in text[pos:scan_end]:
             # Collect all maximal backtick runs `(start, length)` on this line in O(line_len)
             runs: list[tuple[int, int]] = []
@@ -348,7 +358,7 @@ def parse_harnesses(raw: str | tuple[str, ...] | list[str] | None) -> tuple[str,
 def _norm_resolved_path(path: Path) -> str:
     try:
         resolved = path.resolve(strict=False)
-    except OSError:
+    except (OSError, RuntimeError):
         resolved = path
     return os.path.normcase(str(resolved))
 

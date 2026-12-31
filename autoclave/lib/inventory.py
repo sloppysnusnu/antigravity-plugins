@@ -462,6 +462,8 @@ def _scan_agy_mcp_dir(
 ) -> None:
     prefix_pairs: list[tuple[str, dict[str, Any]]] = []
     for p in plugins:
+        if p.get("harness") not in (None, "antigravity"):
+            continue
         prefix_pairs.append((p["name"], p))
         m_name = p.get("manifest_name")
         if isinstance(m_name, str) and m_name:
@@ -521,7 +523,13 @@ def scan_inventory(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     parsed_harnesses = parse_harnesses(harnesses)
     ws_path: Path | None = Path(workspace).expanduser() if workspace is not None else None
-    ws_resolved_str = str(ws_path.resolve(strict=False)) if ws_path is not None else None
+    if ws_path is not None:
+        try:
+            ws_resolved_str: str | None = str(ws_path.resolve(strict=False))
+        except (OSError, RuntimeError):
+            ws_resolved_str = str(ws_path)
+    else:
+        ws_resolved_str = None
     owners = [o.strip().lower() for o in (owners or []) if o and o.strip()]
     roots = get_candidate_roots(home, harnesses=parsed_harnesses, workspace=ws_path)
     cfg_plugins: dict[str, Any] = {}

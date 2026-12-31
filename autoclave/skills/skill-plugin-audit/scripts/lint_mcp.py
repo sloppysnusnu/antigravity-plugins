@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 import ipaddress
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 import unicodedata
 import urllib.parse
@@ -35,6 +38,9 @@ from mcp_rules import (
     _MCP_CLOSING_SCRIPT_RE,
     _MCP_CSP_CONNECT_WILDCARD_RE,
     _MCP_DYNAMIC_INTERP_RE,
+    _MCP_JS_AST_EXTS,
+    _MCP_JS_AST_TIMEOUT_SECONDS,
+    _MCP_JS_AST_VALID_CODES,
     _MCP_JS_HTTP_LISTEN_RE,
     _MCP_JS_HTTP_SERVER_RE,
     _MCP_JS_SDK_RE,
@@ -52,7 +58,7 @@ from mcp_rules import (
     _MCP_PY_SHUTDOWN_GUARD_RE,
     _MCP_PY_STDIN_RE,
     _MCP_PY_STDIO_RE,
-    _MCP_SCRIPT_ESCAPE_RE,
+    _MCP_REPLACE_ESCAPE_RE,
     _MCP_SCRIPT_OPEN_RE,
     _MCP_SHELL_INTERP_RE,
     _MCP_SHELL_WILDCARD_RE,
@@ -180,19 +186,34 @@ def _find_mcp_transport_issues(obj: Any) -> list[tuple[str, str]]:
 
 
 
-def _find_json_needle_line(raw_text: str, needle: str, *, start_line: int | None = None) -> int | None:
+def _build_line_offsets(raw_text: str) -> list[int]:
+    """Return sorted start offsets of each line in raw_text (1-indexed via bisect_right)."""
+    offsets = [0]
+    pos = 0
+    while True:
+        nl = raw_text.find("\n", pos)
+        if nl == -1:
+            break
+        pos = nl + 1
+        offsets.append(pos)
+    return offsets
+
+
+def _find_json_needle_line(
+    raw_text: str,
+    needle: str,
+    *,
+    start_line: int | None = None,
+    line_offsets: list[int] | None = None,
+) -> int | None:
     if not needle:
         return None
-    start_pos = 0
+    if line_offsets is None:
+        line_offsets = _build_line_offsets(raw_text)
     if start_line is not None and start_line > 1:
-        pos = 0
-        for _ in range(start_line - 1):
-            nl = raw_text.find("\n", pos)
-            if nl == -1:
-                pos = len(raw_text)
-                break
-            pos = nl + 1
-        start_pos = pos
+        start_pos = line_offsets[start_line - 1] if start_line - 1 < len(line_offsets) else len(raw_text)
+    else:
+        start_pos = 0
     candidates = [needle]
     if len(needle) >= 2 and needle[0] == '"' and needle[-1] == '"':
         esc_inner = json.dumps(needle[1:-1], ensure_ascii=True)
@@ -216,7 +237,7 @@ def _find_json_needle_line(raw_text: str, needle: str, *, start_line: int | None
                 break
     if idx == -1:
         return None
-    return raw_text.count("\n", 0, idx) + 1
+    return bisect_right(line_offsets, idx)
 
 
 def _iter_mcp_tool_defs(obj: Any, fp: Path) -> list[dict[str, Any]]:
@@ -266,20 +287,34 @@ def _iter_mcp_tool_defs(obj: Any, fp: Path) -> list[dict[str, Any]]:
 def _find_mcp_tool_schema_issues(obj: Any, fp: Path, raw_text: str) -> list[tuple[str, str, str, int | None]]:
     """Return list of (severity, code, message, line) for MCP tool schema defects."""
     hits: list[tuple[str, str, str, int | None]] = []
+    line_offsets: list[int] | None = None
+
+    def _lazy_line(needle: str, *, start_line: int | None = None) -> int | None:
+        nonlocal line_offsets
+        if line_offsets is None:
+            line_offsets = _build_line_offsets(raw_text)
+        return _find_json_needle_line(raw_text, needle, start_line=start_line, line_offsets=line_offsets)
+
     for tool in _iter_mcp_tool_defs(obj, fp):
         raw_name = tool.get("name")
         label = raw_name if isinstance(raw_name, str) and raw_name else "<unnamed>"
-        line = _find_json_needle_line(raw_text, f'"{raw_name}"') if isinstance(raw_name, str) and raw_name else _find_json_needle_line(raw_text, '"name"')
+        name_needle = f'"{raw_name}"' if isinstance(raw_name, str) and raw_name else '"name"'
+        _line_cache: list[int | None] = []
+
+        def _get_line() -> int | None:
+            if not _line_cache:
+                _line_cache.append(_lazy_line(name_needle))
+            return _line_cache[0]
 
         if not isinstance(raw_name, str) or not raw_name:
-            hits.append(("ERROR", "MCP_TOOL_NAME_OVER_64", "MCP tool schema missing non-empty string 'name'", line))
+            hits.append(("ERROR", "MCP_TOOL_NAME_OVER_64", "MCP tool schema missing non-empty string 'name'", _get_line()))
         elif len(raw_name) > 64:
             hits.append(
                 (
                     "ERROR",
                     "MCP_TOOL_NAME_OVER_64",
                     f"MCP tool name {raw_name[:32]!r}... is {len(raw_name)} chars (> 64)",
-                    line,
+                    _get_line(),
                 )
             )
         elif not _MCP_TOOL_NAME_RE.match(raw_name):
@@ -288,7 +323,7 @@ def _find_mcp_tool_schema_issues(obj: Any, fp: Path, raw_text: str) -> list[tupl
                     "ERROR",
                     "MCP_TOOL_NAME_OVER_64",
                     f"MCP tool name {raw_name!r} has invalid charset (allowed: [A-Za-z0-9_.-], 1-64 chars)",
-                    line,
+                    _get_line(),
                 )
             )
 
@@ -299,7 +334,7 @@ def _find_mcp_tool_schema_issues(obj: Any, fp: Path, raw_text: str) -> list[tupl
                     "WARNING",
                     "MCP_SCHEMA_INVALID_OR_BLOAT",
                     f"MCP tool {label!r} has missing or empty description",
-                    line,
+                    _get_line(),
                 )
             )
 
@@ -310,14 +345,21 @@ def _find_mcp_tool_schema_issues(obj: Any, fp: Path, raw_text: str) -> list[tupl
                 break
         if schema_key is not None:
             schema = tool[schema_key]
-            schema_line = _find_json_needle_line(raw_text, f'"{schema_key}"', start_line=line) or line
+            _schema_line_cache: list[int | None] = []
+
+            def _get_schema_line() -> int | None:
+                if not _schema_line_cache:
+                    sl = _lazy_line(f'"{schema_key}"', start_line=_get_line())
+                    _schema_line_cache.append(sl if sl is not None else _get_line())
+                return _schema_line_cache[0]
+
             if not isinstance(schema, dict):
                 hits.append(
                     (
                         "ERROR",
                         "MCP_SCHEMA_INVALID_OR_BLOAT",
                         f"MCP tool {label!r} {schema_key} must be a JSON object",
-                        schema_line,
+                        _get_schema_line(),
                     )
                 )
             else:
@@ -327,7 +369,7 @@ def _find_mcp_tool_schema_issues(obj: Any, fp: Path, raw_text: str) -> list[tupl
                             "ERROR",
                             "MCP_SCHEMA_INVALID_OR_BLOAT",
                             f"MCP tool {label!r} {schema_key}.type must be 'object' (got {schema.get('type')!r})",
-                            schema_line,
+                            _get_schema_line(),
                         )
                     )
                 props = schema.get("properties")
@@ -337,7 +379,7 @@ def _find_mcp_tool_schema_issues(obj: Any, fp: Path, raw_text: str) -> list[tupl
                             "ERROR",
                             "MCP_SCHEMA_INVALID_OR_BLOAT",
                             f"MCP tool {label!r} {schema_key}.properties must be an object",
-                            schema_line,
+                            _get_schema_line(),
                         )
                     )
                 req = schema.get("required")
@@ -348,7 +390,7 @@ def _find_mcp_tool_schema_issues(obj: Any, fp: Path, raw_text: str) -> list[tupl
                                 "ERROR",
                                 "MCP_SCHEMA_INVALID_OR_BLOAT",
                                 f"MCP tool {label!r} {schema_key}.required must be a list of strings",
-                                schema_line,
+                                _get_schema_line(),
                             )
                         )
                     else:
@@ -360,7 +402,7 @@ def _find_mcp_tool_schema_issues(obj: Any, fp: Path, raw_text: str) -> list[tupl
                                     "ERROR",
                                     "MCP_SCHEMA_INVALID_OR_BLOAT",
                                     f"MCP tool {label!r} {schema_key}.required references undefined property(ies): {', '.join(undef)}",
-                                    schema_line,
+                                    _get_schema_line(),
                                 )
                             )
 
@@ -371,7 +413,7 @@ def _find_mcp_tool_schema_issues(obj: Any, fp: Path, raw_text: str) -> list[tupl
                     "WARNING",
                     "MCP_SCHEMA_INVALID_OR_BLOAT",
                     f"MCP tool {label!r} schema is {est_tokens} est. tokens (> {_MCP_SINGLE_TOOL_MAX_TOKENS})",
-                    line,
+                    _get_line(),
                 )
             )
     return hits
@@ -591,6 +633,47 @@ def _find_mcp_shell_exec_from_args(obj: Any, raw_text: str) -> list[tuple[str, s
     return hits
 
 
+_JS_REGEX_PREFIX_KW_RE = re.compile(
+    r"\b(?:return|typeof|void|delete|in|of|case|throw|new|yield|await)\Z"
+)
+
+
+def _is_js_regex_context(src: str, slash_idx: int) -> bool:
+    """Return True when `/` at `slash_idx` starts a JS/TS regex literal (not division)."""
+    tail_chars: list[str] = []
+    p_idx = slash_idx - 1
+    while p_idx >= 0 and src[p_idx].isspace():
+        p_idx -= 1
+    while p_idx >= 0 and len(tail_chars) < 16:
+        tail_chars.append(src[p_idx])
+        p_idx -= 1
+    tail_chars.reverse()
+    prev_txt = "".join(tail_chars)
+    prev_ch = prev_txt[-1] if prev_txt else ""
+    if prev_txt.endswith(("++", "--")):
+        return False
+    return (
+        not prev_ch
+        or prev_ch in "=(,:;!&|?{[~^+-*%<>"
+        or bool(_JS_REGEX_PREFIX_KW_RE.search(prev_txt))
+    )
+
+
+def _is_js_regex_context_chunks(chunks: list[str]) -> bool:
+    """Return True when `/` after `chunks` starts a JS/TS regex literal (O(1) tail scan)."""
+    tail_chars: list[str] = []
+    for chunk in reversed(chunks):
+        for ch in reversed(chunk):
+            if not tail_chars and ch.isspace():
+                continue
+            tail_chars.append(ch)
+            if len(tail_chars) >= 16:
+                tail_chars.reverse()
+                return _is_js_regex_context("".join(tail_chars), len(tail_chars))
+    tail_chars.reverse()
+    return _is_js_regex_context("".join(tail_chars), len(tail_chars))
+
+
 def _strip_single_line_comments(text: str, ext: str) -> str:
     prefix = "#" if ext == ".py" else "//"
     plen = len(prefix)
@@ -667,27 +750,7 @@ def _strip_single_line_comments(text: str, ext: str) -> str:
             if ln[i : i + plen] == prefix:
                 break
             if not is_py and ch == "/":
-                # O(1) bounded window backward scan (avoids O(n^2) "".join(buf) per '/')
-                tail_chars: list[str] = []
-                for bk in range(len(buf) - 1, -1, -1):
-                    bc = buf[bk]
-                    if not tail_chars and bc in (" ", "\t", "\r", "\n"):
-                        continue
-                    tail_chars.append(bc)
-                    if len(tail_chars) >= 16:
-                        break
-                tail_chars.reverse()
-                prev_txt = "".join(tail_chars)
-                prev_ch = prev_txt[-1] if prev_txt else ""
-                is_postfix_inc_dec = prev_txt.endswith(("++", "--"))
-                is_regex_ctx = (
-                    not is_postfix_inc_dec
-                    and (
-                        not prev_ch
-                        or prev_ch in "=(,:;!&|?{[~^+-*%"
-                        or bool(re.search(r"\b(?:return|typeof|void|delete|in|of|case|throw|new|yield|await)\Z", prev_txt))
-                    )
-                )
+                is_regex_ctx = _is_js_regex_context_chunks(buf)
                 if is_regex_ctx and not unclosed_regex_failed:
                     # Scan JS/TS regex literal `/.../` so `//` inside regex does not truncate the line
                     j = i + 1
@@ -720,8 +783,154 @@ def _strip_single_line_comments(text: str, ext: str) -> str:
     return "\n".join(out_lines)
 
 
-def _find_mcp_code_wildcard_and_origin_issues(text: str, ext: str) -> list[tuple[str, str, int]]:
+_JS_MCP_AST_SCRIPT = Path(__file__).resolve().parent / "js_mcp_ast.mjs"
+
+
+def _run_js_mcp_ast(
+    text: str,
+    ext: str,
+    *,
+    skip_external_syntax: bool = False,
+    timeout: float = _MCP_JS_AST_TIMEOUT_SECONDS,
+) -> list[tuple[str, str, str, int]] | None:
+    """Run optional zero-dep Node AST helper for JS/TS MCP files.
+
+    Returns a list of (severity, code, message, line) on success, or None to
+    signal clean fallback to regex analysis when node is absent, disabled,
+    times out, or fails.
+    """
+    if skip_external_syntax or ext not in _MCP_JS_AST_EXTS:
+        return None
+    node_exe = shutil.which("node")
+    if not node_exe or not _JS_MCP_AST_SCRIPT.is_file():
+        return None
+    node_env = {k: v for k, v in os.environ.items() if k.upper() != "NODE_OPTIONS"}
+    try:
+        proc = subprocess.run(
+            [node_exe, str(_JS_MCP_AST_SCRIPT), "--ext", ext],
+            input=text,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            env=node_env,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return None
+    raw_findings = payload.get("findings")
+    if not isinstance(raw_findings, list):
+        return None
+    out: list[tuple[str, str, str, int]] = []
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            continue
+        sev = item.get("severity")
+        code = item.get("code")
+        msg = item.get("message")
+        line = item.get("line")
+        if (
+            sev in ("ERROR", "WARNING")
+            and isinstance(code, str)
+            and code in _MCP_JS_AST_VALID_CODES
+            and isinstance(msg, str)
+            and isinstance(line, int)
+            and not isinstance(line, bool)
+            and line >= 1
+        ):
+            out.append((sev, code, msg, line))
+    return out
+
+
+def _dedupe_mcp_code_hits(
+    hits: list[tuple[str, str, int]],
+) -> list[tuple[str, str, int]]:
+    """Deduplicate (severity, message, line) hits by line, preferring ERROR over WARNING."""
+    by_key: dict[tuple[int, str], tuple[str, str, int]] = {}
+    for sev, msg, line in hits:
+        kind = "origin" if "origin/host" in msg.lower() else "bind"
+        key = (line, kind)
+        prev = by_key.get(key)
+        if prev is None or (prev[0] != "ERROR" and sev == "ERROR"):
+            by_key[key] = (sev, msg, line)
+    return list(by_key.values())
+
+
+def _dedupe_mcp_ast_and_regex(
+    ast_hits: list[tuple[str, str, str, int]],
+    regex_hits: list[tuple[str, str, str, int]],
+) -> list[tuple[str, str, str, int]]:
+    """Merge AST and regex hits by (code, line, kind), preferring ERROR over WARNING."""
+    by_key: dict[tuple[str, int, str], tuple[str, str, str, int]] = {}
+    for item in (*ast_hits, *regex_hits):
+        code, msg, line = item[1], item[2], item[3]
+        kind = (
+            "origin"
+            if code == "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN" and "origin/host" in msg.lower()
+            else ("bind" if code == "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN" else "")
+        )
+        key = (code, line, kind)
+        prev = by_key.get(key)
+        if prev is None or (prev[0] != "ERROR" and item[0] == "ERROR"):
+            by_key[key] = item
+    return list(by_key.values())
+
+
+def _find_mcp_js_ast_issues(
+    text: str,
+    ext: str,
+    *,
+    skip_external_syntax: bool = False,
+    timeout: float = _MCP_JS_AST_TIMEOUT_SECONDS,
+) -> list[tuple[str, str, str, int]]:
+    """Return deduplicated JS/TS MCP security findings (AST pass with regex fallback)."""
+    if ext not in _MCP_JS_AST_EXTS:
+        return []
+    ast_hits = _run_js_mcp_ast(
+        text,
+        ext,
+        skip_external_syntax=skip_external_syntax,
+        timeout=timeout,
+    )
+    if ast_hits is not None:
+        return _dedupe_mcp_ast_and_regex(ast_hits, [])
+    fallback: list[tuple[str, str, str, int]] = []
+    for sev, msg, line_no in _find_mcp_code_wildcard_and_origin_issues(
+        text, ext, skip_external_syntax=True
+    ):
+        fallback.append((sev, "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN", msg, line_no))
+    for sev, msg, line_no in _find_mcp_stdio_no_clean_shutdown(
+        text, ext, skip_external_syntax=True
+    ):
+        fallback.append((sev, "MCP_STDIO_NO_CLEAN_SHUTDOWN", msg, line_no))
+    return _dedupe_mcp_ast_and_regex([], fallback)
+
+
+def _find_mcp_code_wildcard_and_origin_issues(
+    text: str,
+    ext: str,
+    *,
+    skip_external_syntax: bool = False,
+) -> list[tuple[str, str, int]]:
     """Detect 0.0.0.0/:: wildcard binds and HTTP/SSE servers missing Origin/Host validation."""
+    if ext in _MCP_JS_AST_EXTS and not skip_external_syntax:
+        ast_hits = _run_js_mcp_ast(text, ext, skip_external_syntax=skip_external_syntax)
+        if ast_hits is not None:
+            return _dedupe_mcp_code_hits(
+                [
+                    (sev, msg, line_no)
+                    for sev, code, msg, line_no in ast_hits
+                    if code == "MCP_WILDCARD_BIND_OR_MISSING_ORIGIN"
+                ]
+            )
     hits: list[tuple[str, str, int]] = []
     cleaned = _strip_single_line_comments(text, ext)
     lines = cleaned.splitlines()
@@ -770,7 +979,7 @@ def _find_mcp_code_wildcard_and_origin_issues(text: str, ext: str) -> list[tuple
 def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]:
     """Detect unescaped closing script tags in MCP App HTML/JS templates or permissive CSP (unsafe-inline + wildcard connect-src)."""
     hits: list[tuple[str, str, int]] = []
-    cleaned = _strip_single_line_comments(text, ext) if ext in (".py", ".js", ".mjs", ".cjs", ".ts") else text
+    cleaned = _strip_single_line_comments(text, ext) if ext in (".py", ".js", ".mjs", ".cjs", ".ts", ".mts") else text
 
     # 1. Permissive CSP: unsafe-inline + wildcard connect-src * (O(log n) nearest-neighbor via bisect)
     ui_positions = [m.start() for m in _MCP_UNSAFE_INLINE_RE.finditer(cleaned)]
@@ -810,9 +1019,221 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
             block = cleaned[m_open.start() : m_close.end()]
             scan_pos = m_close.end()
             unescaped_dyn = False
-            for stmt in re.split(r";+", block):
-                if _MCP_DYNAMIC_INTERP_RE.search(stmt) and not _MCP_SCRIPT_ESCAPE_RE.search(stmt):
-                    unescaped_dyn = True
+            def _strip_block_comments_quote_aware(src: str, is_py_ext: bool) -> str:
+                out: list[str] = []
+                in_q: str | None = None
+                i_b = 0
+                n_b = len(src)
+                while i_b < n_b:
+                    ch = src[i_b]
+                    if in_q is not None:
+                        out.append(ch)
+                        if in_q == r"\`" and ch == "\\" and i_b + 1 < n_b and src[i_b + 1] == "`":
+                            out.append("`")
+                            in_q = None
+                            i_b += 2
+                            continue
+                        if ch == "\\" and i_b + 1 < n_b:
+                            out.append(src[i_b + 1])
+                            i_b += 2
+                            continue
+                        if ch == in_q:
+                            in_q = None
+                        i_b += 1
+                        continue
+                    if ch in ('"', "'", "`"):
+                        in_q = ch
+                        out.append(ch)
+                        i_b += 1
+                        continue
+                    if not is_py_ext and ch == "\\" and i_b + 1 < n_b and src[i_b + 1] == "`":
+                        # Escaped backtick inside an outer JS template literal
+                        in_q = r"\`"
+                        out.append(ch)
+                        out.append("`")
+                        i_b += 2
+                        continue
+                    if is_py_ext and ch == "#":
+                        nl = src.find("\n", i_b)
+                        i_b = n_b if nl == -1 else nl
+                        continue
+                    if not is_py_ext and ch == "/" and i_b + 1 < n_b:
+                        nxt = src[i_b + 1]
+                        if nxt == "/":
+                            nl = src.find("\n", i_b)
+                            i_b = n_b if nl == -1 else nl
+                            continue
+                        if nxt == "*":
+                            end_bc = src.find("*/", i_b + 2)
+                            i_b = n_b if end_bc == -1 else end_bc + 2
+                            continue
+                    if not is_py_ext and ch == "/":
+                        if _is_js_regex_context_chunks(out):
+                            out.append(ch)
+                            i_b += 1
+                            in_cc = False
+                            while i_b < n_b:
+                                rc = src[i_b]
+                                out.append(rc)
+                                if rc == "\\" and i_b + 1 < n_b:
+                                    out.append(src[i_b + 1])
+                                    i_b += 2
+                                    continue
+                                if rc == "[":
+                                    in_cc = True
+                                elif rc == "]":
+                                    in_cc = False
+                                elif rc == "/" and not in_cc:
+                                    i_b += 1
+                                    break
+                                elif rc == "\n":
+                                    i_b += 1
+                                    break
+                                i_b += 1
+                            continue
+                    out.append(ch)
+                    i_b += 1
+                return "".join(out)
+
+            def _scan_balanced(text_s: str, open_ch: str, close_ch: str) -> int:
+                """Return index immediately after the matching close_ch starting at index 0, or -1."""
+                depth = 0
+                in_q: str | None = None
+                k_p = 0
+                n_s = len(text_s)
+                while k_p < n_s:
+                    cp = text_s[k_p]
+                    if in_q is not None:
+                        if cp == "\\" and k_p + 1 < n_s:
+                            k_p += 2
+                            continue
+                        if cp == in_q:
+                            in_q = None
+                        k_p += 1
+                        continue
+                    if cp in ('"', "'", "`"):
+                        in_q = cp
+                        k_p += 1
+                        continue
+                    if cp == open_ch:
+                        depth += 1
+                    elif cp == close_ch:
+                        depth -= 1
+                        if depth == 0:
+                            return k_p + 1
+                    k_p += 1
+                return -1
+
+            def _split_stmts_quote_aware(src: str) -> list[str]:
+                parts: list[str] = []
+                buf: list[str] = []
+                in_q: str | None = None
+                i_s = 0
+                n_s = len(src)
+                while i_s < n_s:
+                    ch_s = src[i_s]
+                    if in_q is not None:
+                        buf.append(ch_s)
+                        if ch_s == "\\" and i_s + 1 < n_s:
+                            buf.append(src[i_s + 1])
+                            i_s += 2
+                            continue
+                        if ch_s == in_q:
+                            in_q = None
+                        i_s += 1
+                        continue
+                    if ch_s in ('"', "'", "`"):
+                        in_q = ch_s
+                        buf.append(ch_s)
+                        i_s += 1
+                        continue
+                    if ch_s == ";":
+                        if buf:
+                            parts.append("".join(buf))
+                            buf = []
+                        i_s += 1
+                        continue
+                    buf.append(ch_s)
+                    i_s += 1
+                if buf:
+                    parts.append("".join(buf))
+                return parts
+
+            def _is_dyn_escaped_by_replace(s_text: str, dyn_match: re.Match[str]) -> bool:
+                # Only treat a dynamic match as escaped when directly chained to .replace(/</g, <escape>)
+                tail_s = s_text[dyn_match.end() :]
+                if dyn_match.group(0) == "JSON.stringify":
+                    end_p = _scan_balanced(tail_s, "(", ")")
+                    if end_p == -1:
+                        return False
+                    return bool(re.match(r"\s*" + _MCP_REPLACE_ESCAPE_RE.pattern, tail_s[end_p:], re.IGNORECASE))
+                if dyn_match.group(0) == "${":
+                    # Find matching `}` respecting nested braces and string quotes
+                    end_b = _scan_balanced("{" + tail_s, "{", "}")
+                    if end_b == -1:
+                        return False
+                    inner_expr = tail_s[: end_b - 2].strip()
+                    # Check whether the full inner expression is a single chained .replace(/</g, <escape>)
+                    # (rejecting any top-level ternary, logical, binary +, or comma operator).
+                    if re.search(_MCP_REPLACE_ESCAPE_RE.pattern + r"\s*$", inner_expr, re.IGNORECASE):
+                        top_d = 0
+                        in_q2: str | None = None
+                        k2 = 0
+                        has_top_op = False
+                        while k2 < len(inner_expr):
+                            c2 = inner_expr[k2]
+                            if in_q2 is not None:
+                                if c2 == "\\" and k2 + 1 < len(inner_expr):
+                                    k2 += 2
+                                    continue
+                                if c2 == in_q2:
+                                    in_q2 = None
+                                k2 += 1
+                                continue
+                            if c2 in ('"', "'", "`"):
+                                in_q2 = c2
+                                k2 += 1
+                                continue
+                            if c2 == "/":
+                                if _is_js_regex_context(inner_expr, k2):
+                                    k2 += 1
+                                    in_cc2 = False
+                                    while k2 < len(inner_expr):
+                                        rc2 = inner_expr[k2]
+                                        if rc2 == "\\" and k2 + 1 < len(inner_expr):
+                                            k2 += 2
+                                            continue
+                                        if rc2 == "[":
+                                            in_cc2 = True
+                                        elif rc2 == "]":
+                                            in_cc2 = False
+                                        elif rc2 == "/" and not in_cc2:
+                                            k2 += 1
+                                            break
+                                        k2 += 1
+                                    continue
+                            if c2 in ("(", "[", "{"):
+                                top_d += 1
+                            elif c2 in (")", "]", "}"):
+                                top_d = max(0, top_d - 1)
+                            elif top_d == 0 and (
+                                c2 in ("+", "?", ",")
+                                or inner_expr[k2 : k2 + 2] in ("||", "&&", "??")
+                            ):
+                                has_top_op = True
+                                break
+                            k2 += 1
+                        return not has_top_op
+                    return False
+                return False
+
+            block_no_comments = _strip_block_comments_quote_aware(block, ext == ".py")
+            for stmt in _split_stmts_quote_aware(block_no_comments):
+                for m_dyn in _MCP_DYNAMIC_INTERP_RE.finditer(stmt):
+                    if not _is_dyn_escaped_by_replace(stmt, m_dyn):
+                        unescaped_dyn = True
+                        break
+                if unescaped_dyn:
                     break
             if unescaped_dyn:
                 line_no = cleaned.count("\n", 0, m_open.start()) + 1
@@ -845,6 +1266,10 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
                     return True
         return False
 
+    def _has_unescaped_closing_script(seg_text: str) -> bool:
+        """Return True if any closing script tag in seg_text is not neutralized by an escape."""
+        return _CLOSING_SCRIPT_TAG in seg_text.lower()
+
     if not found_dyn:
         for idx, ln in enumerate(cleaned.splitlines(), start=1):
             if _CLOSING_SCRIPT_TAG not in ln.lower():
@@ -852,7 +1277,7 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
             found_unescaped = False
             for m_q in _MCP_UNESCAPED_CLOSING_SCRIPT_IN_QUOTE_RE.finditer(ln):
                 seg = m_q.group(0)
-                if _MCP_SCRIPT_ESCAPE_RE.search(seg):
+                if not _has_unescaped_closing_script(seg):
                     continue
                 if ext in (".html", ".htm"):
                     hits.append(
@@ -884,7 +1309,7 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
         ):
             for m_ml in _MCP_MULTILINE_LITERAL_CLOSING_SCRIPT_RE.finditer(cleaned):
                 seg = m_ml.group(0)
-                if _MCP_SCRIPT_ESCAPE_RE.search(seg) or not _has_unbalanced_script_close(seg):
+                if not _has_unescaped_closing_script(seg) or not _has_unbalanced_script_close(seg):
                     continue
                 line_no = cleaned.count("\n", 0, m_ml.start()) + 1
                 hits.append(
@@ -898,10 +1323,23 @@ def _find_mcp_app_unsafe_html(text: str, ext: str) -> list[tuple[str, str, int]]
     return hits
 
 
-def _find_mcp_stdio_no_clean_shutdown(text: str, ext: str) -> list[tuple[str, str, int]]:
+def _find_mcp_stdio_no_clean_shutdown(
+    text: str,
+    ext: str,
+    *,
+    skip_external_syntax: bool = False,
+) -> list[tuple[str, str, int]]:
     """Detect stdio MCP server spawning an HTTP listener without stdin end/close teardown handler."""
-    cleaned = _strip_single_line_comments(text, ext)
-    if ext in (".js", ".mjs", ".cjs", ".ts"):
+    if ext in _MCP_JS_AST_EXTS:
+        if not skip_external_syntax:
+            ast_hits = _run_js_mcp_ast(text, ext, skip_external_syntax=skip_external_syntax)
+            if ast_hits is not None:
+                return [
+                    (sev, msg, line_no)
+                    for sev, code, msg, line_no in ast_hits
+                    if code == "MCP_STDIO_NO_CLEAN_SHUTDOWN"
+                ]
+        cleaned = _strip_single_line_comments(text, ext)
         if not (
             _MCP_JS_STDIO_RE.search(cleaned)
             or (
@@ -923,6 +1361,7 @@ def _find_mcp_stdio_no_clean_shutdown(text: str, ext: str) -> list[tuple[str, st
                 line_no,
             )
         ]
+    cleaned = _strip_single_line_comments(text, ext)
     if ext == ".py":
         if not (
             _MCP_PY_STDIO_RE.search(cleaned)

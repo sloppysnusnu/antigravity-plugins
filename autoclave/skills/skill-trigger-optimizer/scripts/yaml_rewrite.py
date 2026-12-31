@@ -22,7 +22,6 @@ if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
 from lib import inventory as _lib_inventory, yaml_frontmatter as _lib_yaml_frontmatter  # noqa: E402
-from lib.yaml_frontmatter.scalars import _is_flow_quote_start  # noqa: E402
 
 import desc_hygiene
 from catalog import (
@@ -493,11 +492,21 @@ def _skip_description_value_lines(
         else:
             return peek
     allow_col0_seq = val_rest == "" or val_rest.startswith("#")
+    is_block_scalar = bool(re.match(r"^[>|](?:[+-][1-9]?|[1-9][+-]?)?(?:[ \t]+#.*)?[ \t]*$", val_rest))
     while i < len(fm_lines):
         nxt = fm_lines[i]
+        if is_block_scalar and nxt.startswith((" ", "\t")) and nxt.lstrip(" \t").startswith("#"):
+            i += 1
+            continue
         if nxt.strip() == "" or nxt.lstrip(" \t").startswith("#"):
             j = i + 1
-            while j < len(fm_lines) and (fm_lines[j].strip() == "" or fm_lines[j].lstrip(" \t").startswith("#")):
+            while j < len(fm_lines) and (
+                fm_lines[j].strip() == ""
+                or (
+                    fm_lines[j].lstrip(" \t").startswith("#")
+                    and not (is_block_scalar and fm_lines[j].startswith((" ", "\t")))
+                )
+            ):
                 j += 1
             if j < len(fm_lines) and (
                 fm_lines[j].startswith((" ", "\t"))

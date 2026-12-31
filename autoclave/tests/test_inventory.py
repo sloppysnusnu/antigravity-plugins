@@ -1293,6 +1293,49 @@ class TestRegressions(unittest.TestCase):
             self.assertIn("duplicate installations within the same harness", str(ctx.exception))
             self.assertNotIn("['plugin:antigravity:dup', 'plugin:antigravity:dup']", str(ctx.exception))
 
+    def test_iter_inline_code_spans_stops_at_standalone_cr(self) -> None:
+        text = f"a {chr(96)}b\rc{chr(96)} d"
+        self.assertEqual(constants.iter_inline_code_spans(text), [])
+        text2 = f"a {chr(96)}ok{chr(96)}\r{chr(96)}also{chr(96)}"
+        self.assertEqual(constants.iter_inline_code_spans(text2), [(2, 6), (7, 13)])
+
+    def test_iter_fenced_code_spans_handles_standalone_cr(self) -> None:
+        self.assertEqual(constants.iter_fenced_code_spans("```\rcode\r```\rafter"), [(0, 13)])
+        self.assertEqual(constants.iter_fenced_code_spans("~~~\rcode\r~~~\rafter"), [(0, 13)])
+        self.assertEqual(constants.iter_fenced_code_spans("line1\r```\rcode\r```\r", pos=7), [(6, 19)])
+        self.assertEqual(constants.iter_fenced_code_spans("```\r\nbody\r\n```\r\n", pos=4), [(0, 16)])
+        import time
+        s_lf = "line of text\n" * 20000
+        t0 = time.perf_counter()
+        constants.iter_fenced_code_spans(s_lf)
+        constants.iter_inline_code_spans(s_lf + "`")
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 200.0)
+
+    def test_norm_resolved_path_handles_symlink_loop_runtime_error(self) -> None:
+        from unittest import mock
+        with mock.patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
+            res = constants._norm_resolved_path(Path(r"C:\fake\root"))
+            self.assertTrue(res)
+
+    def test_scan_agy_mcp_dir_ignores_other_harness_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mcp_dir = Path(td) / "mcp"
+            sdir = mcp_dir / "shared_srv"
+            sdir.mkdir(parents=True)
+            (sdir / "tool.json").write_text('{"name":"t"}', encoding="utf-8")
+            entries: list[dict] = []
+            plugins = [{"name": "shared", "harness": "claude-code", "ownership": "THIRD_PARTY_LOCAL", "enabled": False}]
+            inventory._scan_agy_mcp_dir(mcp_dir, plugins, entries, "content_aware")
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["ownership"], "OWNED")
+            self.assertTrue(entries[0]["enabled"])
+
+    def test_scan_inventory_handles_workspace_resolve_runtime_error(self) -> None:
+        from unittest import mock
+        with mock.patch.object(Path, "resolve", side_effect=RuntimeError("symlink loop")):
+            inv, _ = inventory.scan_inventory(Path(r"C:\nonexistent_home_xyz"), [], workspace=Path(r"C:\nonexistent_ws"))
+            self.assertTrue(inv["workspace"])
+
 
 if __name__ == "__main__":
     unittest.main()

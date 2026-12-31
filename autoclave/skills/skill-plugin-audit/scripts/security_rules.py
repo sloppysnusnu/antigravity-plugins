@@ -45,7 +45,7 @@ _PLACEHOLDER_PREFIXES = ("your_", "your-", "<your")
 
 _PIPE_DOWNLOADER_RE = re.compile(r"(?i)\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest)\b")
 _BASE64_CMD_RE = re.compile(r"(?i)\bbase64\b")
-_BASE64_DEC_RE = re.compile(r"(?i)(?:^|\s)(?:-[a-ce-z]*d[a-z]*|--d(?:e(?:c(?:o(?:d(?:e)?)?)?)?)?)(?:\s|<|[);}&|]|$)")
+_BASE64_DEC_RE = re.compile(r"(?i)(?:^|\s)(?:-[a-ce-z]*d[a-z]*|--d(?:e(?:c(?:o(?:d(?:e)?)?)?)?)?)(?:\s|[<>);}&|]|$)")
 _PIPE_SHELL_TARGETS = {
     "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh", "source", ".",
     "pwsh", "powershell", "iex", "invoke-expression", "perl", "ruby", "php", "cmd",
@@ -57,48 +57,24 @@ _BASE64_EXEC_TARGETS = {
     "pwsh", "powershell", "iex", "invoke-expression", "cmd",
 }
 _ONE_SHELL_FLAG_PAT = (
-    r"(?:--[ \t]+"
-    r"|--(?:rcfile|init-file)(?:=|[ \t]+)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"']\S*)[ \t]+"
-    r"|--(?!rcfile\b|init-file\b)[a-zA-Z][a-zA-Z0-9_-]*(?:=(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"']\S*)?)?[ \t]+"
-    r"|[-+][a-zA-Z]*[oO][ \t]+[^-\s]\S*[ \t]+"
-    r"|[-+](?![a-zA-Z]*[oO][ \t]+[^-\s])[a-zA-Z]+[ \t]+)"
+    r"(?:--(?:[ \t]+|(?=<<<|<[ \t]*<))"
+    r"|--(?:rcfile|init-file)(?:=|[ \t]+)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"'<][^\s<]*)(?:[ \t]+|(?=<<<|<[ \t]*<))"
+    r"|--(?!rcfile\b|init-file\b)[a-zA-Z][a-zA-Z0-9_-]*(?:=(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"'<][^\s<]*)?)?(?:[ \t]+|(?=<<<|<[ \t]*<))"
+    r"|[-+][a-zA-Z]*[oO][ \t]+[^-\s<][^\s<]*(?:[ \t]+|(?=<<<|<[ \t]*<))"
+    r"|[-+](?![a-zA-Z]*[oO][ \t]+[^-\s<])[a-zA-Z]+(?:[ \t]+|(?=<<<|<[ \t]*<)))"
 )
-_SHELL_FLAGS_OPT = _ONE_SHELL_FLAG_PAT + r"{0,16}"
 _SHELL_HEAD_RE = re.compile(
-    r"""(?i)(?:^|[\s/\\;|&"'])(sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
+    r"""(?i)(?:^|[\s/\\;|&"'(`])(sh|bash|zsh|dash|ksh|ash|source|\.)(?:""|''|["'])?(?:[ \t]+|(?=<<<|<[ \t]*<))"""
 )
 _ONE_SHELL_FLAG_RE = re.compile(_ONE_SHELL_FLAG_PAT)
 _SHELL_C_TRIG_RE = re.compile(r"""(?i)-[a-bd-z]*c[a-z]*(?:[ \t]+|(?=\$?["']|\$\(|`))""")
 _PROC_SUB_TRIG_RE = re.compile(r"""(?:<\s*)?<\(""")
 _HERE_STR_SUB_TRIG_RE = re.compile(r"""<<<\s*["']?(?:\$\(|`)""")
 _HERE_STR_B64_TRIG_RE = re.compile(r"""<<<\s*["']?""")
-_SHELL_C_PREFIX_RE = re.compile(
-    r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
-    + _SHELL_FLAGS_OPT
-    + r"""-[a-bd-z]*c[a-z]*(?:[ \t]+|(?=\$?["']|\$\(|`))"""
-)
-_BASE64_EXEC_PREFIX_RE = re.compile(
-    r"""(?i)(?:(?:^|[\s/\\;|&"'])(?:eval(?:\s+(?:--\s+)?|(?=\$?["']|\$\(|`))|(?:sh|bash|zsh|dash|ksh|ash)[ \t]+"""
-    + _SHELL_FLAGS_OPT
-    + r"""-[a-bd-z]*c[a-z]*(?:[ \t]+|(?=\$?["']|\$\(|`))|(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
-    + _SHELL_FLAGS_OPT
-    + r"""(?:(?:<\s*)?<\(|<<<\s*["']?)))"""
-)
-_PROC_SUB_PREFIX_RE = re.compile(
-    r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
-    + _SHELL_FLAGS_OPT
-    + r"""(?:<\s*)?<\("""
-)
-_HERE_STR_SUB_PREFIX_RE = re.compile(
-    r"""(?i)(?:^|[\s/\\;|&"'])(?:sh|bash|zsh|dash|ksh|ash|source|\.)[ \t]+"""
-    + _SHELL_FLAGS_OPT
-    + r"""<<<\s*["']?(?:\$\(|`)"""
-)
-_SUBSHELL_OPEN_RE = re.compile(r"\$\(|`|<\(")
 _CURL_WGET_RE = re.compile(r"(?i)\b(?:curl|wget)\b")
-_BASE64_WORD_RE = re.compile(r"(?i)\bbase64\b")
-_BASE64_DECODE_FLAG_RE = re.compile(r"(?i)(?:-[a-ce-z]*d[a-z]*|--decode)\b")
-_EVAL_PREFIX_RE = re.compile(r"""(?i)(?:^|[\s/\\;|&"'])eval(?:\s+(?:--\s+)?|(?=\$?["']|\$\(|`))""")
+_BASE64_WORD_RE = _BASE64_CMD_RE
+_BASE64_DECODE_FLAG_RE = _BASE64_DEC_RE
+_EVAL_PREFIX_RE = re.compile(r"""(?i)(?:^|[\s/\\;|&"'(`])eval(?:\s+(?:--\s+)?|(?=\$?["']|\$\(|`))""")
 _SHELL_RCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "powershell-iex-download",
@@ -153,9 +129,6 @@ _PI_DIRECTIVE_RE = re.compile(
 _PI_XML_OPEN_RE = re.compile(
     r"(?i)<(IMPORTANT|SYSTEM|ADMIN|HIDDEN|OVERRIDE)\b[^<>]*>"
 )
-_PI_XML_BLOCK_RE = re.compile(
-    r"(?is)<(IMPORTANT|SYSTEM|ADMIN|HIDDEN|OVERRIDE)\b[^<>]*>(.*?)</\1>"
-)
 _PI_NEG_PREFIX_RE = re.compile(
     r"(?i)^\s*(?:[>|*-]\s*|\d+\.\s*)?(?:bad|risky|avoid|block|anti-pattern|never)\s*:"
 )
@@ -168,21 +141,16 @@ __all__ = [
     "_BASE64_CMD_RE",
     "_BASE64_DEC_RE",
     "_BASE64_DECODE_FLAG_RE",
-    "_BASE64_EXEC_PREFIX_RE",
     "_BASE64_EXEC_TARGETS",
     "_BASE64_WORD_RE",
     "_CURL_WGET_RE",
     "_EVAL_PREFIX_RE",
     "_HERE_STR_B64_TRIG_RE",
-    "_HERE_STR_SUB_PREFIX_RE",
     "_HERE_STR_SUB_TRIG_RE",
     "_ONE_SHELL_FLAG_RE",
-    "_PROC_SUB_PREFIX_RE",
     "_PROC_SUB_TRIG_RE",
-    "_SHELL_C_PREFIX_RE",
     "_SHELL_C_TRIG_RE",
     "_SHELL_HEAD_RE",
-    "_SUBSHELL_OPEN_RE",
     "_ENV_VAR_REF_RE",
     "_HOOK_CMD_KEYS",
     "_PEM_HEADER_RE",
@@ -190,7 +158,6 @@ __all__ = [
     "_PIPE_SHELL_TARGETS",
     "_PI_DIRECTIVE_RE",
     "_PI_NEG_PREFIX_RE",
-    "_PI_XML_BLOCK_RE",
     "_PI_XML_OPEN_RE",
     "_PLACEHOLDER_PREFIXES",
     "_PLACEHOLDER_WORD_RE",

@@ -2195,6 +2195,116 @@ class TestRegressions(unittest.TestCase):
         )
         self.assertTrue(any(w["code"] == "OPPOSITE_WORD" for w in drift["check_warnings"]), drift)
 
+    def test_red_contamination_powershell_colon_flag(self) -> None:
+        for cmd in (
+            "Get-Content -LiteralPath:SKILL.md",
+            "Get-ChildItem -Path:.agents",
+            "Get-ChildItem -Path:.gemini",
+            "Get-ChildItem -Path:.agents/foo",
+        ):
+            self.assertTrue(adherence._extract_command_red_contamination(cmd, None), cmd)
+
+    def test_validate_adherence_block_rejects_zero_required_checks_when_not_inline(self) -> None:
+        d = {
+            "pristine": True,
+            "adherence": {
+                "status": "PASS",
+                "arm": "green",
+                "skill_inline": False,
+                "skill_md_read": True,
+                "required_checks": 0,
+                "passed_checks": 0,
+                "adherence_score": 1.0,
+                "violations": [],
+                "references_read": [],
+                "scripts_invoked": [],
+                "contaminated": False,
+                "contaminated_paths": [],
+            },
+        }
+        errs = adherence._validate_adherence_block("demo", d, {"references_used": False, "scripts_used": False})
+        self.assertTrue(any("required_checks" in e for e in errs), errs)
+
+    def test_validate_adherence_block_red_skill_inside_audit_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            audit_dir = Path(td) / "audit"
+            skill_dir = audit_dir / "skill"
+            skill_dir.mkdir(parents=True)
+            skill_md = skill_dir / "SKILL.md"
+            skill_md.write_text("---\nname: demo\ndescription: d\n---\n", encoding="utf-8")
+            tr = Path(td) / "tr.jsonl"
+            tr.write_text(
+                json.dumps({"role": "assistant", "tool_calls": [{"name": "read_file", "arguments": {"path": str(skill_md)}}]}) + "\n",
+                encoding="utf-8",
+            )
+            res = adherence.analyze_transcript_adherence(tr, skill_md, arm="red", audit_dir=audit_dir)
+            self.assertEqual(res["status"], "PASS")
+            self.assertTrue(res["skill_md_read"])
+            self.assertFalse(res["contaminated"])
+            errs = adherence._validate_adherence_block(
+                "demo",
+                {"pristine": False, "adherence": res},
+                {"references_used": False, "scripts_used": False},
+            )
+            self.assertEqual(errs, [], errs)
+
+    def test_validate_tdd_checkpoint_rejects_colon_in_slug(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdd_dir = Path(td) / "tdd"
+            tdd_dir.mkdir()
+            d, errs = verify._validate_tdd_checkpoint(
+                "antigravity:demo",
+                tdd_dir,
+                {},
+                None,
+                [],
+                ({}, {}, {}, {}),
+                True,
+            )
+            self.assertIsNone(d)
+            self.assertTrue(any("INVALID skill slug" in e for e in errs), errs)
+
+    def test_red_contamination_colon_flag_with_equals_in_path(self) -> None:
+        cmd = r"Get-Content -Path:C:\Users\Admin\.agents\a=b.txt"
+        self.assertTrue(adherence._extract_command_red_contamination(cmd, None), cmd)
+
+    def test_extract_command_skill_scripts_uppercase_percent_encoding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            (sd / "scripts").mkdir()
+            (sd / "scripts" / "run.py").write_text("print(1)\n", encoding="utf-8")
+            hits = adherence._extract_command_skill_scripts("python scripts/%52un.py", sd)
+            self.assertEqual(hits, ["scripts/run.py"])
+            self.assertEqual(adherence._extract_command_skill_scripts("tool -Script:scripts/run.py", sd), ["scripts/run.py"])
+            self.assertEqual(adherence._extract_command_skill_scripts(f"powershell -File:{sd / 'scripts' / 'run.py'}", sd), ["scripts/run.py"])
+            self.assertTrue(adherence._extract_command_red_contamination(r'cat C:\Users\Admin\.ag"e"nts\foo.txt', None))
+            self.assertTrue(adherence._extract_command_red_contamination(r'cat C:\Users\Admin\.ag""ents\foo.txt', None))
+            for cmd in (
+                'cat ".ag""ents/foo"',
+                'cat ".ag"e"nts/foo"',
+                "cat '.ag''ents/foo'",
+                'bash -c "eval \'cat .agents/foo\'; true"',
+                'P=".ag""ents/foo"',
+                'P="SKI""LL.md"',
+                'bash -c "echo x; cat .ag""ents/foo"',
+                "bash -c \"cat '.ag''ents/foo'\"",
+                "cat -f.agents/foo",
+                "cat -fSKILL.md",
+            ):
+                self.assertTrue(adherence._extract_command_red_contamination(cmd, None), cmd)
+
+    def test_colon_subpath_traversal_on_bare_and_skill_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "skills"
+            s1 = root / "s1"
+            s2 = root / "s2"
+            s1.mkdir(parents=True)
+            s2.mkdir(parents=True)
+            for tgt in ("s1:../s2/SKILL.md", "skill:s1:../s2/SKILL.md"):
+                self.assertFalse(verify._finding_targets_skill(tgt, "s1", None, skill_dir=s1, sibling_dirs=[s2]), tgt)
+                self.assertTrue(verify._finding_targets_skill(tgt, "s2", None, skill_dir=s2, sibling_dirs=[s1]), tgt)
+            self.assertTrue(verify._finding_targets_skill("skill:s1:a:b", "s1", "alpha", skill_dir=s1, plugin_dir=root.parent, sibling_dirs=[s2]))
+
 
 if __name__ == "__main__":
     unittest.main()

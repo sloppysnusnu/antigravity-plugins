@@ -60,14 +60,20 @@ def _norm_key_map(mapping: dict[str, Any]) -> dict[str, tuple[str, Any]]:
     return out
 
 
+def _norm_key_with_hash(k: str) -> str:
+    low = k.lower()
+    idx = low.rfind(".json#")
+    if idx != -1:
+        p = k[: idx + 5]
+        suffix = k[idx + 6 :]
+        return f"{_cmp_key(normalize_pin_path(p))}#{suffix}"
+    return k
+
+
 def _norm_server_key_map(mapping: dict[str, Any]) -> dict[str, tuple[str, Any]]:
     out: dict[str, tuple[str, Any]] = {}
     for k, v in mapping.items():
-        if "#" in k:
-            p, srv = k.rsplit("#", 1)
-            nk = f"{_cmp_key(normalize_pin_path(p))}#{srv}"
-        else:
-            nk = k
+        nk = _norm_key_with_hash(k)
         if nk in out and out[nk][0] != k:
             raise ValueError(f"Case-colliding server pin keys: {out[nk][0]!r} vs {k!r}")
         out[nk] = (k, v)
@@ -77,11 +83,7 @@ def _norm_server_key_map(mapping: dict[str, Any]) -> dict[str, tuple[str, Any]]:
 def _norm_tool_key_map(mapping: dict[str, Any]) -> dict[str, tuple[str, Any]]:
     out: dict[str, tuple[str, Any]] = {}
     for k, v in mapping.items():
-        if "#" in k:
-            p, suffix = k.rsplit("#", 1)
-            nk = f"{_cmp_key(normalize_pin_path(p))}#{suffix}"
-        else:
-            nk = k
+        nk = _norm_key_with_hash(k)
         if nk in out and out[nk][0] != k:
             raise ValueError(f"Case-colliding tool pin keys: {out[nk][0]!r} vs {k!r}")
         out[nk] = (k, v)
@@ -174,9 +176,10 @@ def verify_pins(pin_data: dict[str, Any], current_pin_data: dict[str, Any]) -> l
         c_path, c_hash = current_files[fk]
         in_p_nm = fk in pinned_non_mcp
         in_c_nm = fk in current_non_mcp
+        has_both_non_mcp = "non_mcp_files" in pin_data and "non_mcp_files" in current_pin_data
         non_mcp_changed = (
             (in_p_nm and in_c_nm and pinned_non_mcp[fk][1] != current_non_mcp[fk][1])
-            or (in_p_nm != in_c_nm and bool(pinned_non_mcp or current_non_mcp))
+            or (has_both_non_mcp and in_p_nm != in_c_nm and bool(pinned_non_mcp or current_non_mcp))
         )
         if p_hash != c_hash and (fk not in suppressed_file_keys or non_mcp_changed):
             c_norm = normalize_pin_path(c_path)
@@ -200,13 +203,13 @@ def _ensure_out_outside_roots(out_path: Path, roots: list[Path], *, allow_in_roo
 
 def _source_has_unapproved_siblings(
     source_cmp: str,
-    tools_map: dict[str, dict[str, Any]],
-    current_tools_map: dict[str, dict[str, Any]],
-    servers_map: dict[str, dict[str, Any]],
-    current_servers_map: dict[str, dict[str, Any]],
+    tools_by_src: dict[str, dict[str, dict[str, Any]]],
+    cur_tools_by_src: dict[str, dict[str, dict[str, Any]]],
+    servers_by_src: dict[str, dict[str, dict[str, Any]]],
+    cur_servers_by_src: dict[str, dict[str, dict[str, Any]]],
 ) -> bool:
-    t_pin_raw = {k: v for k, v in tools_map.items() if _cmp_key(normalize_pin_path(v["source"])) == source_cmp}
-    t_cur_raw = {k: v for k, v in current_tools_map.items() if _cmp_key(normalize_pin_path(v["source"])) == source_cmp}
+    t_pin_raw = tools_by_src.get(source_cmp, {})
+    t_cur_raw = cur_tools_by_src.get(source_cmp, {})
     t_pin = _norm_tool_key_map(t_pin_raw)
     t_cur = _norm_tool_key_map(t_cur_raw)
     if set(t_pin) != set(t_cur):
@@ -221,8 +224,8 @@ def _source_has_unapproved_siblings(
         ):
             return True
 
-    s_pin_raw = {k: v for k, v in servers_map.items() if _cmp_key(normalize_pin_path(v["source"])) == source_cmp}
-    s_cur_raw = {k: v for k, v in current_servers_map.items() if _cmp_key(normalize_pin_path(v["source"])) == source_cmp}
+    s_pin_raw = servers_by_src.get(source_cmp, {})
+    s_cur_raw = cur_servers_by_src.get(source_cmp, {})
     s_pin = _norm_server_key_map(s_pin_raw)
     s_cur = _norm_server_key_map(s_cur_raw)
     if set(s_pin) != set(s_cur):
@@ -262,7 +265,7 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
     else:
         t_pin = _norm_tool_key_map(new_tools)
         t_cur = _norm_tool_key_map(cur_tools)
-        sel_tool_norm = f"{_cmp_key(normalize_pin_path(sel.rsplit('#', 1)[0]))}#{sel.rsplit('#', 1)[1]}" if "#" in sel else sel
+        sel_tool_norm = _norm_key_with_hash(sel)
         for tk in sorted(set(t_pin) | set(t_cur)):
             if tk == sel_tool_norm:
                 orig_k = t_cur[tk][0] if tk in t_cur else t_pin[tk][0]
@@ -271,8 +274,7 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
         s_pin = _norm_server_key_map(new_servers)
         s_cur = _norm_server_key_map(cur_servers)
         if "#" in sel:
-            sp, sn = sel.rsplit("#", 1)
-            sel_srv_norm = f"{_cmp_key(normalize_pin_path(sp))}#{sn}"
+            sel_srv_norm = _norm_key_with_hash(sel)
             for sk in sorted(set(s_pin) | set(s_cur)):
                 if sk == sel_srv_norm:
                     orig_k = s_cur[sk][0] if sk in s_cur else s_pin[sk][0]
@@ -314,57 +316,84 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
             pin_non_mcp_map.pop(fk_cmp, None)
 
     def _tool_cmp_key(k: str) -> str:
-        if "#" in k:
-            p, suffix = k.rsplit("#", 1)
-            return f"{_cmp_key(normalize_pin_path(p))}#{suffix}"
-        return k
+        return _norm_key_with_hash(k)
 
     def _server_cmp_key(k: str) -> str:
-        if "#" in k:
-            p, srv = k.rsplit("#", 1)
-            return f"{_cmp_key(normalize_pin_path(p))}#{srv}"
-        return k
+        return _norm_key_with_hash(k)
 
     def _file_cmp_key(k: str) -> str:
         return _cmp_key(normalize_pin_path(k))
 
-    def _upsert_norm(mapping: dict[str, Any], key: str, value: Any, key_fn: Any) -> None:
+    def _upsert_indexed(
+        mapping: dict[str, Any],
+        index: dict[str, str],
+        key: str,
+        value: Any,
+        key_fn: Any,
+    ) -> None:
         nk = key_fn(key)
-        for existing_k in [ek for ek in mapping if ek != key and key_fn(ek) == nk]:
-            del mapping[existing_k]
+        existing_k = index.get(nk)
+        if existing_k is not None and existing_k != key:
+            mapping.pop(existing_k, None)
         mapping[key] = value
+        index[nk] = key
+
+    def _delete_indexed(
+        mapping: dict[str, Any],
+        index: dict[str, str],
+        key: str,
+        key_fn: Any,
+    ) -> None:
+        mapping.pop(key, None)
+        nk = key_fn(key)
+        if index.get(nk) == key:
+            index.pop(nk, None)
+
+    new_tool_by_cmp = {_tool_cmp_key(ek): ek for ek in new_tools}
+    new_srv_by_cmp = {_server_cmp_key(ek): ek for ek in new_servers}
+    new_file_by_cmp = {_file_cmp_key(ek): ek for ek in new_files}
 
     for kind, key in matches:
         if kind == "tool":
             if key in cur_tools:
-                _upsert_norm(new_tools, key, dict(cur_tools[key]), _tool_cmp_key)
+                old_nk = _tool_cmp_key(key)
+                old_ek = new_tool_by_cmp.get(old_nk)
+                if old_ek is not None:
+                    old_src = normalize_pin_path(new_tools[old_ek]["source"])
+                    affected_sources[_cmp_key(old_src)] = old_src
+                _upsert_indexed(new_tools, new_tool_by_cmp, key, dict(cur_tools[key]), _tool_cmp_key)
                 updated.append(key)
                 src = normalize_pin_path(cur_tools[key]["source"])
                 affected_sources[_cmp_key(src)] = src
             elif key in new_tools:
                 src = normalize_pin_path(new_tools[key]["source"])
                 affected_sources[_cmp_key(src)] = src
-                del new_tools[key]
+                _delete_indexed(new_tools, new_tool_by_cmp, key, _tool_cmp_key)
                 removed.append(key)
         elif kind == "server":
             if key in cur_servers:
-                _upsert_norm(new_servers, key, dict(cur_servers[key]), _server_cmp_key)
+                old_nk = _server_cmp_key(key)
+                old_sk = new_srv_by_cmp.get(old_nk)
+                if old_sk is not None:
+                    old_src = normalize_pin_path(new_servers[old_sk]["source"])
+                    affected_sources[_cmp_key(old_src)] = old_src
+                _upsert_indexed(new_servers, new_srv_by_cmp, key, dict(cur_servers[key]), _server_cmp_key)
                 updated.append(key)
                 src = normalize_pin_path(cur_servers[key]["source"])
                 affected_sources[_cmp_key(src)] = src
             elif key in new_servers:
                 src = normalize_pin_path(new_servers[key]["source"])
                 affected_sources[_cmp_key(src)] = src
-                del new_servers[key]
+                _delete_indexed(new_servers, new_srv_by_cmp, key, _server_cmp_key)
                 removed.append(key)
         elif kind == "file":
             f_cmp = _cmp_key(normalize_pin_path(key))
             if key in cur_files:
-                _upsert_norm(new_files, key, cur_files[key], _file_cmp_key)
+                _upsert_indexed(new_files, new_file_by_cmp, key, cur_files[key], _file_cmp_key)
                 updated.append(key)
                 files_refreshed.append(key)
             elif key in new_files:
-                del new_files[key]
+                _delete_indexed(new_files, new_file_by_cmp, key, _file_cmp_key)
                 removed.append(key)
                 files_refreshed.append(key)
             _sync_non_mcp_for_key(f_cmp)
@@ -372,33 +401,37 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
             cur_tool_cmp = {_tool_cmp_key(tk): (tk, tv) for tk, tv in cur_tools.items() if _cmp_key(normalize_pin_path(tv["source"])) == f_cmp}
             for tk in list(new_tools):
                 if _cmp_key(normalize_pin_path(new_tools[tk]["source"])) == f_cmp and _tool_cmp_key(tk) not in cur_tool_cmp:
-                    del new_tools[tk]
+                    _delete_indexed(new_tools, new_tool_by_cmp, tk, _tool_cmp_key)
                     removed.append(tk)
-            new_tool_by_cmp = {_tool_cmp_key(ek): ek for ek in new_tools}
             for tk_cmp, (tk, tv) in cur_tool_cmp.items():
                 old_ek = new_tool_by_cmp.get(tk_cmp)
                 existing = new_tools.get(old_ek) if old_ek is not None else None
                 if existing != tv or tk not in new_tools:
-                    if old_ek is not None and old_ek != tk:
-                        del new_tools[old_ek]
-                    new_tools[tk] = dict(tv)
-                    new_tool_by_cmp[tk_cmp] = tk
+                    _upsert_indexed(new_tools, new_tool_by_cmp, tk, dict(tv), _tool_cmp_key)
                     updated.append(tk)
             cur_srv_cmp = {_server_cmp_key(sk): (sk, sv) for sk, sv in cur_servers.items() if _cmp_key(normalize_pin_path(sv["source"])) == f_cmp}
             for sk in list(new_servers):
                 if _cmp_key(normalize_pin_path(new_servers[sk]["source"])) == f_cmp and _server_cmp_key(sk) not in cur_srv_cmp:
-                    del new_servers[sk]
+                    _delete_indexed(new_servers, new_srv_by_cmp, sk, _server_cmp_key)
                     removed.append(sk)
-            new_srv_by_cmp = {_server_cmp_key(ek): ek for ek in new_servers}
             for sk_cmp, (sk, sv) in cur_srv_cmp.items():
                 old_sk = new_srv_by_cmp.get(sk_cmp)
                 existing = new_servers.get(old_sk) if old_sk is not None else None
                 if existing != sv or sk not in new_servers:
-                    if old_sk is not None and old_sk != sk:
-                        del new_servers[old_sk]
-                    new_servers[sk] = dict(sv)
-                    new_srv_by_cmp[sk_cmp] = sk
+                    _upsert_indexed(new_servers, new_srv_by_cmp, sk, dict(sv), _server_cmp_key)
                     updated.append(sk)
+
+    def _group_by_src(mapping: dict[str, dict[str, Any]]) -> dict[str, dict[str, dict[str, Any]]]:
+        grouped: dict[str, dict[str, dict[str, Any]]] = {}
+        for k, v in mapping.items():
+            sk = _cmp_key(normalize_pin_path(v["source"]))
+            grouped.setdefault(sk, {})[k] = v
+        return grouped
+
+    tools_by_src = _group_by_src(new_tools)
+    cur_tools_by_src = _group_by_src(cur_tools)
+    servers_by_src = _group_by_src(new_servers)
+    cur_servers_by_src = _group_by_src(cur_servers)
 
     f_pin_map = _norm_key_map(new_files)
     f_cur_map = _norm_key_map(cur_files)
@@ -406,11 +439,14 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
         src_norm = affected_sources[src_cmp]
         in_p_nm = src_cmp in pin_non_mcp_map
         in_c_nm = src_cmp in cur_non_mcp_map
+        has_both_non_mcp = "non_mcp_files" in pin_data and "non_mcp_files" in current_pin_data
         non_mcp_drifted = (
             (in_p_nm and in_c_nm and pin_non_mcp_map[src_cmp][1] != cur_non_mcp_map[src_cmp][1])
-            or (in_p_nm != in_c_nm and bool(pin_non_mcp_map or cur_non_mcp_map))
+            or (has_both_non_mcp and in_p_nm != in_c_nm and bool(pin_non_mcp_map or cur_non_mcp_map))
         )
-        if non_mcp_drifted or _source_has_unapproved_siblings(src_cmp, new_tools, cur_tools, new_servers, cur_servers):
+        if non_mcp_drifted or _source_has_unapproved_siblings(
+            src_cmp, tools_by_src, cur_tools_by_src, servers_by_src, cur_servers_by_src
+        ):
             files_left_untouched.append(src_norm)
             continue
         if src_cmp in f_cur_map:
@@ -427,6 +463,13 @@ def update_pin_entry(pin_path: Path, current_pin_data: dict[str, Any], selector:
             removed.append(old_path)
             files_refreshed.append(old_path)
 
+    if "non_mcp_files" not in pin_data:
+        # Preserve legacy v1 lockfile mode: backfill non_mcp_files for unchanged files
+        # so future MCP-only drift on untouched files does not trigger spurious PINNED_FILE_MODIFIED.
+        for fk_c, (p_p, p_h) in _norm_key_map(new_files).items():
+            c_ent = f_cur_map.get(fk_c)
+            if c_ent is not None and c_ent[1] == p_h and fk_c in cur_non_mcp_map and fk_c not in pin_non_mcp_map:
+                _sync_non_mcp_for_key(fk_c)
     new_pin_data = {
         "schema_version": PIN_SCHEMA_VERSION,
         "target": pin_data["target"],

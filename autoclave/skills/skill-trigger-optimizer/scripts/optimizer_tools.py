@@ -64,7 +64,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     )
     mode, targets = resolve_owned_targets(args.target, inv, catalog)
     target_slugs = {t["slug"] for t in targets}
-    competitors = rank_competitors_bm25(target_slugs, catalog, top_k=args.top_k)
+    target_keys = {(str(t["slug"]).strip().lower(), str(t.get("harness", "")).strip().lower()) for t in targets}
+    competitors = rank_competitors_bm25(target_slugs, catalog, top_k=args.top_k, target_keys=target_keys)
 
     misrouted: list[str] = []
     for tdd_p in args.tdd_json or []:
@@ -306,11 +307,6 @@ def build_rewriter_brief(
         for t in targets
         if str(t.get("name") or t.get("slug") or "").strip()
     }
-    target_names_lower.update(
-        str(t.get("slug") or "").strip().lower()
-        for t in targets
-        if str(t.get("slug") or "").strip()
-    )
 
     sanitized_attempts: list[dict[str, Any]] = []
     for att in raw_attempts:

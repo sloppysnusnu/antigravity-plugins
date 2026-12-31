@@ -135,13 +135,20 @@ def _resolve_globals_key(state: _ScopeState, key: str) -> _ExprResult:
 
 def _resolve_sys_modules_key(state: _ScopeState, key_expr: ast.AST) -> _ExprResult:
     sm_keys = _eval_str_exprs(state, key_expr)
-    mod_v = ""
+    best_mod = ""
     for sk in sm_keys:
-        if sk in state.mods:
-            mod_v = _norm_mod(state.mods[sk])
-            break
-    if not mod_v:
-        mod_v = _norm_mod(_pick_danger_mod_root(sm_keys))
+        cand = ""
+        if sk in state.sys_modules:
+            cand = _norm_mod(state.sys_modules[sk])
+        elif sk in state.mods:
+            cand = _norm_mod(state.mods[sk])
+        if cand:
+            if cand.lower() in _DANGER_MODS:
+                best_mod = cand
+                break
+            if not best_mod:
+                best_mod = cand
+    mod_v = best_mod if (best_mod and best_mod.lower() in _DANGER_MODS) else (_norm_mod(_pick_danger_mod_root(sm_keys)) or best_mod)
     if not mod_v:
         return _ExprResult()
     return _ExprResult(mod=mod_v, container="builtins" if mod_v == "builtins" else "")
@@ -224,9 +231,16 @@ def _collect_dict_key_values(
         vals.extend(_collect_dict_key_values(state, expr.orelse, target_key, _depth + 1, _seen_vars, _visited_nodes, _budget))
     elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "copy" and not expr.args:
         vals.extend(_collect_dict_key_values(state, expr.func.value, target_key, _depth + 1, _seen_vars, _visited_nodes, _budget))
-    elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "dict":
+    elif (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "dict"
+        and expr.func.id not in state.shadowed
+    ):
         if expr.args:
             a0 = expr.args[0]
+            while isinstance(a0, ast.NamedExpr):
+                a0 = a0.value
             if isinstance(a0, ast.Call) and isinstance(a0.func, ast.Attribute) and a0.func.attr == "items" and not a0.args:
                 vals.extend(_collect_dict_key_values(state, a0.func.value, target_key, _depth + 1, _seen_vars, _visited_nodes, _budget))
             elif isinstance(a0, (ast.List, ast.Tuple)):
@@ -352,6 +366,10 @@ def _resolve_expr_inner(
         return _ExprResult(sym=sym, mod=mod, container=container, bare=bare)
 
     if isinstance(node, ast.Attribute):
+        if node.attr == "__globals__":
+            return _ExprResult(container="__globals__")
+        if node.attr == "__builtins__":
+            return _ExprResult(mod="builtins", container="builtins")
         recv = _resolve_expr(state, node.value, _depth + 1, _budget, _memo)
         recv_mod = _resolve_implicit_mod(state, node.value, recv)
         if not recv_mod:
@@ -366,14 +384,14 @@ def _resolve_expr_inner(
         base = _resolve_expr(state, node.value, _depth + 1, _budget, _memo)
         if base.container == "__sys_modules__":
             return _resolve_sys_modules_key(state, node.slice)
-        sub_key = _pick_attr_name(state, node.slice)
-        if not sub_key:
+        sub_keys = _eval_str_exprs(state, node.slice)
+        if not sub_keys:
             return _ExprResult()
         if base.container == "__globals__":
-            return _resolve_globals_key(state, sub_key)
+            return _pick_best_result([_resolve_globals_key(state, sk) for sk in sub_keys])
         if base.container:
-            return _promote_sym((base.container, sub_key))
-        return _resolve_dict_lookup(state, node.value, sub_key, _depth + 1, _budget, _memo)
+            return _pick_best_result([_promote_sym((base.container, sk)) for sk in sub_keys])
+        return _pick_best_result([_resolve_dict_lookup(state, node.value, sk, _depth + 1, _budget, _memo) for sk in sub_keys])
 
     if isinstance(node, ast.IfExp):
         return _pick_best_result(
@@ -406,14 +424,14 @@ def _resolve_expr_inner(
             if recv.container == "__sys_modules__":
                 primary = _resolve_sys_modules_key(state, node.args[0])
             else:
-                key = _pick_attr_name(state, node.args[0])
-                if key:
+                keys = _eval_str_exprs(state, node.args[0])
+                if keys:
                     if recv.container == "__globals__":
-                        primary = _resolve_globals_key(state, key)
+                        primary = _pick_best_result([_resolve_globals_key(state, k) for k in keys])
                     elif recv.container:
-                        primary = _promote_sym((recv.container, key))
+                        primary = _pick_best_result([_promote_sym((recv.container, k)) for k in keys])
                     else:
-                        primary = _resolve_dict_lookup(state, node.func.value, key, _depth + 1, _budget, _memo)
+                        primary = _pick_best_result([_resolve_dict_lookup(state, node.func.value, k, _depth + 1, _budget, _memo) for k in keys])
             if len(node.args) >= 2 and not _is_priority_result(primary):
                 default_res = _strip_bare(_resolve_expr(state, node.args[1], _depth + 1, _budget, _memo))
                 return _pick_best_result([primary, default_res])
@@ -437,23 +455,33 @@ def _resolve_expr_inner(
             if node.args:
                 mod_name = _norm_mod(_pick_danger_mod_root(_eval_str_exprs(state, node.args[0])))
             if not mod_name:
-                for kw in node.keywords:
-                    if kw.arg == "name":
-                        mod_name = _norm_mod(_pick_danger_mod_root(_eval_str_exprs(state, kw.value)))
-                        if mod_name:
-                            break
+                kw_strs: list[str] = []
+                for nv in _extract_call_kw_values(state, node, "name"):
+                    kw_strs.extend(_eval_str_exprs(state, nv))
+                mod_name = _norm_mod(_pick_danger_mod_root(kw_strs))
             if mod_name:
                 return _ExprResult(mod=mod_name, container="builtins" if mod_name == "builtins" else "")
             return _ExprResult()
 
         if fn_sym == ("builtins", "getattr") and len(node.args) >= 2:
             primary = _ExprResult()
-            attr_name = _pick_attr_name(state, node.args[1])
-            if attr_name:
+            attr_names = _eval_str_exprs(state, node.args[1])
+            if attr_names:
+                cands: list[_ExprResult] = []
+                if "__globals__" in attr_names:
+                    cands.append(_ExprResult(container="__globals__"))
+                if "__builtins__" in attr_names:
+                    cands.append(_ExprResult(mod="builtins", container="builtins"))
                 obj_res = _resolve_expr(state, node.args[0], _depth + 1, _budget, _memo)
                 mod_name = _resolve_implicit_mod(state, node.args[0], obj_res)
                 if mod_name:
-                    primary = _promote_sym((mod_name, attr_name))
+                    cands.extend(
+                        _ExprResult(container=mod_name) if an == "__dict__" else _promote_sym((mod_name, an))
+                        for an in attr_names
+                        if an not in ("__globals__", "__builtins__")
+                    )
+                if cands:
+                    primary = _pick_best_result(cands)
             if len(node.args) >= 3 and not _is_priority_result(primary):
                 default_res = _strip_bare(_resolve_expr(state, node.args[2], _depth + 1, _budget, _memo))
                 return _pick_best_result([primary, default_res])
